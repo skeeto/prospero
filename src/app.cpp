@@ -37245,7 +37245,7 @@ static b32 guiwanted(Str *args, i32 nargs)
 {
     static Str const cmds[] = {
         "run", "serve", "attach", "hosts", "connect", "deploy", "eval", "mcp",
-        "approve", "endpoint",
+        "approve", "endpoint", "mobile",
     };
     if (nargs<2 || args[1]=="gui" || args[1]=="--spell-probe") {
         return 1;

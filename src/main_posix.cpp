@@ -17,6 +17,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>  // TCP_NODELAY
 #include <poll.h>
 #include <pthread.h>
 #include <pwd.h>  // getpwuid
@@ -47,7 +48,6 @@
 #  include <sys/sysctl.h>  // KERN_PROC_UID
 #endif
 #ifdef __linux__
-#  include <netinet/tcp.h> // TCP_NODELAY
 #  include <sched.h>       // setns
 #  include <sys/prctl.h>   // PR_SET_CHILD_SUBREAPER
 #endif
@@ -478,21 +478,26 @@ static i64 os_utcoffset(Os *, i64 ms)
     return localtime_r(&t, &tm) ? (i64)tm.tm_gmtoff : 0;
 }
 
+static b32 os_randbytes(Os *, u8 *buf, iz len)
+{
+    if (!getentropy(buf, (uz)len)) {
+        return 1;
+    }
+    // Sandboxes may forbid getrandom(2) but still allow the device.
+    i32 fd = open("/dev/urandom", O_RDONLY|O_CLOEXEC);
+    iz  n  = -1;
+    if (fd >= 0) {
+        n = read(fd, buf, (uz)len);
+        close(fd);
+    }
+    return n == len;
+}
+
 static u64 os_random(Os *os)
 {
     u64 r = 0;
-    if (!getentropy(&r, sizeof(r))) {
+    if (os_randbytes(os, (u8 *)&r, sizeof(r))) {
         return r;
-    }
-
-    // Sandboxes may forbid getrandom(2) but still allow the device.
-    i32 fd = open("/dev/urandom", O_RDONLY|O_CLOEXEC);
-    if (fd >= 0) {
-        iz n = read(fd, &r, sizeof(r));
-        close(fd);
-        if (n == (iz)sizeof(r)) {
-            return r;
-        }
     }
 
     // Last resort: weak, but still differs between calls and processes.
@@ -3705,6 +3710,7 @@ struct Conn {
     iz         queued;   // under lock: bytes in the queue
     b32        closing;  // under lock: end the output after the queue
     b32        broken;   // under lock: the output failed, or was dropped
+    b32        port;     // one of os_listenport's (portconns)
     u8         buf[CONN_BUFLEN];
 };
 
@@ -3714,8 +3720,14 @@ struct Listener {
     Event              stop;
     Mailbox           *mbox;
     u64                nextid;
-    struct sockaddr_un addr;   // as given, through any link
+    i32                most;   // a port's connections at once
+    struct sockaddr_un addr;   // as given, through any link, or no path: a port
 };
+
+// Connections to ports that aren't freed yet. Any program on this
+// computer can make them, each costs three descriptors and two threads,
+// and their owner closes one only as it comes to it.
+static i32 portconns;  // atomic
 
 static void connrelease(Conn *c)
 {
@@ -3724,6 +3736,9 @@ static void connrelease(Conn *c)
         close((i32)c->wake.h[0]);
         close((i32)c->wake.h[1]);
         pthread_mutex_destroy((pthread_mutex_t *)c->lock.opaque);
+        if (c->port) {
+            __atomic_sub_fetch(&portconns, 1, __ATOMIC_RELAXED);
+        }
         free(c);
     }
 }
@@ -3815,7 +3830,7 @@ static void connwriter(void *arg)
 // threads then fail to start, its CONN_EOF follows at once, and the
 // owner has a connection that is over. Otherwise null on failure, the
 // socket closed.
-static Conn *newconn(Os *os, i32 fd, Mailbox *mbox, u64 id, b32 announce)
+static Conn *newconn(Os *os, i32 fd, Mailbox *mbox, u64 id, b32 announce, b32 port = 0)
 {
     Conn *c = (Conn *)malloc(sizeof(Conn));
     if (!c) {
@@ -3834,6 +3849,10 @@ static Conn *newconn(Os *os, i32 fd, Mailbox *mbox, u64 id, b32 announce)
     c->fd   = fd;
     c->mbox = mbox;
     c->id   = id;
+    c->port = port;
+    if (port) {
+        __atomic_add_fetch(&portconns, 1, __ATOMIC_RELAXED);
+    }
     if (announce) {
         mailpost(mbox, CONN_NEW, id, {(u8 *)&c, sizeof(c)}, 1);
     }
@@ -3856,6 +3875,14 @@ static Conn *newconn(Os *os, i32 fd, Mailbox *mbox, u64 id, b32 announce)
     connrelease(c);
     errno = EAGAIN;
     return 0;
+}
+
+static iz os_connqueued(Os *, Conn *c)
+{
+    os_lock(&c->lock);
+    iz r = c->queued;
+    os_unlock(&c->lock);
+    return r;
 }
 
 static b32 os_connwrite(Os *, Conn *c, Str data)
@@ -3917,9 +3944,9 @@ static b32 sockaddr(struct sockaddr_un *sa, Str path)
     return 1;
 }
 
-static i32 cloexecsocket()
+static i32 cloexecsocket(i32 family = AF_UNIX)
 {
-    i32 fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    i32 fd = socket(family, SOCK_STREAM, 0);
     if (fd >= 0) {
         fcntl(fd, F_SETFD, FD_CLOEXEC);
         #ifdef SO_NOSIGPIPE
@@ -4113,8 +4140,9 @@ static void listenrelease(Listener *l)
 
 static void listenthread(void *arg)
 {
-    Listener *l  = (Listener *)arg;
-    Os        os = {};
+    Listener *l    = (Listener *)arg;
+    b32       port = !l->addr.sun_path[0];
+    Os        os   = {};
     for (;;) {
         struct pollfd fds[2] = {};
         fds[0].fd     = l->fd;
@@ -4128,26 +4156,66 @@ static void listenthread(void *arg)
             break;
         } else if (!fds[0].revents) {
             continue;
+        } else if (port && __atomic_load_n(&portconns, __ATOMIC_RELAXED)>=l->most) {
+            struct timespec ts = {0, 20000000};
+            nanosleep(&ts, 0);  // until one is freed
+            continue;
         }
         i32 fd = accept(l->fd, 0, 0);
         if (fd < 0) {
-            if (errno==EINTR || errno==ECONNABORTED || errno==EAGAIN) {
-                continue;
-            } else if (errno==EMFILE || errno==ENFILE) {
+            if (errno!=EINTR && errno!=ECONNABORTED && errno!=EAGAIN) {
                 struct timespec ts = {0, 100000000};
-                nanosleep(&ts, 0);  // until descriptors free up
-                continue;
+                nanosleep(&ts, 0);  // until descriptors or memory free up
             }
-            break;
+            continue;
         }
         fcntl(fd, F_SETFD, FD_CLOEXEC);
         #ifdef SO_NOSIGPIPE
         i32 one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
         #endif
-        newconn(&os, fd, l->mbox, ++l->nextid, 1);
+        if (port) {
+            i32 on = 1;  // each line goes as it comes, without waiting for more
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+        }
+        newconn(&os, fd, l->mbox, ++l->nextid, 1, port);
     }
     listenrelease(l);
+}
+
+// A listener on a socket bound to an address, or to a port (sa without a
+// path), its thread started. Null on failure, the socket closed and its
+// file gone.
+static Listener *newlistener(Os *os, i32 fd, struct sockaddr_un sa, Mailbox *mbox, u64 first,
+                             i32 most)
+{
+    Listener *l = (Listener *)malloc(sizeof(Listener));
+    if (listen(fd, 64) || !l || !os_eventinit(&l->stop)) {
+        i32 save = l ? errno : ENOMEM;
+        if (sa.sun_path[0]) {
+            unlink(sa.sun_path);
+        }
+        close(fd);
+        free(l);
+        errno = save;
+        return 0;
+    }
+    l->refs   = 2;
+    l->fd     = fd;
+    l->addr   = sa;
+    l->mbox   = mbox;
+    l->nextid = first;
+    l->most   = most;
+    if (!os_thread(os, listenthread, l)) {
+        if (sa.sun_path[0]) {
+            unlink(sa.sun_path);
+        }
+        l->refs = 1;
+        listenrelease(l);
+        errno = EAGAIN;
+        return 0;
+    }
+    return l;
 }
 
 static Listener *os_listen(Os *os, Arena scratch, Str endpoint, Mailbox *mbox)
@@ -4178,32 +4246,30 @@ static Listener *os_listen(Os *os, Arena scratch, Str endpoint, Mailbox *mbox)
         }
     }
     chmod(sa.sun_path, 0600);
-    Listener *l = (Listener *)malloc(sizeof(Listener));
-    if (listen(fd, 64) || !l || !os_eventinit(&l->stop)) {
-        i32 save = l ? errno : ENOMEM;
-        unlink(sa.sun_path);
+    return newlistener(os, fd, sa, mbox, 0, 0);
+}
+
+static Listener *os_listenport(Os *os, i32 port, Mailbox *mbox, u64 first, i32 most)
+{
+    i32 fd = cloexecsocket(AF_INET);
+    if (fd < 0) {
+        return 0;
+    }
+    i32 one = 1;  // connections of an earlier listener may linger there
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa = {};
+    sa.sin_family      = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port        = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa))) {
+        i32 save = errno;
         close(fd);
-        free(l);
         errno = save;
         return 0;
     }
-    l->refs   = 2;
-    l->fd     = fd;
-    l->addr   = sa;
-    l->mbox   = mbox;
-    l->nextid = 0;
-    if (!os_thread(os, listenthread, l)) {
-        unlink(sa.sun_path);
-        l->refs = 1;
-        listenrelease(l);
-        errno = EAGAIN;
-        return 0;
-    }
-    return l;
+    return newlistener(os, fd, {}, mbox, first, most);
 }
 
-// The socket file goes first, so that nobody new finds this listener,
-// and with it any link in /tmp that led there (os_endpoint).
 struct Loopback {
     i32      fd;
     Mailbox *mbox;
@@ -4303,6 +4369,8 @@ static b32 os_loopback(Os *os, Mailbox *mbox, u32 type, u64 id, i32 ms, Str path
     return 1;
 }
 
+// The socket file goes first, so that nobody new finds this listener,
+// and with it any link in /tmp that led there (os_endpoint).
 static void os_unlisten(Os *, Listener *l)
 {
     struct sockaddr_un sa = l->addr;

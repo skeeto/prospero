@@ -61,6 +61,7 @@ import zlib
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fake_phone  # noqa: E402
 import fake_provider  # noqa: E402
 import pids as P  # noqa: E402
 
@@ -10117,7 +10118,8 @@ def hello_caps(t):
                                                    "pause", "continue", "skill.fetch",
                                                    "grants", "grant", "effort",
                                                    "plugins", "debug", "task.network",
-                                                   "share"]
+                                                   "share", "phones", "phone.pair",
+                                                   "phone.rename", "phone.revoke"]
         t.check(cmds == want, f"cmds: {cmds}")
         caps = hello.get("caps", [])
         t.check(isinstance(caps, list) and all(isinstance(c, str) for c in caps) and
@@ -10130,7 +10132,8 @@ def hello_caps(t):
                  "git", "answer.trust", "trash", "cut", "endpoint.auth",
                  "endpoint.copilot", "term", "ask.hold", "fs", "pause", "skill.fetch",
                  "term.edit", "term.run", "grants", "effort", "new.group",
-                 "grants.sandbox", "debug", "task.network", "close.keep", "share"} <= set(caps)
+                 "grants.sandbox", "debug", "task.network", "close.keep", "share",
+                 "phones"} <= set(caps)
                 and "host" not in caps,
                 f"caps: {caps}")
         want = 0 if isinstance(t.host, XpHost) else 1  # ConPTY, from 10 1809
@@ -24721,7 +24724,7 @@ def runone(host, name, verbose):
         if dt > bound:
             return name, "FAIL", dt, f"took {dt:.1f} s, bound {bound} s {over}"
         return name, "ok", dt, " ".join([over] + t.notes).strip()
-    except Failure as e:
+    except (Failure, fake_phone.Failure) as e:
         return name, "FAIL", time.monotonic() - t0, str(e)
     except Skip as e:
         return name, "skip", 0.0, str(e)
@@ -38689,27 +38692,37 @@ def share_list(t):
         t.check(h.call("status")["shared"] == 1, "shared again")
         t.check(h.call("delete", sid=far).get("ok") == 1, "deleted")
         t.check(h.call("status")["shared"] == 0, "gone with it")
-        one, two = sharesess(t, h), sharesess(t, h)
+        one, two, three = (sharesess(t, h) for _ in range(3))
         share(t, h, one)
+        share(t, h, three)
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
 
-    # What another process changed since this one began holds here too
+    # What another process changed since this one began holds here too,
+    # and what it only had open is this one's again once it is done
     h = t.headless()
     try:
-        t.check(listentry(h, one).get("shared") and h.call("status")["shared"] == 1, "one")
+        t.check(listentry(h, one).get("shared") and h.call("status")["shared"] == 2, "two")
         other = t.headless()
-        for sid, on in ((one, 0), (two, 1)):
+        for sid, on in ((one, 0), (two, 1), (three, 1)):
             other.call("open", sid=sid)
             share(t, other, sid, on)
-        t.check(h.call("status")["shared"] == 0, "the other process has both")
+        h.call("open", sid=three, attended=1)
+        t.check(h.call("status")["shared"] == 0, "the other process has them")
+        refused(t, h.call("prompt", sid=three, phone="Pixel", text="hi"), "another Prospero")
+        t.check(not h.all("share"), f"nothing to tell of: {h.all('share')}")
         other.close()
         other = None
+        t.check(h.call("status")["shared"] == 1, "one of them is known here")
+        t.check(sharerec(h, three)["on"] == 1 and not sharerec(h, one)["on"], "and told of")
+        r = h.call("cancel", sid=three, phone="Pixel")  # which needs no sandbox
+        t.check(r.get("ok") == 1 and h.call("prompt", sid=three, text="hi").get("ok") == 1,
+                f"open read-only until now, and for real for a phone: {r}")
         for sid in (one, two):
             h.call("open", sid=sid)
-        t.check(sharerec(h, two)["on"] == 1 and not h.all("share", one) and
-                h.call("status")["shared"] == 1, f"as it left them: {h.all('share')}")
+        t.check(sharerec(h, two)["on"] == 1 and len(h.all("share", one)) == 1 and
+                h.call("status")["shared"] == 2, f"as it left them: {h.all('share')}")
     finally:
         if other:
             other.close()
@@ -38760,6 +38773,87 @@ def share_keep(t):
             share(t, h, sid)
     finally:
         rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=25)
+def share_run(t):
+    """No phone reaches a run, which waits for none: as it goes on with a
+    session that is shared, its asks are denied at once, as any run's are.
+    The session is shared still afterwards."""
+    h = t.headless()
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        h.send("prompt", sid=sid, text="hi")
+        ended(h, sid, 1)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    r = t.run(OUTSIDE, resume=sid, timeout=15)
+    ans = [x for x in logged(t, sid) if x["ev"] == "answer"]
+    t.check([(x["decision"], x["by"]) for x in ans] == [("deny", "policy")], f"denied: {ans}")
+    t.check(r.rc == 0 and outside_file(t) is None, f"and goes on: {r.rc}")
+    t.check([x["deadline"] <= x["ts"] for x in logged(t, sid) if x["ev"] == "ask"] == [True],
+            "at once, as it says")
+    h = t.headless()
+    try:
+        t.check(listentry(h, sid).get("shared"), "shared still")
+        h.call("open", sid=sid, attended=1, **{"from": 1 << 40})
+        h.send("prompt", sid=sid, text=OUTSIDE)
+        t.check(nextask(h, sid)["deadline"] == 0, "where it waits")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def share_readonly(t):
+    """A window that has a shared session open read-only, as another
+    process works on it, hears all that this one logs, and that it let go,
+    though a phone's command opens the session for real before the window
+    would have looked again."""
+    h = t.headless()
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    works, runs = threading.Event(), []
+
+    def seen(e, p):
+        if e.get("ev") == "delta":
+            works.set()
+
+    run = threading.Thread(target=lambda: runs.append(t.run("slowly 30", resume=sid, watch=seen)))
+    h = t.headless()
+    try:
+        run.start()
+        t.check(works.wait(15), "the run is at work")
+        r = h.call("open", sid=sid, attended=1)
+        t.check(r.get("ok") == 1 and r.get("readonly") == 1, f"read-only: {r}")
+        n = 0
+        while not (r := phone(h, "cancel", sid)).get("ok"):
+            refused(t, r, "another Prospero on this computer has this session open")
+            n += 1
+            time.sleep(0.02)
+        run.join()
+        t.check(runs[0].rc == 0 and n > 5, f"run exit {runs[0].rc}, {n} refused")
+        with h.cond:
+            got = [e for e in h.events if e.get("sid") == sid and
+                   ("seq" in e or e.get("ev") == "released")]
+        t.check([e["ev"] for e in got].count("released") == 1 and got[-1]["ev"] == "released",
+                f"told so, after all the rest: {compact([e['ev'] for e in got])}")
+        log = [e["seq"] for e in logged(t, sid)]
+        t.check([e["seq"] for e in got[:-1]] == log, f"all of the log: {log}")
+        r = h.call("open", sid=sid, attended=1, **{"from": log[-1]})
+        t.check(r.get("ok") == 1 and r.get("readonly") == 0, f"for real: {r}")
+        h.send("prompt", sid=sid, text="hi")
+        ended(h, sid, 2)
+    finally:
+        rc = h.close()
+        run.join()
     t.check(rc == 0, f"headless exit {rc}")
 
 
@@ -39099,7 +39193,7 @@ def share_phone(t):
         refused(t, phone(h, "share", sid, on=1), "shared at the computer")
         for cmd, kw in [("new", {"cwd": t.work}), ("list", {}), ("config.get", {}), ("quit", {}),
                         ("stop", {})]:
-            refused(t, h.call(cmd, phone=PHONE, **kw), "no such open session")
+            refused(t, h.call(cmd, phone=PHONE, **kw), "isn't shared with mobile devices")
         for bad in ("", " ", "x"*65, "two\nlines", 7, None, ["x"]):
             refused(t, h.call("prompt", sid=sid, text="hi", phone=bad), "must name the phone")
         t.check(len(h.all("turn", sid)) == 3, "none of these did anything")
@@ -39115,6 +39209,21 @@ def share_phone(t):
         # Pause and go on, and what always works
         h.send("prompt", sid=sid, text=json.dumps([["shell", {"command": "sleep 60"}]]))
         h.wait(lambda e: e.get("ev") == "tool.start" and "sleep 60" in json.dumps(e))
+        t.check(phone(h, "steer", sid, text="more").get("ok") == 1 and
+                all(phone(h, "prompt", sid, text="more").get("ok") == 1 for _ in range(31)),
+                "32 may wait")
+        for cmd in ("prompt", "steer"):
+            refused(t, phone(h, cmd, sid, text="more"), "too many messages wait")
+        t.check(h.call("prompt", sid=sid, text="from here").get("ok") == 1, "but the user's")
+        q = h.wait(lambda e: e.get("ev") == "queue" and len(e["items"]) == 33)["items"]
+        for x in q[:2]:
+            refused(t, phone(h, "prompt", sid, text="more"), "too many messages wait")
+            t.check(phone(h, "unqueue", sid, item=x["id"]).get("ok") == 1, "taken back")
+        t.check(phone(h, "prompt", sid, text="more").get("ok") == 1, "room for one again")
+        q = h.wait(lambda e: e.get("ev") == "queue" and e["items"] and
+                   e["items"][-1]["id"] > q[-1]["id"])["items"]
+        for x in q:
+            h.call("unqueue", sid=sid, item=x["id"])
         t.check(phone(h, "pause", sid).get("ok") == 1, "paused")
         t.check(phone(h, "continue", sid).get("ok") == 1, "goes on")
         t.check(phone(h, "background", sid).get("ok") == 1, "to the background")
@@ -39441,12 +39550,13 @@ def share_web(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
-@scenario(conf=DESKALL, bound=30)
+@scenario(conf=DESKALL, bound=45)
 def share_desktop(t):
     """The desktop is the computer's to allow: while a phone may steer the
     session, each use asks, whatever the configuration, a grant or a
     plugin says, with no answer for good. Not where it only watches, nor
-    once sharing ends."""
+    once sharing ends, unless a phone's words are at work still: those ask
+    until the user sends the session a message, in a later process too."""
     boxed(t)
     plugin(t, "x", "testplug", mode="allow")
     env = deskenv(t)
@@ -39485,6 +39595,61 @@ def share_desktop(t):
         ended(h, sid, 4)
         t.check(len(h.all("ask", sid)) == 1, "nor after sharing")
         t.check(len([c for c in desklog(t) if c[0] == "shot"]) == 4, "four looks")
+
+        # What a phone asks for goes on asking as it ends the sharing itself,
+        # and in a later process, the turn cut short and gone on with there
+        q = {"questions": [{"question": "Which?", "header": "Which",
+                            "options": [{"label": "This"}, {"label": "That"}]}]}
+        shot = ["desktop", {"action": "screenshot"}]
+
+        def begun(h, what):
+            h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid and
+                   what in json.dumps(e))
+
+        def asked(h, turn):
+            at = h.wait(lambda e: e.get("ev") == "turn" and e.get("sid") == sid and
+                        e["n"] == turn)["seq"]
+            ask = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == sid and
+                         e["kind"] == "desktop" and e["seq"] > at)
+            t.check("always" not in ask and ask["deadline"] > 0, f"asked all the same: {ask}")
+            t.check(h.call("answer", sid=sid, req=ask["req"], decision="deny").get("ok") == 1, "no")
+            ended(h, sid, turn)
+
+        def fromafar(h, how, secs):
+            share(t, h, sid)
+            calls = [["shell", {"command": f"sleep {secs}"}], shot]
+            if how == "prompt":
+                t.check(phone(h, "prompt", sid, text=json.dumps(calls)).get("ok") == 1, "sent")
+            else:
+                h.send("prompt", sid=sid, text=json.dumps([["ask_user", q]] + calls))
+                ask = h.wait(lambda e: e.get("ev") == "ask" and e["kind"] == "question")
+                t.check(phone(h, "answer", sid, req=ask["req"], decision="allow",
+                              answers=[{"text": "Look at the desktop."}]).get("ok") == 1, "answered")
+            begun(h, f"sleep {secs}")
+            t.check(phone(h, "share", sid, on=0).get("ok") == 1, "and unshared")
+
+        turn = 5
+        for how in ("prompt", "answer"):
+            fromafar(h, how, f"1.{turn}")
+            asked(h, turn)
+            n = len(h.all("ask", sid))
+            h.send("prompt", sid=sid, text=look)
+            ended(h, sid, turn + 1)
+            t.check(len(h.all("ask", sid)) == n, "but not for the user's own words after it")
+            turn += 2
+        for how in ("prompt", "answer"):
+            fromafar(h, how, f"2{turn}")
+            h.call("cancel", sid=sid)
+            ended(h, sid, turn)
+            t.check(h.close() == 0, "closed")
+            h = t.headless(env=env)
+            t.check(h.call("open", sid=sid, attended=1, **{"from": 1 << 40}).get("ok") == 1, "opened")
+            t.check(h.call("continue", sid=sid).get("ok") == 1, "goes on")
+            asked(h, turn + 1)
+            h.send("prompt", sid=sid, text=look)
+            ended(h, sid, turn + 2)
+            t.check(len(h.all("ask", sid)) == 1, "until the user writes")
+            turn += 3
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -39662,6 +39827,27 @@ def share_tree(t):
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
 
+    # The parent open read-only here, as another process has it: once that
+    # is done, a phone gets the subagent's, and both are open for real
+    h = t.headless()
+    other = None
+    try:
+        share(t, h, sid)
+        other = t.headless()
+        other.call("open", sid=sid)
+        t.check(h.call("open", sid=sid, attended=1).get("readonly") == 1, "read-only")
+        refused(t, phone(h, "prompt", two, text="hi"), "another Prospero")
+        other.close()
+        other = None
+        t.check(phone(h, "prompt", two, text="hi").get("ok") == 1, "a phone's now")
+        ended(h, two, 3)
+        t.check(phone(h, "cancel", sid).get("ok") == 1, "and so is its parent")
+    finally:
+        if other:
+            other.close()
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
 
 @scenario(bound=20)
 def share_host(t):
@@ -39707,6 +39893,29 @@ def share_host(t):
         h.call("mode", sid=sid, mode="bypass")
         h.send("prompt", sid=sid, text=go)
         t.check("no host named" in result(5), "a phone can't steer it: not asked")
+
+        # Asked for by a phone that then ends the sharing, in a subagent
+        h.call("mode", sid=sid, mode="default")
+        sharerec(h, sid, lambda e: e["steer"])
+        slow = json.dumps([["shell", {"command": "sleep 1"}]] + json.loads(go))
+        t.check(phone(h, "prompt", sid, text=json.dumps(
+            [["task", {"description": "Hand it on", "prompt": slow}]])).get("ok") == 1, "sent")
+        kid = h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") != sid)["sid"]
+        # The user's word to the subagent leaves the task the phone's
+        t.check(h.call("steer", sid=kid, text="Take your time.").get("ok") == 1, "steered")
+        t.check(phone(h, "share", sid, on=0).get("ok") == 1, "and unshared")
+        ask = nextask(h, kid)
+        t.check(ask["kind"] == "host" and
+                "the latest message is from a mobile device" in ask["detail"],
+                f"asked all the same: {ask}")
+        h.call("answer", sid=kid, req=ask["req"], decision="deny")
+        ended(h, sid, 6)
+        e = [x for x in logged(t, kid) if x["ev"] == "user"][0]
+        t.check(e["via"] == "task" and e.get("phone") == PHONE, f"the log says who: {e}")
+        h.send("prompt", sid=sid, text=go)
+        seen = len(h.all("ask"))
+        t.check("no host named" in result(7) and len(h.all("ask")) == seen,
+                "but not for the user's own words after it")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -39789,7 +39998,6 @@ def share_wake(t):
         t.check(jobstays(h, far), "messaged and shared: its job goes on")
         t.check(jobstays(h, own), "as does one's that isn't shared")
         h.call("open", sid=kid, attended=1)
-        refused(t, phone(h, "prompt", kid, text="go on"), "works for isn't open")
         h.send("prompt", sid=kid, text="go on")
         ended(h, top, 2)
         t.check(jobstays(h, top), "told by its subagent and shared: its job goes on")
@@ -39854,7 +40062,8 @@ def share_park(t):
     """A shared session goes on being one as it is parked, closed by its
     window or not: a phone's prompt wakes it, and what that starts lives
     until sharing ends. Then it leaves memory as any closed one does, its
-    lock let go. One that is in no engine's memory is refused."""
+    lock let go. So does one in no engine's memory, which any command of a
+    phone's brings there, as closed as before."""
     boxed(t)
     h = t.headless(env=PARK)
 
@@ -39950,15 +40159,996 @@ def share_park(t):
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
 
+    h = t.headless(env=PARK)
+    try:
+        t.check(listentry(h, sid).get("shared") and h.call("status")["open"] == 0,
+                "shared still, and not open")
+        t.check(phone(h, "cancel", sid).get("ok") == 1 and
+                (h.call("status")["open"] == 1 or listentry(h, sid).get("parked")),
+                "any command opens it, though it may be parked again by now")
+        t.check(phone(h, "prompt", sid, text=UNDERWAY).get("ok") == 1, "as a prompt does")
+        ended(h, sid, 6)
+        t.check(jobstays(h, sid), "its job goes on")
+        t.check(phone(h, "share", sid, on=0).get("ok") == 1 and jobless(h, sid),
+                "until sharing ends")
+        gone(sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+# The phones' server (phoneserve.cpp), whose phones fake_phone.py plays
+
+SITE = fake_phone.SITE
+QUICK = {"PROSPERO_TEST_PHONE_SEC_MS": "50"}  # its seconds: a code's two minutes in 6 s
+
+
+def via(t):
+    """The host whose own programs alone reach a scenario's port, or None."""
+    return None if isinstance(t.host, LocalHost) else t.host.host
+
+
+class FarPhone(fake_phone.Phone):
+    raw = linktime(fake_phone.Phone.raw)
+    dial = linktime(fake_phone.Phone.dial)
+
+
+def newphone(t, port, *a, **kw):
+    return (FarPhone if via(t) else fake_phone.Phone)(port, *a, via=via(t), **kw)
+
+
+def afar(t, fn):
+    """fn, whose time is the link's if it does something at another host,
+    where it starts a PowerShell as a rule."""
+    return linktime(fn) if via(t) else fn
+
+
+def listens(t, port, *a, **kw):
+    return afar(t, fake_phone.listens)(port, *a, via=via(t), **kw)
+
+
+def until(h, pred, timeout=8):
+    """What phones says, once it is as pred has it, or in time isn't."""
+    deadline = time.monotonic() + timeout
+    while not pred(r := h.call("phones")) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return r
+
+
+def phoneconf(t, extra="", url=SITE):
+    """The configuration of a harness that phones reach at a port."""
+    port = fake_phone.freeport(via(t))
+    t.host.write(t.config, t.host.read(t.config) +
+                 f"[mobile]\nurl = {url}\nport = {port}\n" + extra)
+    return port
+
+
+def paired(t, h, port, name=PHONE):
+    """A phone, paired as a user does it."""
+    r = h.call("phone.pair")
+    t.check(r.get("ok") == 1 and r["url"] == f"{SITE}/#{r['code']}", f"a code: {r}")
+    p = newphone(t, port, r["code"])
+    r = p.post("/pair", {"name": name})
+    t.check(r["status"] == 200 and set(r) == {"key", "name", "status"}, f"paired: {r}")
+    p.key, p.name = r["key"], r["name"]
+    time.sleep(0.002)  # the next one is later, as they are listed by the ms
+    return p
+
+
+def nophone(t, h):
+    """No phone is connected any more."""
+    deadline = time.monotonic() + 5
+    while (on := any(x["on"] for x in h.call("phones")["phones"])) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    t.check(not on, "not connected any more")
+
+
+@scenario(bound=40)
+def phone_pair(t):
+    """A phone is paired once by the code that the user sees, for two
+    minutes, during which alone the port is open while nothing is shared.
+    Its key stays with it: here is a digest. Two phones never have one
+    name. Renamed, or unpaired, here or by another process, it is so at
+    once: its stream ends, and its key opens nothing."""
+    h = t.headless(env=QUICK)
+    try:
+        refused(t, h.call("phone.pair"), "set [mobile] url first")
+        t.check(h.call("phones").get("phones") == [], "none, and no url")
+        port = phoneconf(t)
+        deadline = time.monotonic() + 8
+        while not (r := h.call("phones"))["url"] and time.monotonic() < deadline:
+            time.sleep(0.05)  # the engine looks at the file now and then
+        t.check((r["url"], r["port"], r["listens"]) == (SITE, port, 0) and "pairing" not in r and
+                "why" not in r, f"set: {r}")
+        t.check(not listens(t, port, True, 0.3), "nothing listens yet")
+
+        r = h.call("phone.pair")
+        t.check(listens(t, port, True), "it listens for the phone")
+        code = r["code"]
+        t.check(re.fullmatch(r"[-\w]{22}", code) and r["url"] == f"{SITE}/#{code}", f"code: {r}")
+        nobody = newphone(t, port)
+        other = ("A" if code[0] != "A" else "B") + code[1:]
+        for key in (None, "", other, code[:-1], code + "x"):
+            r = nobody.post("/pair", {"name": "x"}, X_Prospero_Key=key)
+            t.check(r["status"] == 403 and "no longer valid" in r["err"], f"{key!r}: {r}")
+        t.check(h.call("phones")["listens"] == 1 and h.call("phones")["pairing"], "still")
+        r = nobody.post("/pair", {"name": "Pixel\n 8 "}, X_Prospero_Key=code)
+        t.check(r["status"] == 200 and r["name"] == "Pixel 8" and
+                re.fullmatch(r"[-\w]{43}", r["key"]), f"paired: {r}")
+        pixel = newphone(t, port, r["key"], r["name"])
+        h.wait(lambda e: e.get("ev") == "phones" and e.get("paired") == "Pixel 8")
+        r = nobody.post("/pair", {"name": "y"}, X_Prospero_Key=code)
+        t.check(r["status"] == 403, f"the code works once: {r}")
+        t.check("pairing" not in h.call("phones"), "nor is it offered any more")
+
+        # Nor for two that both came before either was paired
+        code = h.call("phone.pair")["code"]
+        body = json.dumps({"name": "Twin"}).encode()
+        both = [nobody.dial() for _ in range(2)]
+        for d in both:
+            d.send(nobody.head("POST", "/pair", len(body), X_Prospero_Key=code) + body[:5])
+        time.sleep(0.2)
+        for d in both:
+            d.send(body[5:])
+        got = sorted((d.ends(5), fake_phone.parsed(d.got)[0]) for d in both)
+        t.check(got == [(True, 200), (True, 403)], f"one of two: {got}")
+        t.check(h.call("phone.revoke", which="Twin").get("ok") == 1, "and only one is paired")
+        code = h.call("phone.pair")["code"]
+        r = nobody.post("/pair", {"name": "x"*1024}, X_Prospero_Key=code)
+        t.check(r["status"] == 413, f"no more than a name: {r}")
+
+        # Its key is good at once: there is just nothing to see
+        st = pixel.stream()
+        hello = st.wait(lambda x: "hello" in x)["hello"]
+        t.check(hello["phone"] == "Pixel 8" and hello["version"] and hello["now"] > 1e12, f"{hello}")
+        t.check(st.wait(lambda x: "sessions" in x)["sessions"] == [], "nothing is shared")
+        got = h.call("phones")["phones"]
+        t.check(len(got) == 1 and got[0]["name"] == "Pixel 8" and got[0]["on"] == 1 and
+                got[0]["paired"] > 1e12 and got[0]["seen"] >= got[0]["paired"], f"{got}")
+        pid = got[0]["id"]
+        kept = t.host.read(t.host.join(t.state, "phones", pid + ".json"))
+        digest = hashlib.sha256(pixel.key.encode()).hexdigest()
+        t.check(json.loads(kept)["key"] == digest and digest.startswith(pid) and
+                pixel.key not in kept, f"a digest is kept: {kept}")
+        folder = os.path.join(t.state, "phones")
+        posix = isinstance(t.host, LocalHost) and not t.host.windows
+        if posix:
+            mode = os.stat(os.path.join(folder, pid + ".json")).st_mode & 0o777
+            t.check(mode == 0o600, f"for the user alone: {mode:o}")
+            # Or another account could hold the lock, and none be revoked
+            mode = os.stat(folder).st_mode & 0o777
+            t.check(mode == 0o700, f"and so is the folder: {mode:o}")
+            os.chmod(folder, 0o755)
+
+        two = paired(t, h, port, "pixel 8")
+        t.check(two.name == "pixel 8 (2)", f"another name: {two.name}")
+        if posix:
+            mode = os.stat(folder).st_mode & 0o777
+            t.check(mode == 0o700, f"closed again: {mode:o}")
+        for bad in ("", " \t ", "\u0007"):
+            t.check(paired(t, h, port, bad).name.startswith("Mobile"), "a name all the same")
+        t.check([x["name"] for x in h.call("phones")["phones"]] ==
+                ["Pixel 8", "pixel 8 (2)", "Mobile", "Mobile (2)", "Mobile (3)"],
+                f"{h.call('phones')['phones']}")
+
+        # Renamed, by name or id
+        refused(t, h.call("phone.rename", which="nobody", name="x"), "no such device")
+        refused(t, h.call("phone.rename", which="Mobile", name=" "), "needs a name")
+        t.check(h.call("phone.rename", which="Mobile", name="PIXEL 8").get("ok") == 1, "renamed")
+        t.check(h.call("phone.rename", which=pid, name="Old one").get("ok") == 1, "by its id")
+        t.check([x["name"] for x in h.call("phones")["phones"]][:3] ==
+                ["Old one", "pixel 8 (2)", "PIXEL 8 (3)"], f"{h.call('phones')['phones']}")
+
+        # Unpaired here, and by another process
+        t.check(h.call("phone.revoke", which="old ONE").get("ok") == 1, "unpaired")
+        st.ends("unpaired", 3)
+        r = pixel.post("/stream", {})
+        t.check(r["status"] == 401 and "isn't paired" in r["err"], f"its key is no good: {r}")
+        refused(t, h.call("phone.revoke", which="Old one"), "no such device")
+        h.call("phone.pair")
+        st = two.stream()
+        st.wait(lambda x: "hello" in x)
+        rows = phonescmd(t)
+        t.check([x["name"] for x in rows[1]] == ["pixel 8 (2)", "PIXEL 8 (3)", "Mobile (2)",
+                                                 "Mobile (3)"], f"prospero mobile: {rows}")
+        t.check(phonescmd(t, "revoke", "pixel 8 (2)")[0] == 0, "revoked from outside")
+        st.ends("unpaired", 3)
+        t.check(two.post("/stream", {})["status"] == 401, "its key is no good")
+        t.check(phonescmd(t, "revoke", "pixel 8 (2)")[0] == 1, "it isn't there any more")
+        t.check(phonescmd(t, "bogus")[0] == 2, "usage")
+
+        # The code goes as the user closes it, and with its time
+        code = h.call("phone.pair")["code"]
+        t.check(h.call("phone.pair", on=0).get("ok") == 1, "closed")
+        t.check(listens(t, port, False, 3), "nothing listens")
+        h.call("phone.pair")
+        r = nobody.post("/pair", {"name": "y"}, X_Prospero_Key=code)
+        t.check(r["status"] == 403, f"an older code: {r}")
+        t.check(listens(t, port, False, 12), "its time is up")
+        t.check("pairing" not in h.call("phones"), "and it's said")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+def phonescmd(t, *args):
+    """prospero mobile: its exit code, and the phones it lists."""
+    p = t.host.popen(["mobile", *args, "--state", t.state], t.work, env=t.tmpenv)
+    out, _ = p.communicate(timeout=30)
+    return p.returncode, [json.loads(x) for x in out.splitlines()]
+
+
+@scenario(bound=40)
+def phone_refused(t):
+    """What isn't from the page at the url, by a paired phone, whole and
+    in time, is refused, each with the status that says why, and nothing
+    comes of it."""
+    port = phoneconf(t)
+    h = t.headless(env=QUICK)
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        p = paired(t, h, port)
+        good = {"do": "cancel", "sid": sid}
+        before = logbytes(t, sid)
+
+        def no(want, says, method="POST", path="/do", body=good, **headers):
+            what = f"{method} {path} {headers} {str(body)[:60]}"
+            status, head, data = p.ask(method, path, body, **headers)
+            t.check(status == want, f"{want} for {what}: {status} {data!r}")
+            t.check(head["connection"] == "close" and "no-store" in head["cache-control"] and
+                    head["x-content-type-options"] == "nosniff", f"{what}: {head}")
+            t.check(says in (data.decode() if method == "GET" else json.loads(data)["err"]),
+                    f"{what}: {data!r}")
+
+        t.check(p.do("cancel", sid) == {"ok": 1, "status": 200}, "as the page asks it")
+        for host in (f"127.0.0.1:{port}", "localhost", "PHONE.example:443"):
+            t.check(p.post("/do", good, Host=host, Origin=None)["status"] == 200, host)
+        for host in ("evil.example", "phone.example:8443", "phone.example.evil.example", "192.168.1.7"):
+            no(421, "isn't the address", Host=host)
+        no(400, "", Host=None)
+        for origin in ("https://evil.example", "null", "http://phone.example", "",
+                       "https://phone.example:8443"):
+            no(403, "own page", Origin=origin)
+        no(403, "over https", X_Forwarded_Proto="http")
+        for key in (None, "", "x"*43, p.key[:-1], p.key + "A", p.key.swapcase()):
+            no(401, "isn't paired", X_Prospero_Key=key)
+        for path in ("/", "/index.html", "/stream"):
+            no(404, "has no page", "GET", path)
+        for method in ("PUT", "DELETE", "OPTIONS", "PATCH"):
+            no(405, "only GET and POST", method)
+        for path in ("/", "/x", "/do/", "/do?x=1", "/pairs"):
+            no(404, "no such request", path=path)
+        no(411, "Content-Length", body=b"", Content_Length=None)
+        no(413, "too long", body=b"", Content_Length=(256 << 10) + 1)
+        for body in (b"", b"[]", b"{", b"7", b"\xff\xfe", b'{"do":"cancel"'):
+            no(400, "JSON object", body=body)
+        no(400, "can't do this", body={})
+        no(400, "sid must name", body={"do": "cancel"})
+        no(400, "sid must name", path="/stream", body={"sid": "../" + sid})
+        no(400, "sid must name", path="/stream", body={"sid": 7})
+        no(501, "", body=b"0\r\n\r\n", Content_Length=None, Transfer_Encoding="chunked")
+        t.check(p.raw(b"\x16\x03\x01\x02\x00\x01")[0] == 400, "TLS")
+        t.check(p.raw(b"GET / HTTP/1.1\r\nX: " + b"x"*9000)[0] == 431, "a long head")
+        t.check(p.raw(b"get / http/1.1\r\n\r\n")[0] == 400, "no HTTP")
+
+        # One that waits for the go-ahead before its body
+        d = p.dial()
+        body = json.dumps(good).encode()
+        d.send(p.head("POST", "/do", len(body), Expect="100-continue"))
+        t.check(d.wait(lambda got: got.endswith(b"\r\n\r\n"), 5) and
+                d.got == b"HTTP/1.1 100 Continue\r\n\r\n", f"go on: {d.got!r}")
+        d.send(body)
+        d.ends(5)
+        t.check(fake_phone.parsed(d.got.split(b"\r\n\r\n", 1)[1])[0] == 200,
+                f"then its answer: {d.got!r}")
+        d.close()
+
+        # Nothing, or half a request, is waited for a while (of 50 ms seconds)
+        for data, status in ((b"", 0), (b"POST /do HTTP/1.1\r\nHost: ", 0),
+                             (p.head("POST", "/do", 9) + b"{", 408)):
+            t.check(p.raw(data, 8)[0] == status, f"given up: {data[:30]!r}")
+        if isinstance(t.host, LocalHost):
+            idle = []
+            for i in range(17):
+                idle.append(p.dial())
+            t.check(idle[0].ends(0.3) and not idle[16].over,
+                    "the oldest without a key makes room")
+            t.check(p.do("cancel", sid)["status"] == 200, "others are served all the while")
+            for d in idle:
+                t.check(d.ends(5) and not d.got, "and all are closed in time")
+                d.close()
+        t.check(logbytes(t, sid) == before, "nothing came of it")
+        t.check(h.call("phones")["listens"] == 1, "it listens")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+def logbytes(t, sid):
+    """A session's log as its lines, of bytes as they come to a phone."""
+    data = t.host.read(t.host.join(t.state, "sessions", sid, "events.jsonl"))
+    return data.encode().splitlines(keepends=True)
+
+
+@scenario(bound=60)
+def phone_stream(t):
+    """A phone gets a session's log as it is, from where it says on, and
+    then what a window gets, in that order and as it comes; what waits,
+    streams and may be done now, as it opens in the middle of it all; and
+    nothing of a session that isn't shared."""
+    boxed(t)
+    port = phoneconf(t)
     h = t.headless()
     try:
-        for cmd, kw in [("prompt", {"text": "hi"}), ("cancel", {}), ("share", {"seen": 1}),
-                        ("share", {"on": 0})]:
-            refused(t, phone(h, cmd, sid, **kw), "no such open session")
-        t.check(listentry(h, sid).get("shared"), "shared still")
-        h.call("open", sid=sid)
-        t.check(phone(h, "prompt", sid, text="hi").get("ok") == 1, "open: it may")
-        ended(h, sid, 6)
+        sid, other = sharesess(t, h), sharesess(t, h)
+        h.send("prompt", sid=sid, text="hello")
+        ended(h, sid, 1)
+        share(t, h, sid)
+        p = paired(t, h, port)
+        st = p.stream(sid)
+        n = len(logbytes(t, sid))
+        got = st.wait(lambda x: "open" in x)["open"]
+        t.check(got == {"sid": sid, "lastseq": n, "from": 0}, f"{got}")
+        e = st.shared()
+        t.check(e["on"] == 1 and e["steer"] == 1 and e["until"], f"it may steer: {e}")
+        t.check(st.durable() == logbytes(t, sid), "all of the log, and as it is")
+        t.check([x["ev"] for x in st.recs if "ev" in x][n:n + 3] == ["live", "queue", "share"] and
+                st.all("queue")[0]["items"] == [] and st.all("live")[0]["state"] == "idle",
+                f"then its state: {st.recs[-4:]}")
+        t.check([next(iter(x)) for x in st.recs[:2]] == ["hello", "open"], "in order")
+        row = st.wait(lambda x: x.get("sessions"))["sessions"]
+        t.check(len(row) == 1 and (row[0]["sid"], row[0]["state"], row[0]["steer"]) ==
+                (sid, "idle", 1) and row[0]["cwd"] and row[0]["model"] == t.model, f"{row}")
+        with h.cond:
+            seen = len(h.events)
+        two = p.stream(sid)
+        two.shared()
+        h.call("status")
+        news = [x for x in h.events[seen:] if x.get("sid") == sid and
+                (x["ev"] != "share" or not x["steer"])]
+        t.check(not news, f"no news to the window, but for a later end: {news}")
+        two.close()
+
+        # A turn, as a window has it
+        first = len(st.recs)
+        with h.cond:
+            seen = len(h.events)
+        t.check(p.do("prompt", sid, text="slowly 12") == {"ok": 1, "status": 200}, "sent")
+        ended(h, sid, 2)
+        st.wait(lambda x: x.get("ev") == "turn.end" and x["turn"] == 2)
+        # But for the later end that the second stream brought, perhaps late
+        window = [x for x in h.events[seen:] if x.get("sid") == sid and
+                  x["ev"] not in ("reply", "share")]
+        mine = [x for x in st.recs[first:] if x.get("ev", "share") != "share"]
+        t.check(mine == window[:len(mine)] and len(window) - len(mine) < 3 and
+                len([x for x in mine if x["ev"] == "delta"]) >= 12,
+                f"as a window: {compact([x['ev'] for x in mine])} {compact([x['ev'] for x in window])}")
+        t.check(st.all("user")[-1]["phone"] == PHONE, "its own words, named")
+        t.check(st.durable() == logbytes(t, sid), "and as the log")
+        st.wait(lambda x: x.get("sessions") and x["sessions"][0]["state"] == "working")
+
+        # Another's, that isn't shared, is no business of it
+        h.send("prompt", sid=other, text="hushhush")
+        ended(h, other, 1)
+        for path in ("/stream", "/file"):
+            r = p.post(path, {"sid": other, "name": "img/1.png"})
+            t.check(r["status"] == 403 and "isn't shared" in r["err"], f"{path}: {r}")
+        r = p.post("/stream", {"sid": "20200101-000000-abcdef"})
+        t.check(r["status"] == 403, f"no such session: {r}")
+        st.take()
+        t.check(other not in b"".join(st.raw).decode() and
+                b"hushhush" not in b"".join(st.raw), "nor heard of")
+
+        # Again, from where it was; while a response streams, from its middle
+        st.close()
+        have = 5
+        t.check(p.do("prompt", sid, text="slowly 30")["ok"] == 1, "sent")
+        h.wait(lambda e: e.get("ev") == "delta" and "slow15 " in json.dumps(e))
+        st = p.stream(sid, have)
+        got = st.wait(lambda x: "open" in x)["open"]
+        t.check(got["from"] == have, f"{got}")
+        snap = st.wait(lambda x: x.get("ev") == "snapshot")["blocks"][0]["text"]
+        t.check(snap.startswith("slow0 ") and "slow15 " in snap, f"so far: {snap}")
+        st.wait(lambda x: x.get("ev") == "turn.end" and x["turn"] == 3)
+        later = "".join(x["text"] for x in st.all("delta"))
+        t.check(snap + later == "".join(f"slow{i} " for i in range(30)), f"goes on: {later}")
+        t.check(st.durable() == logbytes(t, sid)[have:], "what it lacked, and no more")
+        for seq, want in ((1 << 40, 0), (-3, 0), (len(logbytes(t, sid)), len(logbytes(t, sid)))):
+            two = p.stream(sid, seq)
+            t.check(two.wait(lambda x: "open" in x)["open"]["from"] == want, f"from {seq}")
+            two.shared()
+            t.check(two.durable() == logbytes(t, sid)[want:], f"from {seq}")
+            two.close()
+
+        # What waits, and the ask that does
+        slow = json.dumps([["shell", {"command": "sleep 1"}], ["write", {"path": "../o", "content": "x"}]])
+        p.do("prompt", sid, text=slow)
+        h.wait(lambda e: e.get("ev") == "tool.start" and "sleep 1" in json.dumps(e))
+        p.do("prompt", sid, text="and then")
+        two = p.stream(sid, 1 << 30)
+        q = two.wait(lambda x: x.get("ev") == "queue")["items"]
+        t.check([(x["text"], x["phone"]) for x in q] == [("and then", PHONE)], f"{q}")
+        ask = nextask(h, sid)
+        e = two.wait(lambda x: x.get("ev") == "share" and "ask" in x)
+        t.check(e["ask"]["req"] == ask["req"] and e["ask"]["allow"] == 0 and
+                "can't write there" in e["ask"]["why"], f"not a phone's: {e}")
+        t.check(two.wait(lambda x: x.get("sessions") and x["sessions"][0]["state"] == "ask"), "it asks")
+        two.close()
+        two = p.stream(sid)
+        e = two.shared()
+        t.check(e["ask"]["req"] == ask["req"], f"told as it opens: {e}")
+        t.check(p.do("answer", sid, req=ask["req"], decision="deny")["ok"] == 1, "denied")
+        two.wait(lambda x: x.get("ev") == "turn.end" and x["turn"] == 5)
+        t.check(two.durable() == logbytes(t, sid), "all of it")
+
+        # A phone's oldest stream makes room for a fifth
+        more = [p.stream() for _ in range(3)]
+        for x in more:
+            x.wait(lambda x: "sessions" in x)
+        st.ends("replaced")
+        for x in more:
+            x.close()
+        two.close()
+        for x in (st, two, *more):
+            rows = [x for x in x.recs if "sessions" in x]
+            t.check(all(a != b for a, b in zip(rows, rows[1:])), f"only as it changes: {rows}")
+        nophone(t, h)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def phone_do(t):
+    """A phone's few commands, each made anew from what counts in it: what
+    else it says never reaches the engine. A message comes once, though
+    the phone sends it again, not knowing whether it came through."""
+    boxed(t)
+    port = phoneconf(t)
+    h = t.headless()
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        p = paired(t, h, port)
+        users = lambda: [x["text"] for x in h.all("user", sid)]
+
+        r = p.do("prompt", sid, text="one", once="a", images=["x"], files=["y"], skill="z",
+                 mode="bypass", attended=0, phone="me", id=3, cmd="quit", sessions=[sid])
+        t.check(r == {"ok": 1, "status": 200}, f"text, and nothing else: {r}")
+        ended(h, sid, 1)
+        e = h.all("user", sid)[0]
+        t.check((e["phone"], e["once"]) == (PHONE, "a") and
+                not {"images", "files", "skill"} & set(e), f"{e}")
+        r = p.do("prompt", sid, text="one", once="a", images=["x"], files=["y"], skill="z",
+                 mode="bypass", attended=0, phone="me", id=3, cmd="quit", sessions=[sid])
+        t.check(r == {"ok": 1, "status": 200} and users() == ["one"], f"once is enough: {r}")
+        r = p.do("prompt", sid, text="two", once="a")
+        t.check(r["ok"] == 0 and "another message" in r["err"] and users() == ["one"],
+                f"another by that name: {r}")
+        for once in (None, "", "x"*65, 7):
+            r = p.do("prompt", sid, text="two", once=once)
+            t.check(r["status"] == 400 and "once must name" in r["err"], f"{once!r}: {r}")
+        two = paired(t, h, port, "Another")
+        t.check(two.do("prompt", sid, text="two", once="a")["ok"] == 1, "another phone's is another")
+        ended(h, sid, 2)
+        for text in ("", " \n", None, 7):
+            r = p.do("prompt", sid, text=text)
+            t.check(r["status"] == 400 and "text is required" in r["err"], f"{text!r}: {r}")
+
+        for what in ("model", "mode", "rename", "archive", "trash", "delete", "grant", "rewind",
+                     "shell", "compact", "file", "open", "close", "quit", "stop", "new", "list",
+                     "config.get", "config.set", "term.open", "share", "phone.pair", "", None, 7):
+            r = p.do(what, sid, on=1, mode="bypass", cmd="quit")
+            t.check(r["status"] == 400 and "a mobile device can't do this" in r["err"],
+                    f"{what}: {r}")
+
+        # Messages waiting, one taken back
+        p.do("prompt", sid, text=json.dumps([["shell", {"command": "sleep 60"}]]))
+        h.wait(lambda e: e.get("ev") == "tool.start" and "sleep 60" in json.dumps(e))
+        for what in ("steer", "prompt", "prompt", "steer"):
+            t.check(p.do(what, sid, text=f"a {what}", once=what)["ok"] == 1, what)
+        q = h.wait(lambda e: e.get("ev") == "queue" and len(e["items"]) == 2)["items"]
+        t.check([(x["kind"], x["phone"], x["once"]) for x in q] ==
+                [("steer", PHONE, "steer"), ("prompt", PHONE, "prompt")], f"each once: {q}")
+        for _ in range(2):  # by its name, its reply was lost
+            r = p.do("unqueue", sid, item=q[1]["id"], once="back")
+            t.check(r == {"ok": 1, "text": "a prompt", "status": 200}, f"{r}")
+        for phone, once in ((p, None), (p, "again"), (two, "back")):
+            r = phone.do("unqueue", sid, item=q[1]["id"], once=once)
+            t.check(r["ok"] == 0 and r["err"] and r["status"] == 200, f"gone: {r}")
+        r = p.do("unqueue", sid, item=q[1]["id"], once="x"*65)
+        t.check(r["status"] == 400 and "once must name" in r["err"], f"{r}")
+        t.check(p.do("call.stop", sid)["ok"] == 1, "the command stops")
+        ended(h, sid, 3)
+        t.check(users()[-1] == "a steer", "and the turn goes on")
+
+        # Paused, resumed, to the background, killed; and a turn stopped
+        p.do("prompt", sid, text=json.dumps([["shell", {"command": "sleep 61"}]]))
+        h.wait(lambda e: e.get("ev") == "tool.start" and "sleep 61" in json.dumps(e))
+        for what in ("pause", "continue", "background"):
+            t.check(p.do(what, sid)["ok"] == 1, what)
+        ended(h, sid, 4)
+        job = h.all("job.start", sid)[-1]["job"]
+        t.check(p.do("job.kill", sid, job=job)["ok"] == 1, "killed")
+        h.wait(lambda e: e.get("ev") == "job.end")
+        p.do("prompt", sid, text=json.dumps([["shell", {"command": "sleep 62"}]]))
+        h.wait(lambda e: e.get("ev") == "tool.start" and "sleep 62" in json.dumps(e))
+        t.check(p.do("cancel", sid)["ok"] == 1, "stopped")
+        h.wait(lambda e: e.get("ev") == "turn.end" and e["why"] == "cancel")
+
+        # Asks
+        path = t.host.join(t.base, "a.txt")
+        t.host.write(path, "needle\n")
+        calls = [["read", {"path": path}], ["read", {"path": path}], ["ask_user", {"questions": [
+            {"question": "Which?", "header": "One", "options": [
+                {"label": "A", "description": "a"}, {"label": "B", "description": "b"}]},
+            {"question": "Why?", "header": "Two", "options": [
+                {"label": "C", "description": "c"}, {"label": "D", "description": "d"}]}]}]]
+        turn = h.all("turn.end", sid)[-1]["turn"]
+        p.do("prompt", sid, text=json.dumps(calls))
+        ask = nextask(h, sid)
+        for how in ("always", "trust", "", None, "yes"):
+            r = p.do("answer", sid, req=ask["req"], decision=how)
+            t.check(r["status"] == 400 and "decision must be" in r["err"], f"{how}: {r}")
+        r = p.do("answer", sid, req="nonsense", decision="allow")
+        t.check(r["ok"] == 0 and r["err"], f"no such ask: {r}")
+        for _ in range(2):  # sent again by its name, as if its reply was lost
+            t.check(p.do("answer", sid, req=ask["req"], decision="allow", always=1, once="yes") ==
+                    {"ok": 1, "status": 200}, "read it")
+        t.check(p.do("answer", sid, req=ask["req"], decision="allow", once="so")["ok"] == 0,
+                "but another is late")
+        ask = nextask(h, sid, ask["seq"])
+        t.check(p.do("answer", sid, req=ask["req"], decision="deny", note="not again")["ok"] == 1,
+                "and not again")
+        ask = nextask(h, sid, ask["seq"])
+        for bad in ("A", [7], [{"pick": "0"}], [{"text": 7}], {"0": 1}, [{}]*33):
+            r = p.do("answer", sid, req=ask["req"], decision="allow", answers=bad)
+            t.check(r["status"] == 400 and "answers must be" in r["err"], f"{str(bad)[:40]}: {r}")
+        r = p.do("answer", sid, req=ask["req"], decision="allow",
+                 answers=[{"pick": [1], "more": 1}, {"text": "Because."}])
+        t.check(r["ok"] == 1, f"answered: {r}")
+        ended(h, sid, turn+1)
+        ends = [x["text"] for x in h.all("tool.end", sid)][-3:]
+        t.check("needle" in ends[0] and "not again" in ends[1] and "B" in ends[2] and
+                "Because." in ends[2], f"{ends}")
+        t.check([x for x in logged(t, sid) if x["ev"] == "grant"] == [], "nothing for good")
+
+        other = sharesess(t, h)
+        share(t, h, other)
+        st, st2, st3 = p.stream(sid), p.stream(other), p.stream()
+        st.shared()
+        st2.shared()
+        st3.wait(lambda x: len(x.get("sessions", [])) == 2)
+        t.check(p.do("unshare", sid) == {"ok": 1, "status": 200}, "shared no longer")
+        st.ends("unshared")
+        st3.wait(lambda x: "sessions" in x and [y["sid"] for y in x["sessions"]] == [other])
+        t.check(p.do("prompt", other, text="and this")["ok"] == 1, "the other is, still")
+        st2.wait(lambda x: x.get("ev") == "turn.end")
+        share(t, h, other, 0)
+        st2.ends("unshared")
+        t.check(not [x for x in st3.recs if "end" in x], "the list goes on")
+        st3.wait(lambda x: x is st3.recs[-1] and x.get("sessions") == [])
+        t.check(listens(t, port, True, 0), "a phone may be paired still")
+        r = p.do("prompt", sid, text="hi")
+        t.check(r["ok"] == 0 and "isn't shared" in r["err"], f"{r}")
+        h.call("phone.pair", on=0)
+        st3.ends("unshared")
+        t.check(listens(t, port, False, 5), "nothing to listen for")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def phone_again(t):
+    """A phone that doesn't know whether its message came through sends it
+    again by the name it has, and the session takes it once, in a later
+    process too, by its log, and though it was rewound since. One that
+    waited as Prospero closed was lost with it, and is taken then."""
+    boxed(t)
+    port = phoneconf(t)
+    h = t.headless()
+    try:
+        sid = sharesess(t, h)
+        p = paired(t, h, port)
+        r = p.do("prompt", sid, text="a prompt", once="prompt")
+        t.check(r["ok"] == 0 and "isn't shared" in r["err"], f"not taken: {r}")
+        share(t, h, sid)
+        for k, what in enumerate(("prompt", "steer")):
+            t.check(p.do(what, sid, text=f"a {what}", once=what)["ok"] == 1, what)
+            ended(h, sid, k+1)
+        p.do("prompt", sid, text=json.dumps([["shell", {"command": "sleep 60"}]]), once="long")
+        h.wait(lambda e: e.get("ev") == "tool.start" and "sleep 60" in json.dumps(e))
+        t.check(p.do("prompt", sid, text="lost", once="lost")["ok"] == 1, "one waits")
+        h.wait(lambda e: e.get("ev") == "queue" and len(e["items"]) == 1)
+        st = p.stream(sid)
+        st.shared()
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    st.ends("closing")
+
+    def users():
+        return [x["once"] for x in logged(t, sid) if x["ev"] == "user"]
+
+    was = users()
+    t.check(was == ["prompt", "steer", "long"], f"the log names them: {was}")
+    h = t.headless()
+    try:
+        for what in ("prompt", "steer"):
+            r = p.do("prompt", sid, text=f"a {what}", once=what)
+            t.check(r == {"ok": 1, "status": 200}, f"{what} came through: {r}")
+        r = p.do("prompt", sid, text="other words", once="steer")
+        t.check(r["ok"] == 0 and "another message" in r["err"], f"not this one: {r}")
+        t.check(users() == was and not h.all("turn", sid), "none of them again")
+        t.check(p.do("prompt", sid, text="lost", once="lost")["ok"] == 1, "but this one, now")
+        n = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)["turn"]
+        t.check(users() == was + ["lost"], f"once: {users()}")
+        r = h.call("cut", sid=sid, turn=n)
+        t.check(r.get("ok") == 1, f"rewound: {r}")
+        r = p.do("prompt", sid, text="lost", once="lost")
+        t.check(r == {"ok": 1, "status": 200}, f"it came through: {r}")
+        t.check(p.do("prompt", sid, text="new", once="new")["ok"] == 1, "a new one")
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and e["turn"] > n)
+        t.check(users() == was + ["lost", "new"], f"and only that: {users()}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def phone_quit(t):
+    """While Prospero closes, which a plugin's request still under way
+    holds up, its phones hear that it does, and not that nothing is
+    shared: their streams end at once, what one asks for is refused for
+    now, and nothing listens any more."""
+    port = phoneconf(t)
+    slow = 5 if via(t) else 1
+    plugin(t, "ntfy", "ntfy", topic=t.nonce + "slow", _hosts="ntfy.sh")
+    h = t.headless(env=webenv(t))
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        p = paired(t, h, port)
+        st, ls, late = p.stream(sid), p.stream(), p.dial()
+        st.shared()
+        ls.wait(lambda x: x.get("sessions"))
+        body = json.dumps({"do": "prompt", "sid": sid, "text": "[]", "once": "late"}).encode()
+        late.send(p.head("POST", "/do", len(body)) + body[:-1])
+        h.send("prompt", sid=sid, text="[]")
+        ended(h, sid, 1)
+        t.check(len(ntfyposts(t, t.nonce + "slow", 1)) == 1, "the plugin tells of it")
+        h.send("quit")
+        st.ends("closing", slow)
+        ls.ends("closing", slow)
+        t.check(listens(t, port, False, slow), "nothing listens")
+        if not via(t):
+            late.send(body[-1:])
+            t.check(late.ends(slow), "answered")
+            status, _, got = fake_phone.parsed(late.got)
+            t.check(status == 503 and b"Prospero is closing" in got, f"for now: {status} {got}")
+            t.check(h.p.poll() is None, "it is closing still")
+        late.close()
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def phone_file(t):
+    """The images of a shared session, whole and by their names alone:
+    no other file of it, nor any outside."""
+    port = phoneconf(t)
+    h = t.headless()
+    try:
+        sid, other = sharesess(t, h), sharesess(t, h)
+        share(t, h, sid)
+        p = paired(t, h, port)
+        big = PNG + bytes(random.randrange(256) for _ in range(1 << 10)) * 3000
+        for x in (sid, other):
+            attached(t, h, x, PNG)
+        attached(t, h, sid, JPG, name="img/2.jpg", mime="image/jpeg", w=640, h=480)
+        t.host.write(t.host.join(t.state, "sessions", sid, "img", "3.png"), big)
+        for name, want, mime in (("img/1.png", PNG, "image/png"), ("img/2.jpg", JPG, "image/jpeg"),
+                                 ("img/3.png", big, "image/png")):
+            status, head, data = p.ask("POST", "/file", {"sid": sid, "name": name})
+            t.check(status == 200 and data == want and head["content-type"] == mime,
+                    f"{name}: {status} {head} {len(data)}")
+        t.host.mkdir(t.host.join(t.state, "sessions", sid, "out"))
+        t.host.write(t.host.join(t.state, "sessions", sid, "out", "call_1.txt"), "output")
+        t.host.write(t.host.join(t.state, "sessions", sid, "img", "4.png"), "no image")
+        for name in ("events.jsonl", "lock", "shared", "title", "img", "img/", "img/9.png",
+                     "img/4.png", "out/call_1.txt", "../" + other + "/img/1.png",
+                     "img/../../" + other + "/img/1.png", "img\\1.png", "/etc/hosts",
+                     "img/1.png/", "./img/1.png", "", None, 7):
+            r = p.post("/file", {"sid": sid, "name": name})
+            t.check(r["status"] == 404 and "no such image" in r["err"], f"{name}: {r}")
+        if isinstance(t.host, LocalHost) and not t.host.windows:
+            os.symlink(os.path.join(t.state, "sessions", other, "img", "1.png"),
+                       os.path.join(t.state, "sessions", sid, "img", "5.png"))
+            t.check(p.post("/file", {"sid": sid, "name": "img/5.png"})["status"] == 404,
+                    "nor by a link")
+        r = p.post("/file", {"sid": other, "name": "img/1.png"})
+        t.check(r["status"] == 403 and "isn't shared" in r["err"], f"{r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def phone_closed(t):
+    """A session shared before a restart is there for its phones, though
+    nobody opened it since: it comes into memory as a phone opens it, and
+    so does the session that a subagent works for. One that isn't shared
+    doesn't."""
+    boxed(t)
+    port = phoneconf(t)
+    h = t.headless()
+    try:
+        sid, own = sharesess(t, h), sharesess(t, h)
+        share(t, h, sid)
+        h.send("prompt", sid=sid, text="go")
+        kid = nextask(h)["sid"]
+        h.call("answer", sid=kid, req=nextask(h)["req"], decision="deny")
+        ended(h, sid, 1)
+        h.send("rename", sid=sid, title="From before")
+        p = paired(t, h, port)
+        st = p.stream(sid)
+        st.shared()
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    st.ends("closing")
+    t.check(listens(t, port, False), "nothing listens")
+    probes = []
+    r = t.run("slowly 12", watch=lambda ev, p: ev.get("ev") == "delta" and
+              probes.append(listens(t, port, True, 0)))
+    t.check(r.rc == 0 and len(probes) >= 3 and not any(probes), f"nor does a run: {r.rc} {probes}")
+
+    h = t.headless(env=QUICK)
+    try:
+        t.check(listens(t, port, True), "shared still, so it listens at once")
+        st = p.stream()
+        row = st.wait(lambda x: x.get("sessions"))["sessions"]
+        t.check(len(row) == 1 and (row[0]["sid"], row[0]["title"], row[0]["state"]) ==
+                (sid, "From before", "idle") and row[0]["model"] == t.model and
+                row[0]["until"] > row[0]["at"] > 1e12, f"{row}")
+        t.check(h.call("status")["open"] == 0, "nothing is open")
+        st.close()
+        nophone(t, h)
+        st = p.stream()
+        t.check(st.wait(lambda x: "sessions" in x)["sessions"] == row, "the same for the next")
+
+        # In use by another process, it is that one's meanwhile, and
+        # nothing is left for this one to listen for
+        runs = []
+        run = threading.Thread(target=lambda: runs.append(t.run("slowly 50", resume=sid)))
+        run.start()
+        st.wait(lambda x: x.get("sessions") == [])
+        r = p.post("/stream", {"sid": sid})
+        t.check(r["status"] == 403 and "another Prospero" in r["err"], f"{r}")
+        st.ends("unshared")
+        t.check(listens(t, port, False, 1), "nothing listens")
+        run.join()
+        t.check(runs[0].rc == 0, f"run exit {runs[0].rc}")
+        t.check(listens(t, port, True), "this one has it again")
+        st = p.stream()
+        st.wait(lambda x: x.get("sessions"))
+        for x in (own, "20200101-000000-abcdef"):
+            r = p.post("/stream", {"sid": x})
+            t.check(r["status"] == 403 and "isn't shared" in r["err"], f"{r}")
+        t.check(h.call("status")["open"] == 0, "nor by that")
+
+        two = p.stream(kid)
+        two.shared()
+        t.check(two.durable() == logbytes(t, kid), "the subagent's log")
+        t.check(h.call("status")["open"] == 2, "with the one it works for")
+        got = st.wait(lambda x: len(x.get("sessions", [])) == 2)["sessions"]
+        t.check((got[1]["sid"], got[1]["parent"], got[1]["depth"]) == (kid, sid, 1), f"{got}")
+        t.check(p.do("prompt", sid, text="hi")["ok"] == 1, "it steers")
+        ended(h, sid, 3)
+        st.wait(lambda x: x.get("sessions") and x["sessions"][0].get("steer") == 1)
+        t.check(not h.all("overflow"), "in order")
+
+        # Open in another process, it is that one's
+        other = t.headless()
+        try:
+            t.check(other.call("open", sid=own, attended=1).get("ok") == 1, "open")
+            share(t, other, own)
+            r = p.post("/stream", {"sid": own})
+            t.check(r["status"] == 403, f"another's: {r}")
+        finally:
+            other.close()
+        st.wait(lambda x: own in [y["sid"] for y in x.get("sessions", [])])
+        t.check(p.do("prompt", own, text="hi")["ok"] == 1, "this one's, once that let go of it")
+        ended(h, own, 1)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def phone_port(t):
+    """Where another program has the port, the engine says so, and takes it
+    once it is free; two harnesses with one state directory share it the
+    same way. Another port, or no url, holds at once."""
+    port = phoneconf(t)
+    local = isinstance(t.host, LocalHost)
+    if local:
+        s = socket.socket()
+        s.bind(("127.0.0.1", port))
+        s.listen()
+    h = t.headless(env=QUICK)
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        if local:
+            h.wait(lambda e: e.get("ev") == "phones")
+            r = h.call("phones")
+            t.check(r["listens"] == 0 and f"can't listen on port {port}" in r["why"], f"{r}")
+            s.close()
+        t.check(listens(t, port, True), "free: it listens")
+        deadline = time.monotonic() + 5
+        while not h.call("phones")["listens"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        r = h.call("phones")
+        t.check(r["listens"] == 1 and "why" not in r, f"and says so: {r}")
+        try:
+            lan = lanaddress("192.0.2.1") if local else t.host.host
+        except OSError:
+            lan = "127.0.0.1"  # no network
+        if lan != "127.0.0.1":
+            t.check(listens(t, port, False, 0, to=lan), f"to nobody else, at {lan}")
+        p = paired(t, h, port)
+        st = p.stream(sid)
+        st.shared()
+
+        two = t.headless(env=QUICK)
+        try:
+            other = sharesess(t, two)
+            share(t, two, other)
+            two.wait(lambda e: e.get("ev") == "phones")
+            t.check("can't listen" in two.call("phones")["why"], "taken by the first")
+            t.check(p.post("/stream", {"sid": other})["status"] == 403, "which has no say in it")
+            rc = h.close()
+            t.check(rc == 0, f"headless exit {rc}")
+            st.ends("closing")
+            t.check(listens(t, port, True), "the second has it now")
+            st = p.stream(other)
+            st.shared()
+            t.check(st.all("session")[0]["sid"] == other, "and shows its own")
+        finally:
+            rc = two.close()
+        t.check(rc == 0, f"headless exit {rc}")
+    finally:
+        h.close()
+
+    h = t.headless(env=QUICK)
+    try:
+        t.check(listens(t, port, True), "shared still")
+        conf = t.host.read(t.config)
+        new = fake_phone.freeport(via(t))
+        t.host.write(t.config, conf.replace(f"port = {port}", f"port = {new}"))
+        deadline = time.monotonic() + 8
+        while h.call("phones")["port"] != new and time.monotonic() < deadline:
+            time.sleep(0.05)
+        t.check(listens(t, new, True) and listens(t, port, False), "at another port")
+        t.host.write(t.config, conf.replace(f"url = {SITE}", ""))
+        while h.call("phones")["url"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        t.check(listens(t, new, False) and listens(t, port, False, 0), "nowhere, without a url")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def phone_behind(t):
+    """A phone that reads slowly, or not for a while, holds nobody up, and
+    misses nothing of the log: it is read again from there, and the rest
+    of the session's state comes once it has caught up. One that reads
+    nothing for a minute is let go."""
+    port = phoneconf(t)
+    h = t.headless()
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        p, away = paired(t, h, port), paired(t, h, port, "Away")
+        st = p.stream(sid, slow=True)
+        for turn in range(1, 9):
+            h.send("prompt", sid=sid, text="long 900")
+            ended(h, sid, turn)
+        size = sum(len(x) for x in logbytes(t, sid))
+        t.check(size > 7 << 20, f"a log of {size} bytes")
+        # Longer than it needs to catch up, however slow all that is
+        h.send("prompt", sid=sid, text="slowly 600")
+        h.wait(lambda e: e.get("ev") == "delta" and "slow3 " in json.dumps(e))
+        st.d.reads.set()
+        st.wait(lambda x: x.get("ev") == "snapshot" and "slow3 " in json.dumps(x), 25)
+        st.wait(lambda x: x.get("ev") == "delta" and "slow" in x["text"])
+        t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+        st.wait(lambda x: x.get("ev") == "turn.end" and x["turn"] == 9)
+        t.check(st.durable() == logbytes(t, sid), "every line of the log, once")
+        st.take()
+        last = max(i for i, x in enumerate(st.recs) if x.get("ev") == "turn.end" and x["turn"] == 8)
+        snaps = [x for x in st.recs[last:] if x.get("ev") == "snapshot"]
+        t.check(snaps and "slow3 " in snaps[-1]["blocks"][0]["text"], f"what streams: {snaps}")
+        at = st.recs.index(snaps[-1])
+        said = snaps[-1]["blocks"][0]["text"] + "".join(x["text"] for x in st.recs[at:]
+                                                          if x.get("ev") == "delta")
+        kept = st.all("assistant")[-1]["blocks"][0]["text"]
+        t.check(len(said) > len(snaps[-1]["blocks"][0]["text"]) and said == kept and
+                said.startswith("slow0 slow1 "), f"and goes on: {said} {kept}")
+        big = [x for x in st.recs if x.get("ev") == "delta" and "slow" not in x["text"]]
+        t.check(sum(len(x["text"]) for x in big) < 4 << 20, "not all that streamed meanwhile")
+        st.close()
+        t.check([x for x in h.all("overflow")] == [], "the window missed nothing")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless(env=QUICK)  # whose minute is 3 s
+    try:
+        until(h, lambda r: r["listens"])
+        t0 = time.monotonic()
+        st, gone = p.stream(sid), away.stream(sid, slow=True)
+        r = until(h, lambda r: time.monotonic() - t0 > 2.5 and not r["phones"][1]["on"], 20)
+        t.check([(x["name"], x["on"]) for x in r["phones"]] == [(p.name, 1), ("Away", 0)],
+                f"one was let go: {r}")
+        gone.d.reads.set()
+        t.check(gone.d.ends(5) and len(gone.d.got) < size, "in the middle")
+        gone.close()
+        st.close()
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def phone_day(t):
+    """Sharing goes on for as long as a phone has the session open, and a
+    day more, 2.9 s here: then the port closes, too."""
+    port = phoneconf(t)
+    h = t.headless(env=dict(SHORT, PROSPERO_TEST_PHONE_SEC_MS="50"))
+    try:
+        sid, two = sharesess(t, h), sharesess(t, h)
+        p = paired(t, h, port)
+        share(t, h, sid)
+        st = p.stream(sid)
+        st.shared()
+        share(t, h, two)
+        t0 = time.monotonic()
+        h.wait(lambda e: e.get("ev") == "share" and e["sid"] == two and not e["on"])
+        t.check(time.monotonic() - t0 > 2, "a day without a phone")
+        time.sleep(3)
+        t.check(not [x for x in st.recs if "end" in x] and listentry(h, sid).get("shared"),
+                "open on a phone: shared still")
+        t.check(st.wait(lambda x: "beat" in x), "told that all is well")
+        st.close()
+        t0 = time.monotonic()
+        h.wait(lambda e: e.get("ev") == "share" and e["sid"] == sid and not e["on"])
+        t.check(time.monotonic() - t0 > 2, "a day later")
+        t.check(listens(t, port, False), "nothing listens")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    # The window hears of the new time as well, once in ten minutes, 1.5 s
+    h = t.headless(env={"PROSPERO_TEST_MINUTE_MS": "150"})
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        until = sharerec(h, sid)["until"]
+        p = paired(t, h, port, "Two")
+        time.sleep(1.6)
+        st = p.stream(sid)
+        t0 = time.monotonic()
+        later = st.shared()["until"]
+        t.check(later > until + 1000, f"a day from now: {later - until}")
+        sharerec(h, sid, lambda e: e["until"] >= later)
+        t.check(time.monotonic() - t0 < 1, "at once")
+        st.close()
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

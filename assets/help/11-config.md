@@ -623,5 +623,9 @@ through this computer, which keeps its secrets
   [Instructions and skills](help:instructions).
 - **`[remote NAME]`** and **`[host]`**: see
   [Hosts and remotes](help:hosts).
+- **`[mobile]`**: where paired mobile devices reach the sessions shared
+  with them: `url`, the https address of what passes their requests on to
+  this computer (unset by default: nothing listens), and `port`, where
+  that finds Prospero here (8731).
 - **`[desktop]`**: see [Desktop control](help:desktop).
 - **`[web]`**: see [Web search](help:web).

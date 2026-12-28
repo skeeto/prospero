@@ -131,6 +131,15 @@ static void testcfgschema(Test *t)
         {"role", "network", "full", CFG_BAD, 1},
         {"role", "network", "external", CFG_OK, 1},
         {"role", "network", "nonne", CFG_ODD, 1},
+        {"mobile", "url", "https://mac.tail1234.ts.net", CFG_OK, 0},
+        {"mobile", "url", "https://mac.tail1234.ts.net/phone", CFG_BAD, 0},
+        {"mobile", "url", "http://localhost:8731", CFG_OK, 0},
+        {"mobile", "url", "http://192.168.1.20:8731", CFG_BAD, 0},
+        {"mobile", "url", "https://mac.tail1234.ts.net", CFG_BAD, 1},
+        {"mobile", "port", "65535", CFG_OK, 0},
+        {"mobile", "port", "65536", CFG_BAD, 0},
+        {"mobile", "port", "0", CFG_BAD, 0},
+        {"mobile", "port", "8731", CFG_BAD, 1},
         {"guard", "roots", "/a; ~/b; ~; C:\\x; //srv/share", CFG_OK, 0},
         {"guard", "roots", "/a; b", CFG_ODD, 0},
         {"guard", "roots", ";;", CFG_OK, 0},
@@ -490,7 +499,7 @@ static void testcfgvalidate(Test *t)
         "/c/prospero.ini:21:2: warning: unknown section kind \"provider\", "
         "expected endpoint, model, role, guard, sandbox, tools, shell, instructions, "
         "plan, skills, memory, worktree, sessions, ui, theme, terminal, desktop, web, "
-        "host, remote, container, mcp, command or plugin\n"
+        "host, mobile, remote, container, mcp, command or plugin\n"
         "/c/prospero.ini:23:8: warning: [guard] takes no name, or its "
         "settings are unused\n"
         "/c/team.ini:4:7: error: a plaintext secret in an included file is "
@@ -2008,6 +2017,8 @@ static void testcfgjson(Test *t)
         "web//searches=200*\n"
         "host//idle_exit=600*\n"
         "host//grace=10800*\n"
+        "mobile//url=*\n"
+        "mobile//port=8731*\n"
         "container//runtime=auto*\n"
         "container//network=false*\n"
         "container//cpus=*\n"

@@ -54,6 +54,7 @@ import zlib
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fake_phone  # noqa: E402
 import fake_provider  # noqa: E402
 import pids as P  # noqa: E402
 from fake_provider import S, chunk, finish  # noqa: E402
@@ -1517,6 +1518,41 @@ def idle_shared(t):
     t.check(gone(pid, 10), "the host exited once sharing ended")
     t.check(not os.path.exists(os.path.join(t.state, "sessions", sid, "shared")),
             "which its sidecar no longer says")
+
+
+@scenario
+def idle_phone(t):
+    """A host serves the phones of its sessions, whoever is connected: a
+    client pairs one, which every client hears of, shares a session with
+    it and goes. The phone has the session still, and the host exits once
+    it is shared no longer."""
+    port = fake_phone.freeport()
+    t.write_config(t.args.url, f"[mobile]\nurl = {fake_phone.SITE}\nport = {port}\n")
+    c = Client(t)
+    s = c.attach(extra=("--idle", "1"), env=dict(t.env, PROSPERO_TEST_PHONE_SEC_MS="50"))
+    c.call("hello")
+    pid = t.hostpids()[0]
+    other = Client(t)
+    so = other.attach()
+    other.call("hello")
+    p = fake_phone.Phone(port, c.call("phone.pair")["code"])
+    p.key = p.post("/pair", {"name": "Pixel 8"})["key"]
+    so.wait(lambda r: r.get("ev") == "phones" and r.get("paired") == "Pixel 8",
+            what="news of the phone at the other client")
+    sid = c.call("new", cwd=t.work)["sid"]
+    t.check(c.call("share", sid=sid).get("ok") == 1, "shared")
+    st = p.stream(sid)
+    st.shared()
+    c.send("prompt", sid=sid, text="go")
+    st.wait(lambda r: r.get("ev") == "delta")
+    so.disconnect()
+    s.disconnect()
+    st.wait(lambda r: r.get("ev") == "turn.end")
+    t.check(not gone(pid, 2.5), "the host exited while a phone had a session open")
+    t.check([x.decode() for x in st.durable()] == t.log(sid), "the phone has all of the log")
+    t.check(p.do("unshare", sid)["ok"] == 1, "shared no longer")
+    st.ends("unshared")
+    t.check(gone(pid, 10), "the host exited once nothing was shared")
 
 
 @scenario
@@ -7832,7 +7868,7 @@ def main():
             try:
                 r = SCENARIOS[name](t)
                 status, why = ("skip", "") if r == "skip" else ("ok", "")
-            except Failure as e:
+            except (Failure, fake_phone.Failure) as e:
                 status, why = "FAIL", str(e)
             except Exception:
                 status, why = "FAIL", traceback.format_exc()

@@ -117,6 +117,7 @@ enum : u32 {
     MAIL_CTR,         // a container job's answer, for subagents (hostlink.cpp)
     MAIL_FS,          // an fs.read, fs.stat or dir job's end (fswork.cpp)
     MAIL_PLUGFS,      // a plugin's file job's end (plugin.cpp, fswork.cpp)
+    MAIL_PHONE,       // the phones' server: a command, by its id (phoneserve.cpp)
 };
 static_assert(MAIL_FS == 108);
 
@@ -570,6 +571,7 @@ struct UpShell {
 struct Share {
     Str sid;
     i64 used;  // epoch ms: when a phone last had it open, or it was shared
+    b32 away;  // another process has it open, and shares it meanwhile
 };
 
 // A session that its frontends closed while phones share it: it closes
@@ -945,6 +947,20 @@ struct Titler {
     i32       yields; // times stopped for another's request (titleyield)
 };
 
+// The phone that a message is from, if any: its name, and the one it
+// gave the message (once), by which the same sent again is known.
+struct FromPhone {
+    Str name;
+    Str once;
+};
+
+// A message that a phone sent and a session took, by those names and by
+// its text, as hashes (phonetwice).
+struct PhoneSent {
+    u64 name;
+    u64 text;
+};
+
 // A message from the user waiting to be taken in, which the user may
 // withdraw until then (unqueue) by its id, unique in its session.
 struct Queued {
@@ -955,7 +971,7 @@ struct Queued {
     Slice<MsgSess>  sessions;
     Str             skill;  // the one it invokes, if any (skillinvoke)
     i64             at;     // the log's last record as it was typed
-    Str             phone;  // the phone it is from, by its name, if any
+    FromPhone       phone;
 };
 
 // A worktree session's worktree, as its session record has it, and its
@@ -1246,6 +1262,9 @@ struct Session {
     i32          left;       // LEFT_*: closed while phones share it
     u64          sharesig;   // of what sharetell last told, 0 for nothing,
     b32          shareask;   // with an ask that waits
+    Str          byphone;    // the phone that the latest message or answer
+                             // there is from, by its name, or null (phoneword)
+    Slice<PhoneSent> phonesent;
     b32          listedbusy; // frontends list it at work, or with jobs,
                              // and are told once it isn't (listagain)
     b32          stopped;    // the user stopped it, and has started no
@@ -1467,6 +1486,7 @@ struct WtWait {
 // Engine functions take scratch by value, so that whatever a caller has
 // allocated in its own scratch stays intact below them.
 struct Terms;  // ptyhost.cpp
+struct Phones; // phoneserve.cpp
 struct DebugHost;
 
 // What fs.read, fs.stat and dir read of the engine, on a worker: set
@@ -1547,7 +1567,8 @@ struct Engine {
     Terms      *terms;    // terminals' shells (ptyhost.cpp)
     DebugHost  *debug;    // the plugins' debugging (debughost.cpp)
     b32         gui;      // the GUI's own engine, in its process
-    b32         stays;    // it stays up, so it calls its plugins' services
+    b32         stays;    // it stays up, so it calls its plugins' services,
+                          // and phones may reach it (phoneserve.cpp)
     Slice<Str>  distros;  // the WSL distros installed, as last listed
     Str         ctrname;  // the container runtime, docker or podman, for
     Str         ctrpath;  // subagents (hostlink.cpp): its program, and
@@ -1578,6 +1599,7 @@ struct Engine {
     Slice<Share> shareends;  // and those that no longer are, though their
                           // sidecars, as of then, couldn't go (shareget)
     b32         sharesread;  // once they were read (sharescan)
+    Phones     *phones;   // their server (phoneserve.cpp)
     PrefillLine plines[16];  // prompt processing's lines, by endpoint and model
     u64         pserial;
 };
@@ -1590,6 +1612,20 @@ struct Engine {
 static void emit(Engine *e, Str line)
 {
     mailpost(e->out, MAIL_OUT, 0, line, 0);
+}
+
+// What the phones' server takes of it (phoneserve.cpp)
+static iz   emitmax(Engine *);
+static b32  phonesreply(Engine *, i64 id, Str line);
+static b32  phonesonly(Session *, Str line);
+static void phonesrecord(Session *, Str line, i64 seq);
+
+// A reply, to whoever sent the command: a frontend, or that server.
+static void emitreply(Engine *e, i64 id, Str line)
+{
+    if (!phonesreply(e, id, line)) {
+        emit(e, line);
+    }
 }
 
 static EvOut sbegin(Session *s, Buf *b, i32 ev)
@@ -1614,16 +1650,23 @@ static void ssend(Session *s, EvOut *w)
 {
     if (!evdurable(w->ev)) {
         Str line = evend(w);
+        if (phonesonly(s, line)) {
+            return;
+        }
         emit(s->e, line);
+        phonesrecord(s, line, 0);
         plugrecords(s->e, w->ev, line);
         return;
     }
+    i64 last = s->log.seq;
     Str line = logappend(&s->log, w);
+    i64 seq  = s->log.seq>last ? s->log.seq : 0;  // it's there, if not synced
     if (!line.data) {
         // The log is broken (a full disk): keep the frontend informed
         line = cuthead(finish(w->json.b), w->start);
     }
     emit(s->e, line);
+    phonesrecord(s, line, seq);
     plugrecords(s->e, w->ev, line);
 }
 
@@ -1894,6 +1937,16 @@ static void live(Session *s)
     }
 }
 
+static void putfromphone(JsonOut *w, FromPhone p)
+{
+    if (p.name.len) {
+        putstrkey(w, "phone", p.name);
+    }
+    if (p.once.len) {
+        putstrkey(w, "once", p.once);
+    }
+}
+
 // What waits to be taken in: steers, which the next step takes, then
 // prompts, each for a turn of its own (a steer whose turn ends first
 // follows them, as one more). Sent as it changes, emptied included, and
@@ -1903,7 +1956,7 @@ static void live(Session *s)
 static void sendqueue(Session *s, Arena scratch)
 {
     iz n      = s->steers.len + s->queued.len;
-    iz budget = mailmax(s->e->out) / 8;
+    iz budget = emitmax(s->e) / 8;
     iz share  = budget / (n ? n : 1);
     share = share<(iz)QUEUE_SHOW ? share : (iz)QUEUE_SHOW;
     Buf   b(&scratch, 256 + n*(128 + share));
@@ -1934,9 +1987,7 @@ static void sendqueue(Session *s, Arena scratch)
         if (q.files.len) {
             putintkey(&w.json, "files", q.files.len);
         }
-        if (q.phone.len) {
-            putstrkey(&w.json, "phone", q.phone);
-        }
+        putfromphone(&w.json, q.phone);
         putend(&w.json);
     }
     putend(&w.json);
@@ -2261,17 +2312,20 @@ static Slice<Str> geturls(Arena *a, Json *list)
 
 static void lastactput(Session *, Arena, i64);
 
+static Str phoneword(Session *);  // share.cpp
+
 // Log a user record and append its message: the images in perm. A
 // task's names the URLs in its prompt that the parent saw (webvouch),
-// and one from a phone names that. It says so if a stranger's text still
-// counts after it: its parent's, for a task, or one that came after it
-// was typed (userinput).
+// and one from a phone names that, as does a task that goes back to one.
+// It says so if a stranger's text still counts after it: its parent's,
+// for a task, or one that came after it was typed (userinput).
 static void adduser(Session *s, Arena scratch, Str text, Str via,
                     Slice<MsgImage> images = {}, Slice<MsgFile> files = {},
-                    Slice<MsgSess> refs = {}, Str phone = {})
+                    Slice<MsgSess> refs = {}, FromPhone phone = {})
 {
     Slice<Str> urls = via=="task" ? webvouched(s->parent, &scratch, text) : Slice<Str>{};
     iz    reflen = 0;
+    phone.name = via=="task" ? phoneword(s->parent) : phone.name;
     for (iz i = 0; i < refs.len; i++) {
         reflen += 64 + refs[i].sid.len + 2*refs[i].title.len;
     }
@@ -2279,11 +2333,9 @@ static void adduser(Session *s, Arena scratch, Str text, Str via,
     EvOut w = sbegin(s, &b, EV_USER);
     putstrkey(&w.json, "text", text);
     putstrkey(&w.json, "via", via);
-    if (phone.len) {
-        putstrkey(&w.json, "phone", phone);
-    }
+    putfromphone(&w.json, phone);
     SkillCall sc = skillcalled(text);  // a skill the user invoked
-    if (sc.ok && !phone.len) {         // a phone's only looks like it
+    if (sc.ok && (via=="task" || !phone.name.len)) {  // a phone's only looks like it
         putstrkey(&w.json, "skill", sc.name);
         putstrkey(&w.json, "args", sc.args);
     }
@@ -2305,6 +2357,7 @@ static void adduser(Session *s, Arena scratch, Str text, Str via,
     for (iz i = 0; i < refs.len; i++) {
         s->mentioned = push(&s->perm, s->mentioned, clone(&s->perm, refs[i].sid));
     }
+    s->byphone = clone(&s->perm, phone.name);
     Msg m = {};
     m.role   = ROLE_USER;
     m.user   = 1;
@@ -3775,9 +3828,19 @@ static i64  shareuntil(Engine *, Arena, Str sid);
 static i64  sharecount(Engine *, Arena);
 static i64  sharenext(Engine *);
 static void sharetick(Engine *, Arena);
+static FromPhone phonesends(Session *, Json *, Str text);
 static Str  phoneof(Json *);
 static b32  phonegate(Engine *, Arena, i64 id, i32 cmd, Json *);
 static void cmdshare(Engine *, Arena, i64 id, Json *);
+
+// Their server (phoneserve.cpp)
+static Phones *newphones(Engine *);
+static i64     phonesnext(Engine *);
+static void    phonestick(Engine *, Arena);
+static void    phonesclosing(Engine *);
+static void    phonesquit(Engine *);
+static void    phonescommand(Engine *, Arena, i64 id, Str line);
+static void    cmdphones(Engine *, Arena, i64 id, i32 cmd, Json *);
 
 static void taskcheck(Session *, Arena, Str why, Str err);
 static b32  taskbudget(Session *, Arena);
@@ -8121,6 +8184,9 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
         setstate(s, S_IDLE);
     }
 
+    if (phone.len) {
+        s->byphone = clone(&s->perm, phone);
+    }
     // What the user says to the agent's own question, or to its plan, ends
     // what holds since it read a stranger's text, as a message does. A
     // question only skipped says nothing.
@@ -14150,10 +14216,10 @@ static void deskrecord(Session *s, Arena scratch, Record r)
 
 // A desktop call, asked about first if need be: unless a grant covers
 // its class (see "Grants"), or in Bypass mode, any class, even run's.
-// But where a phone may steer the session (phoned), each one is asked
-// about, and only the user's answer counts, once: the desktop has
-// Prospero's own window on it. Returns 1 if the call finished, 0 if it
-// goes on (asking, or waiting for the helper).
+// But where a phone may steer the session, or did last (phoned), each
+// one is asked about, and only the user's answer counts, once: the
+// desktop has Prospero's own window on it. Returns 1 if the call
+// finished, 0 if it goes on (asking, or waiting for the helper).
 static b32 deskcall(Session *s, Arena scratch, DeskArgs *d)
 {
     Engine *e   = s->e;
@@ -26602,7 +26668,7 @@ static void turnready(Session *s, Arena scratch)
 static void startturn(Session *s, Arena scratch, Str text, Str via,
                       Slice<MsgImage> images = {}, Slice<MsgFile> files = {},
                       Slice<MsgSess> refs = {}, Str skill = {}, i64 at = I64MAX,
-                      Str phone = {})
+                      FromPhone phone = {})
 {
     s->cancelled = 0;
     if (via != "task") {
@@ -29969,8 +30035,9 @@ static void starttasks(Session *s, Arena scratch)
 
 // A task call's container needs the user's approval: an image not in
 // [container] images, or network access, unless granted or bypassing.
-// So does a subagent on another host where a phone may steer the session
-// (phoned), as this computer's sandbox doesn't hold it there.
+// So does a subagent on another host where a phone may steer the
+// session, or did last (phoned), as this computer's sandbox doesn't hold
+// it there.
 static b32 taskneedsask(Session *s, Arena scratch, Args *args)
 {
     if (!args->image.len) {
@@ -30055,9 +30122,10 @@ static b32 taskasks(Session *s, Arena scratch)
             if (q->far) {
                 print(&b, "start a subagent on ");
                 print(&b, args.host);
-                print(&b, ", which asks first while the session is shared with "
-                          "mobile devices, as this computer's sandbox doesn't hold "
-                          "it there");
+                print(&b, ", which asks first ");
+                print(&b, shared(s) ? Str("while the session is shared with mobile devices")
+                                    : Str("as the latest message is from a mobile device"));
+                print(&b, ": this computer's sandbox doesn't hold it there");
             } else {
                 print(&b, "start a subagent in a new container of ");
                 print(&b, args.image);
@@ -32003,7 +32071,7 @@ static Str replyline(Arena *a, Str sid, i64 ts, i64 id, b32 ok, Str err)
 
 static void reply(Engine *e, Arena scratch, i64 id, b32 ok, Str err, Str sid)
 {
-    emit(e, replyline(&scratch, sid, os_time(e->os), id, ok, err));
+    emitreply(e, id, replyline(&scratch, sid, os_time(e->os), id, ok, err));
 }
 
 // A flag in a command: true or false, or a number, nonzero for true.
@@ -32752,6 +32820,9 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         replayspend(s, r.ev, j, gone);  // rewound, it was still spent
         replayresumed(s, r.ev, j);
         replayheard(s, r.ev, j, gone);
+        if (r.ev == EV_USER) {
+            phonesends(s, j, jsonstr(jsonget(j, "text")));  // or sent
+        }
         if (gone && cutdrops(r.ev, j)) {
             // A job's end told in a notice there needs no telling again
             Job *jb = r.ev==EV_NOTICE ? jobfind(s, jsonint(jsonget(j, "job"), 0)) : 0;
@@ -32935,9 +33006,11 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         case EV_TASKREPORT:
             reported = 1;
             break;
-        case EV_ANSWER:
+        case EV_ANSWER: {
+            Str phone  = jsonstr(jsonget(j, "phone"));
+            s->byphone = phone.len ? clone(&s->perm, phone) : s->byphone;
             s->outside = outsideafter(s->outside, r.ev, j, s->psid);
-            break;
+        } break;
         case EV_PAUSE:
             s->paused  = jsonint(jsonget(j, "on"), 0) != 0;
             s->stopped = s->paused ? s->stopped : 0;  // as setpause
@@ -32965,6 +33038,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
                 i32 still = outsideafter(s->outside, r.ev, j, s->psid);
                 userinput(s);
                 s->outside = still;
+                s->byphone = clone(&s->perm, jsonstr(jsonget(j, "phone")));
                 Slice<Str> urls = geturls(&t, jsonget(j, "urls"));
                 webnoteuser(s, t, via, m.text, urls);
             } else if (jsonstr(jsonget(j, "kind"))=="todo" &&
@@ -33172,7 +33246,7 @@ static void sendsnapshot(Session *s, Arena scratch)
     if (!p || !requesting(s->state) || s->purpose!=REQ_CHAT) {
         return;
     }
-    iz budget = mailmax(s->e->out) / 8;
+    iz budget = emitmax(s->e) / 8;
     if (budget > SNAPSHOT_MAX) {
         budget = SNAPSHOT_MAX;
     }
@@ -33419,7 +33493,7 @@ static void cmdunqueue(Engine *e, Session *s, Arena scratch, i64 id, i64 item)
             if (q.files.len) {
                 putfiles(&w.json, q.files);
             }
-            emit(e, evend(&w));
+            emitreply(e, id, evend(&w));
             sendqueue(s, scratch);
             return;
         }
@@ -33931,6 +34005,7 @@ static Queued queuedcopy(Arena *a, Queued q)
     r.at       = q.at;
     r.text     = clone(a, q.text);
     r.skill    = clone(a, q.skill);
+    r.phone    = {clone(a, q.phone.name), clone(a, q.phone.once)};
     for (iz i = 0; i < q.images.len; i++) {
         MsgImage m = q.images[i];
         m.name     = clone(a, m.name);
@@ -33987,6 +34062,10 @@ static Session *reload(Engine *e, Arena scratch, Session *s,
     for (iz i = 0; i < s->queued.len; i++) {
         queued = push(&scratch, queued, queuedcopy(&scratch, s->queued[i]));
     }
+    Slice<PhoneSent> sent = {};
+    for (iz i = 0; i < s->phonesent.len; i++) {
+        sent = push(&scratch, sent, s->phonesent[i]);  // those in the queue, too
+    }
     i64 queueid = s->queueid;
     b32 stopped = s->stopped && queued.len;
     Str sid     = clone(&scratch, s->sid);
@@ -33994,8 +34073,12 @@ static Session *reload(Engine *e, Arena scratch, Session *s,
     i64 first = 0;
     s = revive(e, scratch, sid, {}, {}, &first);
     if (s) {
-        s->queueid  = queueid;
-        s->stopped |= stopped;
+        s->queueid   = queueid;
+        s->stopped  |= stopped;
+        s->phonesent = {};
+    }
+    for (iz i = 0; s && i<sent.len; i++) {
+        s->phonesent = push(&s->perm, s->phonesent, sent[i]);
     }
     for (iz i = 0; s && i<queued.len; i++) {
         s->queued = push(&s->perm, s->queued, queuedcopy(&s->perm, queued[i]));
@@ -38976,6 +39059,7 @@ static void command(Engine *e, Arena scratch, Str line)
         case CMD_GIT:
         case CMD_TERMOPEN:
         case CMD_SHARE:
+        case CMD_PHONEPAIR:
             reply(e, scratch, id, 0, "the engine is stopping", sid);
             return;
         case CMD_DIR:
@@ -39028,6 +39112,7 @@ static void command(Engine *e, Arena scratch, Str line)
         if (!e->quitting) {
             e->quitting = 1;
             e->quitby   = os_ticks(e->os) + QUIT_WAIT;
+            phonesclosing(e);
         }
         for (Session *t = e->sessions; t; t = t->next) {
             cancelturn(t, scratch);
@@ -39090,6 +39175,12 @@ static void command(Engine *e, Arena scratch, Str line)
         return;
     case CMD_SHARE:
         cmdshare(e, scratch, id, j);  // likewise
+        return;
+    case CMD_PHONES:
+    case CMD_PHONEPAIR:
+    case CMD_PHONERENAME:
+    case CMD_PHONEREVOKE:
+        cmdphones(e, scratch, id, cmd, j);
         return;
     case CMD_DELETE:
         cmddelete(e, scratch, id, j);  // on a session open here or not
@@ -39325,10 +39416,9 @@ static void command(Engine *e, Arena scratch, Str line)
             return;
         }
         Slice<MsgImage> imgs = at.images;
-        Str phone = phoneof(j);
-        phone = phone.len ? clone(&s->perm, phone) : Str{};
+        FromPhone phone = phonesends(s, j, text);
         reply(e, scratch, id, 1, {}, sid);
-        if (!phone.len) {
+        if (!phone.name.len) {
             sidecarwrite(e, scratch, s->sid, "draft", {});  // sent, so no draft
         }
         if (!busy(s)) {
@@ -39473,8 +39563,12 @@ static Session *sessionbyid(Engine *e, u64 id, b32 proc)
 
 static void onrecord(Engine *e, Arena scratch, Record r)
 {
-    if (r.type == MAIL_CMD) {
-        command(e, scratch, r.data);
+    if (r.type==MAIL_CMD || r.type==MAIL_PHONE) {
+        if (r.type == MAIL_PHONE) {
+            phonescommand(e, scratch, (i64)r.id, r.data);
+        } else {
+            command(e, scratch, r.data);
+        }
         farattend(e, scratch);  // as the parents are attended now
         farlimits(e, scratch);  // and limited
         return;
@@ -39819,6 +39913,7 @@ static void enginethread(void *arg)
         next = e->wtends.len && e->wtendsat<next ? (e->wtendsat<now ? now : e->wtendsat) : next;
         next = !e->quitting && e->trashat<next ? e->trashat : next;
         next = sharenext(e)<next ? sharenext(e) : next;
+        next = phonesnext(e)<next ? phonesnext(e) : next;
         next = relaynext(e, now)<next ? relaynext(e, now) : next;
         next = termnext(e, now)<next ? termnext(e, now) : next;
         next = skillfetchnext(e)<next ? skillfetchnext(e) : next;
@@ -39913,6 +40008,7 @@ static void enginethread(void *arg)
         }
         debugtick(e, newarena(e->scratch));
         sharetick(e, newarena(e->scratch));
+        phonestick(e, newarena(e->scratch));
         for (Session **p = &e->sessions; *p;) {
             Session *s = *p;
             keepwaiting(s, newarena(e->scratch));
@@ -39956,6 +40052,7 @@ static void enginethread(void *arg)
         wtq = e->quitting && wtquitting(e);
         if (e->quitting && ((allidle(e) && !farbusy(e) && !wtbusy(e) && !wtq && !plugbusy(e)) ||
                             now>=e->quitby)) {
+            phonesquit(e);
             for (Session *s = e->sessions; s; s = s->next) {
                 logclose(&s->log);
                 if (s->lock >= 0) {
@@ -40048,6 +40145,7 @@ static Engine *newengine(Os *os, Arena *perm, Config *cfg, Str statedir,
     // Tests shorten minutes of slow retries to milliseconds
     Int minute = parseint(os_getenv(os, &e->perm, "PROSPERO_TEST_MINUTE_MS"));
     e->minute  = minute.ok && minute.val>0 && minute.val<=60000 ? minute.val*MS : 60*SEC;
+    e->phones  = newphones(e);
     Str issuer = os_getenv(os, &e->perm, "PROSPERO_TEST_CHATGPT_AUTH");
     e->chatgptauth = issuer.len ? issuer : chatgptissuer;
     Str gh = os_getenv(os, &e->perm, "PROSPERO_TEST_COPILOT_AUTH");

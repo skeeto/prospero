@@ -159,6 +159,9 @@ static i64     os_time(Os *);
 static i64     os_utcoffset(Os *, i64 ms);
 // 64 bits from the operating system's entropy source.
 static u64     os_random(Os *);
+// A secret of len bytes, at most 256, from there. 0 if there is none to
+// be had, when os_random makes do with something weaker.
+static b32     os_randbytes(Os *, u8 *buf, iz len);
 
 // Read a regular file of at most max bytes into the arena.
 static Read    os_read(Os *, Arena *, Str path, iz max);
@@ -516,6 +519,16 @@ static b32       os_connwrite(Os *, Conn *, Str);
 // Break the connection at once, dropping whatever is queued, and drop
 // the caller's reference. Its CONN_EOF follows, if not posted already.
 static void      os_connclose(Os *, Conn *);
+// Listen on a port of 127.0.0.1, which every program on this computer
+// may connect to, but nobody over the network. Its connections come as
+// os_listen's do, with ids from first+1 on, and may end one way at a
+// time: after CONN_EOF, what is queued is written still. At most this
+// many are taken at once, counting those closed but not freed yet, and
+// others wait until there is room. Null on failure, explained by
+// os_lasterr, as when another program has the port.
+static Listener *os_listenport(Os *, i32 port, Mailbox *, u64 first, i32 most);
+// The bytes queued for a connection that the system hasn't taken yet.
+static iz        os_connqueued(Os *, Conn *);
 
 // (M5) Start a program detached from this process and from whatever
 // would stop it with this one: in a session of its own between two
@@ -967,6 +980,7 @@ static u32     os_guilimits(Os *);
 #include "events.cpp"
 #include "frame.cpp"
 #include "provider.cpp"
+#include "httpreq.cpp"  // after provider.cpp: Url
 #include "anthropic.cpp"
 #include "responses.cpp"  // after anthropic.cpp: anpartblock, anappend
 #include "price.cpp"      // after provider.cpp: Price, Usage, EP_*
@@ -1008,6 +1022,8 @@ static u32     os_guilimits(Os *);
 #include "help.cpp"   // after config.cpp and mcp.cpp: cfgkinds, hexval
 #include "engine.cpp"
 #include "share.cpp"  // after engine.cpp and sandbox.cpp
+#include "phones.cpp"      // after share.cpp: PHONE_NAMEMAX
+#include "phoneserve.cpp"  // after phones.cpp and httpreq.cpp
 #include "relay.cpp"
 #include "ariel.h"
 #include "termset.cpp"
@@ -1046,6 +1062,7 @@ static Str usage =
 "       prospero mcp list | auth NAME | logout NAME [options]\n"
 "       prospero endpoint auth NAME | logout NAME [options]\n"
 "       prospero approve [URL] [options]\n"
+"       prospero mobile [revoke NAME] [--state DIR]\n"
 #if PROSPERO_DESKTOP
 "       prospero desktop COMMAND [ARGS]  (prospero desktop -h)\n"
 #endif
@@ -1301,6 +1318,8 @@ static i32 app_main(Os *os, Arena mem, Str *args, i32 nargs)
         return evalmain(os, perm, scratch, args, nargs);
     } else if (nargs>1 && (args[1]=="mcp" || args[1]=="approve" || args[1]=="endpoint")) {
         return mcpmain(os, perm, scratch, args, nargs);
+    } else if (nargs>1 && args[1]=="mobile") {
+        return phonesmain(os, perm, scratch, args, nargs);
     }
 
     for (i32 i = 1; i < nargs; i++) {

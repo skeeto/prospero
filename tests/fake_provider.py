@@ -3866,7 +3866,37 @@ sc_links_inside_patch = sc_command_calls
 sc_share_list = sc_share_keep = sc_share_close = sc_share_day = sc_command_calls
 sc_share_phone = sc_share_unboxed = sc_share_allow = sc_share_web = sc_command_calls
 sc_share_desktop = sc_share_plan = sc_share_host = sc_share_park = sc_command_calls
-sc_share_slept = sc_share_asks = sc_command_calls
+sc_share_slept = sc_share_asks = sc_share_run = sc_command_calls
+
+
+def sc_phone_pair(model, n, req):
+    # "slowly N": N words, 20 a second. "long N": N KB. "go": a subagent
+    # that asks. Else the calls that the prompt gives as JSON
+    said = last_user(req)
+    if said.startswith("slowly "):
+        yield S.head()
+        for i in range(int(said[7:])):
+            yield from text(model, f"slow{i} ")
+            yield S.sleep(0.05)
+        yield from finish(model)
+    elif said.startswith("long "):
+        yield from answer(model, " ".join(f"{i * 7919 % 1000003:07x}"
+                                          for i in range(128 * int(said[5:]))), 40)
+    elif said == "go" and since_user(req) == 0:
+        yield from tool(model, n, "task", {"description": "Write outside",
+                                           "prompt": "Write the file outside.",
+                                           "model": second(model)})
+    else:
+        yield from sc_command_calls(model, n, req)
+
+
+sc_phone_refused = sc_phone_stream = sc_phone_do = sc_phone_file = sc_phone_pair
+sc_phone_closed = sc_phone_port = sc_phone_behind = sc_phone_day = sc_phone_pair
+sc_phone_again = sc_phone_quit = sc_share_readonly = sc_phone_pair
+
+
+def sc_phone_closed_b(model, n, req):
+    yield from sc_share_tree_b(model, n, req)
 
 
 def sc_share_tree(model, n, req):
@@ -9963,7 +9993,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def ntfy(self, raw):
         """ntfy's JSON publishing: a topic named "full" is refused, as a
-        server over its limits refuses."""
+        server over its limits refuses, and "slow" is answered late."""
         try:
             msg = json.loads(raw)
             topic = msg["topic"]
@@ -9974,6 +10004,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(429, {"code": 42901, "http": 429,
                                  "error": "limit reached: too many requests"})
             return
+        if topic.endswith("slow"):
+            time.sleep(3)
         self.send_json(200, {"id": "x" * 12, "time": int(time.time()), "event": "message",
                              "topic": topic, "title": msg.get("title", ""),
                              "message": msg.get("message", "")})

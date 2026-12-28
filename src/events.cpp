@@ -91,6 +91,7 @@ enum : i32 {
     EV_TASKLIVE,  // a task call's subagent: how far it has come (#156)
     EV_DEBUG,     // plugins being debugged have news: ask for it (debug)
     EV_SHARE,     // a session shared with phones, and what one may do in it
+    EV_PHONES,    // news of the phones, or their server: ask for it (phones)
     EV_COUNT,
 };
 
@@ -169,6 +170,7 @@ static EvInfo evinfo[] = {
     {"task.live",  0, 0},
     {"debug",      0, 0},
     {"share",      0, 0},
+    {"phones",     0, 0},
 };
 static_assert(countof(evinfo) == EV_COUNT);
 
@@ -249,6 +251,10 @@ enum : i32 {
     CMD_DEBUG,       // debugging them: begun, stopped, stepped (debughost.cpp), late
     CMD_TASKNET,     // what a subagent's parent on another host has of the network
     CMD_SHARE,       // a session shared with phones, or no longer (share.cpp)
+    CMD_PHONES,      // the phones paired, and how their server is (phoneserve.cpp)
+    CMD_PHONEPAIR,   // a code to pair one more, or none any longer
+    CMD_PHONERENAME, // another name for one
+    CMD_PHONEREVOKE, // one unpaired: its key opens nothing any more
     CMD_COUNT,
 };
 
@@ -266,7 +272,7 @@ static Str cmdnames[] = {
     "term.input", "term.resize", "term.ack", "term.close", "fs.read", "fs.stat",
     "pause", "continue",
     "skill.fetch", "grants", "grant", "effort", "plugins", "debug", "task.network",
-    "share",
+    "share", "phones", "phone.pair", "phone.rename", "phone.revoke",
 };
 static_assert(countof(cmdnames) == CMD_COUNT);
 
@@ -494,7 +500,9 @@ static Str capnames[] = {
                        // close leaves it running. A phone's commands name
                        // it (phone), as do the user and answer records and
                        // the queue's items they make, and are held to what
-                       // phonegate allows; share {sid, seen: 1, phone}
+                       // phonegate allows. A message has a name of its own
+                       // there as well (once), by which it is taken once,
+                       // though sent again. share {sid, seen: 1, phone}
                        // says that one has it open. Records share {on,
                        // until, steer, why?, ask: {req, allow, why?}} say
                        // what a phone may do now, also to a frontend that
@@ -503,6 +511,14 @@ static Str capnames[] = {
                        // (shared). Where one may steer, the desktop asks
                        // each time, and so do subagents on other hosts
                        // (asks of kind host)
+    "phones",          // phones: those paired [{id, name, paired, seen?,
+                       // on}], [mobile] url and port, whether the engine
+                       // listens there now or why not, and until when one
+                       // may be paired (pairing). phone.pair {on}: a code
+                       // for one, and the url with it, until a time;
+                       // phone.rename {which, name}, phone.revoke {which}.
+                       // The record phones says there is news, with paired,
+                       // the name of one that just was
 };
 
 static Str evname(i32 ev)

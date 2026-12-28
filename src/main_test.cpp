@@ -61,6 +61,7 @@ struct Os {
     Slice<Str> farmounts; // os_farmount's mounts, the longest holding a path
     i32        writes;    // os_logwrite calls left while failwrites is set
     b32        failwrites;
+    b32        failreads;
     b32        failtrunc;
     b32        failsync;
     i32        reserves;  // os_reserve calls left while failreserve is set
@@ -72,6 +73,8 @@ struct Os {
     i32        growreads;
     Slice<Str> noenter;   // directories os_canenter refuses, VFiles having
                           //   no mode bits
+    i32        listening; // os_listenport's port, or 0
+    b32        portbusy;  // another program has every port
 };
 
 static VFile *vfind(Os *os, Str path, b32 create)
@@ -311,6 +314,14 @@ static u64 os_random(Os *os)
     return x;
 }
 
+static b32 os_randbytes(Os *os, u8 *buf, iz len)
+{
+    for (iz i = 0; i < len; i++) {
+        buf[i] = (u8)os_random(os);
+    }
+    return 1;
+}
+
 static Read os_read(Os *os, Arena *a, Str path, iz max)
 {
     Read   r    = {};
@@ -318,6 +329,8 @@ static Read os_read(Os *os, Arena *a, Str path, iz max)
     VFile *f    = vlook(os, *a, path, &shut);
     if (!f) {
         r.err = shut ? READ_IO : READ_NOTFOUND;
+    } else if (os->failreads) {
+        r.err = READ_IO;
     } else if (f->isdir) {
         r.err = READ_NOTFILE;
     } else if (f->data.len > max) {
@@ -610,11 +623,13 @@ static void os_logclose(Os *os, iz log)
 
 static Read os_readat(Os *os, Arena *a, Str path, i64 off, iz max)
 {
-    Read r = os_read(os, a, path, (iz)((uz)-1 >> 1));
-    if (!r.err) {
-        Str d = r.data;
+    Read r = os_read(os, a, path, -1);
+    if (r.err == READ_TOOBIG) {  // it's there: only the part is copied
+        Str d = vfind(os, path, 0)->data;
         d = off<d.len ? cuthead(d, (iz)off) : cuthead(d, d.len);
-        r.data = d.len>max ? takehead(d, max) : d;
+        r.err  = READ_OK;
+        r.data = clone(a, d.len>max ? takehead(d, max) : d);
+        if (!r.data.data) r.data.data = (u8 *)"";
     }
     // A file growing as it is read: after this read, for the next
     if (os->growtimes>0 && path==os->growpath && ++os->growreads%os->growevery==0) {
@@ -860,11 +875,43 @@ static Str   os_lasterr(Os *, Arena *) { return "not supported in tests"; }
 static Str   os_endpoint(Os *, Arena *, Str, Str) { return {}; }
 static Listener *os_listen(Os *, Arena, Str, Mailbox *) { return 0; }
 static b32 os_loopback(Os *, Mailbox *, u32, u64, i32, Str, i32 *) { return 0; }
-static void  os_unlisten(Os *, Listener *) {}
 static Conn *os_connect(Os *, Arena, Str, Mailbox *, u64) { return 0; }
 static b32   os_listening(Os *, Arena, Str) { return 0; }
-static b32   os_connwrite(Os *, Conn *, Str) { return 0; }
-static void  os_connclose(Os *, Conn *) {}
+
+static Listener *os_listenport(Os *os, i32 port, Mailbox *, u64, i32)
+{
+    os->listening = os->portbusy ? 0 : port;
+    return os->listening ? (Listener *)os : 0;
+}
+
+static void os_unlisten(Os *os, Listener *)
+{
+    os->listening = 0;
+}
+
+// A connection whose other side is the test: it keeps what is written.
+struct Conn {
+    Buf out;
+    b32 stalls;  // nothing is taken of it,
+    iz  queued;  // so that this much waits
+    b32 broken;  // the other side is gone
+    b32 shut;    // the output ended
+    b32 closed;
+};
+
+static b32 os_connwrite(Os *, Conn *c, Str s)
+{
+    if (!c || c->broken || c->shut || c->closed) {
+        return 0;
+    }
+    c->shut = !s.data;
+    print(&c->out, s);
+    c->queued += c->stalls ? s.len : 0;
+    return 1;
+}
+
+static iz   os_connqueued(Os *, Conn *c) { return c ? c->queued : 0; }
+static void os_connclose(Os *, Conn *c)  { if (c) c->closed = 1; }
 static Detached os_detach(Os *, Arena, Slice<Str>, Str, Str) { return {}; }
 static i32   os_pid(Os *) { return 1; }
 static b32   os_pidalive(Os *, i32) { return 0; }
@@ -1003,6 +1050,9 @@ static Str istr(Arena *a, i64 v)
 #include "test/events_test.cpp"
 #include "test/frame_test.cpp"
 #include "test/provider_test.cpp"
+#include "test/httpreq_test.cpp"
+#include "test/phones_test.cpp"
+#include "test/phoneserve_test.cpp"
 #include "test/anthropic_test.cpp"
 #include "test/responses_test.cpp"  // after anthropic_test.cpp: anblocks
 #include "test/price_test.cpp"
@@ -1157,6 +1207,9 @@ int main(int argc, char **argv)
     test_remoteask(&t);
     test_remotehello(&t);
     test_provider(&t);
+    test_httpreq(&t);
+    test_phones(&t);
+    test_phoneserve(&t);
     test_anthropic(&t);
     test_aninline(&t);
     test_responses(&t);

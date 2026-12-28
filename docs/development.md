@@ -13,10 +13,12 @@ The suites:
   it again as its own responsible process, as an app runs.
 - `scenarios`: the engine end to end against a fault-injecting fake
   provider (`tests/fake_provider.py`), and for the desktop tool, a fake
-  helper (`tests/fake_desktop.py`). On Linux with Xvfb, the real X11
-  helper too, on displays of their own (`tests/xprobe.py`), under each
-  window manager installed of openbox, xfwm4, metacity, kwin_x11, icewm
-  and fluxbox (`desktop_x11_wms`; with zenity, a GTK dialog too).
+  helper (`tests/fake_desktop.py`). Mobile devices that sessions are
+  shared with are fakes, too (`tests/fake_phone.py`). On Linux with Xvfb,
+  the real X11 helper too, on displays of their own (`tests/xprobe.py`),
+  under each window manager installed of openbox, xfwm4, metacity,
+  kwin_x11, icewm and fluxbox (`desktop_x11_wms`; with zenity, a GTK
+  dialog too).
 - `cleanup`: the harness killed hard while its tools run, which must
   leave no process behind.
 - `remote`, `includes`, `deploy`: hosts and their clients, URL includes
@@ -570,5 +572,15 @@ charts' are.
           src/main_fuzz.cpp wuffs.o ariel.o swashm.o
     $ nice -n 19 afl-fuzz -i tests/linefuzz -o o \
           -x tests/linefuzz.dict ./fuzzlineinfo
+
+What mobile devices send to their server (`src/httpreq.cpp`, and the
+commands that `src/phoneserve.cpp` makes of it) is fuzzed as
+`FUZZ_HTTPREQ`: an input is the address in `[mobile] url`, a NUL byte, and
+a request. Seeds are in `tests/httpfuzz/`, with a dictionary,
+`tests/httpfuzz.dict`. A request is read as it comes in pieces, and
+against a reader that is less strict, as a proxy's may be; what passes as
+the server's own names it or this computer; and a body makes a command
+with nothing in it but what a mobile device may say. Built and run as the
+others are, with `-DFUZZ_HTTPREQ`.
 
 [uv]: https://docs.astral.sh/uv/

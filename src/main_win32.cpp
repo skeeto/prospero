@@ -756,10 +756,15 @@ static i64 os_utcoffset(Os *, i64 ms)
     return (unixms(loc) - unixms(utc)) / 1000;
 }
 
+static b32 os_randbytes(Os *, u8 *buf, iz len)
+{
+    return SystemFunction036(buf, (i32)len);
+}
+
 static u64 os_random(Os *os)
 {
     u64 r = 0;
-    if (SystemFunction036(&r, sizeof(r))) {
+    if (os_randbytes(os, (u8 *)&r, sizeof(r))) {
         return r;
     }
     // Last resort: weak, but still differs between calls and processes.
@@ -3702,6 +3707,7 @@ struct Conn {
     i32        refs;     // atomic: the owner, the reader, the writer
     i32        hrefs;    // atomic: the reader and the writer, for h
     uz         h;
+    b32        port;     // h is a socket (os_listenport), not a pipe
     uz         stop;     // manual reset: the connection is over
     uz         rev;      // the reader's
     uz         wev;      // the writer's
@@ -3719,30 +3725,51 @@ struct Conn {
 
 struct Listener {
     i32      refs;   // atomic: the owner, the thread
-    uz       pipe;   // the instance waiting for a client
+    uz       pipe;   // the instance waiting for a client, or 0
+    uz       sock;   // or the socket (os_listenport)
     uz       stop;
     uz       ev;
     c16     *name;
     void    *sd;     // the security descriptor (LocalAlloc)
     Mailbox *mbox;
     u64      nextid;
+    i32      most;   // a port's connections at once
 };
+
+// Connections to ports that aren't freed yet. Any program on this
+// computer can make them, each costs handles and two threads, and their
+// owner closes one only as it comes to it.
+static i32 portconns;  // atomic
+
+static void sockclose(uz sock);   // below, with Winsock
+static void sockfinish(uz sock);
 
 // A thread is done with the pipe: the last closes it, so that the peer
 // sees the end even while the owner holds on to the Conn.
 static void connunpipe(Conn *c)
 {
     if (!__atomic_sub_fetch(&c->hrefs, 1, __ATOMIC_ACQ_REL)) {
-        CloseHandle(c->h);
+        if (c->port) {
+            sockclose(c->h);
+        } else {
+            CloseHandle(c->h);
+        }
     }
 }
 
 static void connrelease(Conn *c)
 {
     if (!__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) {
-        uz hs[] = {c->hrefs ? c->h : 0, c->stop, c->rev, c->wev, (uz)c->wake.h[0]};
+        if (c->hrefs) {
+            c->hrefs = 1;
+            connunpipe(c);  // which no thread got to have
+        }
+        uz hs[] = {c->stop, c->rev, c->wev, (uz)c->wake.h[0]};
         closeall(hs, countof(hs));
         DeleteCriticalSection((CriticalSection *)c->lock.opaque);
+        if (c->port) {
+            __atomic_sub_fetch(&portconns, 1, __ATOMIC_RELAXED);
+        }
         HeapFree(GetProcessHeap(), 0, c);
     }
 }
@@ -3785,17 +3812,21 @@ static void connreader(void *arg)
 {
     Conn *c   = (Conn *)arg;
     iz    max = mailmax(c->mbox);
-    for (;;) {
+    b32   end = 0;  // a socket's peer ended its side, and may read on
+    while (!end) {
         i32 n = pipeio(c->h, c->rev, c->stop, c->buf, CONN_BUFLEN, 0);
         if (n < 0) {
             break;
         }
+        end = c->port && !n;
         for (iz off = 0; off < n; off += max) {
             iz len = n-off<max ? n-off : max;
             mailpost(c->mbox, CONN_DATA, c->id, {c->buf+off, len}, 1);
         }
     }
-    SetEvent(c->stop);  // the writer has nobody to write to
+    if (!end) {
+        SetEvent(c->stop);  // the writer has nobody to write to
+    }
     connunpipe(c);
     mailpost(c->mbox, CONN_EOF, c->id, {}, 1);
     connrelease(c);
@@ -3842,26 +3873,38 @@ static void connwriter(void *arg)
         os_unlock(&c->lock);
         HeapFree(GetProcessHeap(), 0, k);
     }
-    SetEvent(c->stop);  // written, or broken: the connection is over
+    os_lock(&c->lock);
+    b32 half = c->port && !c->broken;
+    os_unlock(&c->lock);
+    if (half) {
+        sockfinish(c->h);  // the peer reads the end, and then ends its own
+    } else {
+        SetEvent(c->stop);  // written, or broken: the connection is over
+    }
     connunpipe(c);
     connrelease(c);
 }
 
-// A connection on a connected pipe handle, its threads started.
+// A connection on a connected pipe handle, or socket (port), its threads started.
 // Announced, it is posted as CONN_NEW first, before any record of its
 // own; should its threads then fail to start, its CONN_EOF follows at
 // once, and the owner has a connection that is over. Otherwise null on
 // failure, the handle closed.
-static Conn *newconn(Os *os, uz h, Mailbox *mbox, u64 id, b32 announce)
+static Conn *newconn(Os *os, uz h, Mailbox *mbox, u64 id, b32 announce, b32 port = 0)
 {
     uz    heap = GetProcessHeap();
     Conn *c    = (Conn *)HeapAlloc(heap, HEAP_ZERO_MEMORY, sizeof(Conn));
     if (!c) {
-        CloseHandle(h);
+        if (port) {
+            sockclose(h);
+        } else {
+            CloseHandle(h);
+        }
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
     c->h     = h;
+    c->port  = port;
     c->stop  = CreateEventW(0, 1, 0, 0);
     c->rev   = CreateEventW(0, 1, 0, 0);
     c->wev   = CreateEventW(0, 1, 0, 0);
@@ -3869,6 +3912,9 @@ static Conn *newconn(Os *os, uz h, Mailbox *mbox, u64 id, b32 announce)
     c->id    = id;
     c->refs  = 1;
     c->hrefs = 1;  // closing h with the Conn, until the threads take it
+    if (port) {
+        __atomic_add_fetch(&portconns, 1, __ATOMIC_RELAXED);
+    }
     os_lockinit(&c->lock);
     if (!c->stop || !c->rev || !c->wev || !os_eventinit(&c->wake)) {
         connrelease(c);
@@ -3902,6 +3948,14 @@ static Conn *newconn(Os *os, uz h, Mailbox *mbox, u64 id, b32 announce)
     connrelease(c);
     SetLastError(ERROR_NOT_ENOUGH_MEMORY);
     return 0;
+}
+
+static iz os_connqueued(Os *, Conn *c)
+{
+    os_lock(&c->lock);
+    iz r = c->queued;
+    os_unlock(&c->lock);
+    return r;
 }
 
 static b32 os_connwrite(Os *, Conn *c, Str data)
@@ -4100,8 +4154,13 @@ static void listenrelease(Listener *l)
     if (!__atomic_sub_fetch(&l->refs, 1, __ATOMIC_ACQ_REL)) {
         uz hs[] = {l->pipe, l->stop, l->ev};
         closeall(hs, countof(hs));
-        LocalFree(l->sd);
-        HeapFree(GetProcessHeap(), 0, l->name);
+        if (l->sock) {
+            sockclose(l->sock);
+        }
+        if (l->name) {
+            LocalFree(l->sd);
+            HeapFree(GetProcessHeap(), 0, l->name);
+        }
         HeapFree(GetProcessHeap(), 0, l);
     }
 }
@@ -4150,8 +4209,8 @@ static void listenthread(void *arg)
     listenrelease(l);
 }
 
-// The loopback listener (os_loopback) through Winsock, loaded at run
-// time so that the engine imports no more than it did.
+// The loopback listeners (os_loopback, os_listenport) through Winsock,
+// loaded at run time so that the engine imports no more than it did.
 struct WsAddr {
     c16 family;
     c16 port;  // network order
@@ -4180,28 +4239,145 @@ struct Winsock {
     i32 (__stdcall *recv)(uz, u8 *, i32, i32);
     i32 (__stdcall *send)(uz, u8 *, i32, i32);
     i32 (__stdcall *closesocket)(uz);
+    i32 (__stdcall *shutdown)(uz, i32);
+    i32 (__stdcall *setsockopt)(uz, i32, i32, void *, i32);
+    i32 (__stdcall *ioctlsocket)(uz, i32, u32 *);
+    i32 (__stdcall *eventselect)(uz, uz, i32);
 };
 
+enum : i32 {
+    WSAEWOULDBLOCK       = 10035,
+    WS_SD_SEND           = 1,
+    WS_SOL_SOCKET        = 0xffff,
+    WS_IPPROTO_TCP       = 6,
+    WS_TCP_NODELAY       = 1,
+    WS_EXCLUSIVEADDRUSE  = ~4,
+    WS_FD_ACCEPT         = 8,
+    WS_FIONBIO           = (i32)0x8004667e,
+};
+
+// From any thread: two at once here at first load the same twice.
 static Winsock *winsock()
 {
     static Winsock ws;
     static i32     state;  // 0 unknown, 1 ready, -1 missing
-    if (!state) {
-        uz   dll = LoadLibraryW((c16 *)u"ws2_32.dll");
-        u8   data[1024];
-        void **f = (void **)&ws;
+    i32 r = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    if (!r) {
+        uz      dll = LoadLibraryW((c16 *)u"ws2_32.dll");
+        u8      data[1024];
+        Winsock got = {};
+        void  **f   = (void **)&got;
         static char const *const names[] = {
             "WSAStartup", "socket", "bind", "listen", "getsockname", "select",
-            "accept", "recv", "send", "closesocket",
+            "accept", "recv", "send", "closesocket", "shutdown", "setsockopt",
+            "ioctlsocket", "WSAEventSelect",
         };
-        state = dll ? 1 : -1;
-        for (iz i = 0; state==1 && i < countof(names); i++) {
-            f[i]  = GetProcAddress(dll, (char *)names[i]);
-            state = f[i] ? 1 : -1;
+        static_assert(sizeof(Winsock) == countof(names)*sizeof(void *));
+        r = dll ? 1 : -1;
+        for (iz i = 0; r==1 && i < countof(names); i++) {
+            f[i] = GetProcAddress(dll, (char *)names[i]);
+            r    = f[i] ? 1 : -1;
         }
-        state = state==1 && !ws.startup(0x0202, data) ? 1 : -1;
+        r  = r==1 && !got.startup(0x0202, data) ? 1 : -1;
+        ws = got;
+        __atomic_store_n(&state, r, __ATOMIC_RELEASE);
     }
-    return state==1 ? &ws : 0;
+    return r==1 ? &ws : 0;
+}
+
+static void sockclose(uz sock)
+{
+    i32 err = GetLastError();
+    winsock()->closesocket(sock);
+    SetLastError(err);
+}
+
+// End the output of a socket, whose peer reads it to there.
+static void sockfinish(uz sock)
+{
+    winsock()->shutdown(sock, WS_SD_SEND);
+}
+
+// A port's listener (os_listenport): each connection that comes sets the
+// event, as does accept while more wait.
+static void portthread(void *arg)
+{
+    Listener *l  = (Listener *)arg;
+    Winsock  *ws = winsock();
+    Os        os = {};
+    for (;;) {
+        uz hs[] = {l->stop, l->ev};
+        if (WaitForMultipleObjects(2, hs, 0, INFINITE) != WAIT_OBJECT_0+1) {
+            break;
+        } else if (__atomic_load_n(&portconns, __ATOMIC_RELAXED) >= l->most) {
+            WaitForSingleObject(l->stop, 20);  // until one is freed
+            continue;
+        }
+        ResetEvent(l->ev);
+        uz s = ws->accept(l->sock, 0, 0);
+        if (s == (uz)-1) {
+            if (GetLastError() != WSAEWOULDBLOCK) {
+                WaitForSingleObject(l->stop, 100);  // until handles free up
+                SetEvent(l->ev);
+            }
+            continue;
+        }
+        // It begins as the listener's socket is: not waiting, with its event
+        u32 off = 0;
+        i32 one = 1;  // each line goes as it comes, without waiting for more
+        SetHandleInformation(s, HANDLE_FLAG_INHERIT, 0);
+        ws->eventselect(s, 0, 0);
+        ws->ioctlsocket(s, WS_FIONBIO, &off);
+        ws->setsockopt(s, WS_IPPROTO_TCP, WS_TCP_NODELAY, &one, sizeof(one));
+        newconn(&os, s, l->mbox, ++l->nextid, 1, 1);
+    }
+    listenrelease(l);
+}
+
+static Listener *os_listenport(Os *os, i32 port, Mailbox *mbox, u64 first, i32 most)
+{
+    Winsock *ws = winsock();
+    uz sock = ws ? ws->socket(2, 1, 6) : (uz)-1;  // AF_INET, SOCK_STREAM, IPPROTO_TCP
+    if (sock == (uz)-1) {
+        return 0;
+    }
+    SetHandleInformation(sock, HANDLE_FLAG_INHERIT, 0);
+    // Without this another program could take the port over (SO_REUSEADDR).
+    // Early XPs keep it for administrators.
+    i32 one = 1;
+    ws->setsockopt(sock, WS_SOL_SOCKET, WS_EXCLUSIVEADDRUSE, &one, sizeof(one));
+    WsAddr sa = {};
+    sa.family = 2;
+    sa.addr   = 0x0100007f;  // 127.0.0.1, in network order
+    sa.port   = (c16)((port&0xff)<<8 | (port>>8&0xff));
+    Listener *l = (Listener *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Listener));
+    if (!l) {
+        sockclose(sock);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    l->refs   = 1;
+    l->sock   = sock;
+    l->mbox   = mbox;
+    l->nextid = first;
+    l->most   = most;
+    l->stop   = CreateEventW(0, 1, 0, 0);
+    l->ev     = CreateEventW(0, 1, 0, 0);
+    if (!l->stop || !l->ev || ws->bind(sock, &sa, sizeof(sa)) ||
+            ws->eventselect(sock, l->ev, WS_FD_ACCEPT) || ws->listen(sock, 64)) {
+        i32 err = GetLastError();
+        listenrelease(l);
+        SetLastError(err);
+        return 0;
+    }
+    l->refs = 2;
+    if (!os_thread(os, portthread, l)) {
+        l->refs = 1;
+        listenrelease(l);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    return l;
 }
 
 struct Loopback {
@@ -5070,11 +5246,7 @@ static Http *os_http(Os *os, HttpReq *req, Arena scratch)
         SetLastError(ERROR_NOTLS12);
         return 0;
     }
-    Str host = u.host;
-    if (host.len>=2 && host[0]=='[') {
-        host = cuthead(cuttail(host, 1), 1);
-    }
-    Str16 whost    = towide(&scratch, host);
+    Str16 whost    = towide(&scratch, u.host);  // an IPv6 address in its brackets
     Str16 wpath    = towide(&scratch, u.path);
     Str16 wmethod  = towide(&scratch, req->method);
     Str16 wheaders = towide(&scratch, req->headers);

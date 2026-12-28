@@ -961,21 +961,30 @@ static void testphonerefuse(Test *t)
     s->te.shell.name = "sh";
     s->te.shell.path = "/bin/sh";
     s->te.shell.kind = SHELL_SH;
+    s->perm          = carve(&a, 1<<16);
     e->sessions      = s;
+    e->phones        = alloc<Phones>(&a);
+    e->stays         = 1;
 
     i64   now = os_time(e->os);
     i64   day = (i64)SHARE_DAY/MS;
+    b32   was = 0;
     Json *any = jsonparse(&a, "{\"sid\":\"20260101-000000-aaaa\",\"phone\":\"S22\"}").root;
     Str   no  = "this session isn't shared with mobile devices";
-    expect(t, "a phone where nothing is shared", phonerefuse(e, &a, CMD_CANCEL, any), no);
+    expect(t, "a phone where nothing is shared", phonerefuse(e, &a, CMD_CANCEL, any, &was), no);
+    expect(t, "nobody attends one that isn't shared", istr(&a, attending(s)), "0");
     shareset(e, s->sid, now);
+    expect(t, "phones attend one that is", istr(&a, attending(s)), "1");
+    e->stays = 0;
+    expect(t, "but none where no phone comes", istr(&a, attending(s)), "0");
+    e->stays = 1;
     expect(t, "a phone's continue, with nothing to go on from",
-           phonerefuse(e, &a, CMD_CONTINUE, any),
+           phonerefuse(e, &a, CMD_CONTINUE, any, &was),
            "nothing to continue: the last turn was not cut short");
     s->endcut = 1;
     Buf b(&a, 1024);
     for (i32 cmd = CMD_NONE; cmd < CMD_COUNT; cmd++) {
-        if (!phonerefuse(e, &a, cmd, any).len) {
+        if (!phonerefuse(e, &a, cmd, any, &was).len) {
             print(&b, cmdname(cmd));
             putbyte(&b, ' ');
         }
@@ -998,8 +1007,65 @@ static void testphonerefuse(Test *t)
     for (iz i = 0; i < countof(cases); i++) {
         Str line = concat(&a, "{\"sid\":\"20260101-000000-aaaa\",", concat(&a, cases[i].json, "}"));
         expect(t, concat(&a, "a phone's command: ", cases[i].what),
-               phonerefuse(e, &a, cases[i].cmd, jsonparse(&a, line).root), cases[i].want);
+               phonerefuse(e, &a, cases[i].cmd, jsonparse(&a, line).root, &was), cases[i].want);
     }
+
+    // A message is known again by its phone and the name that has for it
+    struct { Str what; Str json; Str want; b32 takes; } sent[] = {
+        {"the first",            R"("phone":"S22","text":"hi","once":"a")", "taken",   1},
+        {"the same",             R"("phone":"S22","text":"hi","once":"a")", "twice",   0},
+        {"another by that name", R"("phone":"S22","text":"ho","once":"a")",
+         "once named another message before", 0},
+        {"another",              R"("phone":"S22","text":"hi","once":"b")", "taken",   1},
+        {"another phone's",      R"("phone":"A13","text":"hi","once":"a")", "taken",   1},
+        {"that again",           R"("phone":"A13","text":"hi","once":"a")", "twice",   0},
+        {"with no name",         R"("phone":"S22","text":"hi")",            "taken",   1},
+        {"with none again",      R"("phone":"S22","text":"hi")",            "taken",   1},
+        {"one refused",          R"("phone":"S22","text":"hi","once":"c","files":[])",
+         "a mobile device sends text alone", 0},
+        {"but not remembered",   R"("phone":"S22","text":"hi","once":"c")", "taken",   0},
+        {"a long name",
+         R"("phone":"S22","text":"hi","once":"01234567890123456789012345678901234567890123456789012345678901234")",
+         "once must name the message, in at most 64 bytes", 0},
+        {"the first again",      R"("phone":"S22","text":"hi","once":"a")", "twice",   0},
+    };
+    for (iz i = 0; i < countof(sent); i++) {
+        Str   line = concat(&a, "{\"sid\":\"20260101-000000-aaaa\",", concat(&a, sent[i].json, "}"));
+        Json *j    = jsonparse(&a, line).root;
+        was = 0;
+        Str why = phonerefuse(e, &a, i%2 ? CMD_STEER : CMD_PROMPT, j, &was);
+        expect(t, concat(&a, "a phone's message, ", sent[i].what),
+               why.len ? why : was ? Str("twice") : Str("taken"), sent[i].want);
+        if (sent[i].takes) {
+            FromPhone f = phonesends(s, j, jsonstr(jsonget(j, "text")));
+            expect(t, concat(&a, "is from, ", sent[i].what), f.name, jsonstr(jsonget(j, "phone")));
+            expect(t, concat(&a, "is named, ", sent[i].what), f.once, jsonstr(jsonget(j, "once")));
+        }
+    }
+    Json *mine = jsonparse(&a, R"({"sid":"S","text":"hi","once":"z"})").root;
+    iz    had  = s->phonesent.len;
+    FromPhone none = phonesends(s, mine, "hi");
+    expect(t, "the user's own is no phone's", concat(&a, none.name, none.once), "");
+    expect(t, "nor remembered", istr(&a, s->phonesent.len-had), "0");
+
+    // One taken is no longer refused, whatever changed since
+    Str again = R"({"sid":"20260101-000000-aaaa","phone":"S22","text":"hi","once":"a"})";
+    Str fresh = R"({"sid":"20260101-000000-aaaa","phone":"S22","text":"hi","once":"n"})";
+    s->mode = MODE_BYPASS;
+    for (i32 i = 0; i < 2; i++) {
+        was = 0;
+        Str why = phonerefuse(e, &a, CMD_PROMPT, jsonparse(&a, fresh).root, &was);
+        expect(t, "a new message is refused", why,
+               i ? Str("too many messages wait in this session")
+                 : Str("a mobile device can't steer this session: Bypass mode is on"));
+        why = phonerefuse(e, &a, CMD_PROMPT, jsonparse(&a, again).root, &was);
+        expect(t, "one taken isn't", concat(&a, istr(&a, was), why), "1");
+        s->mode = MODE_BUILD;
+        for (i32 k = 0; k < PHONE_QUEUE; k++) {
+            s->queued = push(&a, s->queued, Queued{});
+        }
+    }
+    s->queued = {};
 
     struct { Str what; i64 ago; b32 want; } times[] = {
         {"a minute later",         60*1000, 1},
@@ -1010,7 +1076,7 @@ static void testphonerefuse(Test *t)
     };
     for (iz i = 0; i < countof(times); i++) {
         shareset(e, s->sid, now-times[i].ago);
-        Str why  = phonerefuse(e, &a, CMD_CANCEL, any);
+        Str why  = phonerefuse(e, &a, CMD_CANCEL, any, &was);
         i64 used = shareof(e, s->sid)->used;
         expect(t, concat(&a, "a phone, ", times[i].what), why, times[i].want ? Str{} : no);
         expect(t, concat(&a, "a phone's use, ", times[i].what), istr(&a, now-used),

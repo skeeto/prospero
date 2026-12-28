@@ -12,8 +12,10 @@
 // (termsecret.cpp), or with -DFUZZ_CHART a chart's spec and its data
 // (chart.cpp), or with -DFUZZ_DIAGRAM a diagram's source (diagram.cpp),
 // or with -DFUZZ_LINEINFO a plugin's debug info (lineinfo.cpp,
-// dwarfvars.cpp, wasmvars.cpp, plugdebug.cpp). Every target links Wuffs
-// and Swashm, from the release files CMake fetched, and ariel:
+// dwarfvars.cpp, wasmvars.cpp, plugdebug.cpp), or with -DFUZZ_HTTPREQ a
+// request to the phones' server (httpreq.cpp, phoneserve.cpp). Every
+// target links Wuffs and Swashm, from the release files CMake fetched,
+// and ariel:
 //   $ afl-clang-fast -O2 -g3 -fsanitize=address,undefined \
 //         -fsanitize-trap=undefined -I build/_deps/wuffs-src \
 //         -c -o wuffs.o src/wuffs.c
@@ -33,13 +35,13 @@
 //
 // Likewise with -DFUZZ_EVENTS, -DFUZZ_PROVIDER, -DFUZZ_FRAMES,
 // -DFUZZ_IMAGE, -DFUZZ_WEB, -DFUZZ_PDF, -DFUZZ_PDFENC, -DFUZZ_PDFIMG,
-// -DFUZZ_TERMSECRET, -DFUZZ_CHART, -DFUZZ_DIAGRAM, -DFUZZ_MATH or
-// -DFUZZ_LINEINFO for the other targets. FUZZ_PDFIMG takes its
-// parameters from the first 16 bytes; seeds are test/pdfimage_test.cpp's
-// fax fixtures after 16 bytes that pick their kind (byte 0: K+1, then the
-// align and BlackIs1 bits; bytes 1 and 2: the columns, little endian;
-// byte 3: twice the rows, odd to count). The PDF target has a dictionary,
-// used with AFL++'s own:
+// -DFUZZ_TERMSECRET, -DFUZZ_CHART, -DFUZZ_DIAGRAM, -DFUZZ_MATH,
+// -DFUZZ_LINEINFO or -DFUZZ_HTTPREQ for the other targets. FUZZ_PDFIMG
+// takes its parameters from the first 16 bytes; seeds are
+// test/pdfimage_test.cpp's fax fixtures after 16 bytes that pick their
+// kind (byte 0: K+1, then the align and BlackIs1 bits; bytes 1 and 2: the
+// columns, little endian; byte 3: twice the rows, odd to count). The PDF
+// target has a dictionary, used with AFL++'s own:
 //   $ afl-fuzz -i i -o o -x tests/pdffuzz.dict \
 //         -x /opt/homebrew/share/afl/dictionaries/pdf.dict ./fuzzpdf
 // With -DPROSPERO_ARENACHECK=1 the arena is checked for aliasing, and
@@ -183,6 +185,18 @@
 // once and in order, on lines of its own files, and a line's breakpoint
 // goes to one of them at that line or a later one.
 //
+// HTTP requests: the address in the settings, a NUL byte, and what came
+// (tests/httpfuzz/ has seeds, tests/httpfuzz.dict a dictionary). However
+// little of it has come, it is read as all of it is, or more is wanted.
+// The parts of one taken are well formed and within its head, and a
+// reader that is less strict finds the same Host, Origin, key and length
+// there, once each, and no Transfer-Encoding. An address that is taken
+// names itself, and what passes as its own names it or this computer, as
+// does the page it comes from. The body, whatever is in it, makes a
+// command of a phone's that says what it said and nothing but what a
+// phone may, or fails with a reason, and as a line of a log with one sid
+// and one seq, it has the seq that the log's reader finds, or none.
+//
 // Without AFL++ it runs one input from standard input.
 //
 // This is free and unencumbered software released into the public domain.
@@ -232,6 +246,7 @@ static i64  os_ticks(Os *) { return 0; }
 static i64  os_time(Os *) { return 0; }
 static i64  os_utcoffset(Os *, i64) { return 0; }
 static u64  os_random(Os *) { return 0; }
+static b32  os_randbytes(Os *, u8 *, iz) { return 0; }
 
 static Read os_read(Os *os, Arena *a, Str, iz max)
 {
@@ -351,11 +366,13 @@ static void  os_httpfree(Os *, Http *) {}
 static Str   os_lasterr(Os *, Arena *) { return {}; }
 static Str   os_endpoint(Os *, Arena *, Str, Str) { return {}; }
 static Listener *os_listen(Os *, Arena, Str, Mailbox *) { return 0; }
+static Listener *os_listenport(Os *, i32, Mailbox *, u64, i32) { return 0; }
 static b32 os_loopback(Os *, Mailbox *, u32, u64, i32, Str, i32 *) { return 0; }
 static void  os_unlisten(Os *, Listener *) {}
 static Conn *os_connect(Os *, Arena, Str, Mailbox *, u64) { return 0; }
 static b32   os_listening(Os *, Arena, Str) { return 0; }
 static b32   os_connwrite(Os *, Conn *, Str) { return 0; }
+static iz    os_connqueued(Os *, Conn *) { return 0; }
 static void  os_connclose(Os *, Conn *) {}
 static Detached os_detach(Os *, Arena, Slice<Str>, Str, Str) { return {}; }
 static i32   os_pid(Os *) { return 1; }
@@ -2328,6 +2345,174 @@ static void fuzzpdfimg(Arena a, Str src)
 }
 #endif
 
+#if FUZZ_HTTPREQ
+static b32 sameask(HttpAsk a, HttpAsk b)
+{
+    Str x[] = {a.method, a.target, a.host, a.origin, a.proto, a.key};
+    Str y[] = {b.method, b.target, b.host, b.origin, b.proto, b.key};
+    for (iz i = 0; i < countof(x); i++) {
+        if (x[i]!=y[i] || !x[i].data!=!y[i].data) {
+            return 0;
+        }
+    }
+    return a.state==b.state && a.status==b.status && a.length==b.length &&
+           a.expect==b.expect && a.head==b.head;
+}
+
+// How many headers of a name there are for a reader that takes a bare
+// LF for a line's end, and blanks around a name: the last one's value to
+// *v.
+static i32 loosecount(Str head, Str name, Str *v)
+{
+    i32 n = 0;
+    for (Cut line = cut(head, '\n'); line.ok; line = cut(line.tail, '\n')) {
+        Cut kv = cut(line.head, ':');
+        if (kv.ok && equalfold(trim(kv.head), name)) {
+            *v = trim(kv.tail);
+            n++;
+        }
+    }
+    return n;
+}
+
+static void fuzzaddress(HttpAsk *r, Url *url)
+{
+    HostPort h    = hostport(r->host);
+    b32      here = hostlocal(h.host);
+    i32      no   = httpnotours(r, url);
+    assert(!no || no==421 || no==403);
+    if (no) {
+        return;
+    }
+    assert(h.host.len && (here || equalfold(h.host, url->host)));
+    if (r->origin.data) {
+        Url o = parseurl(r->origin);
+        assert(o.ok && (equalfold(o.host, url->host) || (here && equalfold(o.host, h.host))));
+        assert(hostlocal(o.host) || (o.scheme==url->scheme && o.port==url->port));
+    }
+}
+
+static void fuzzdo(Arena a, Str body)
+{
+    PhoneDo d = phonedo(&a, body, "Pixel", 7);
+    assert(!d.line.data == !!d.err.len);
+    if (d.err.len) {
+        return;
+    }
+    assert(endswith(d.line, "\n") && find(d.line, "\n")==d.line.len-1);
+    JsonDoc j = jsonparse(&a, d.line);
+    assert(j.ok && j.root->type==JSON_OBJECT);
+    Str  verb  = jsonstr(jsonget(j.root, "cmd"));
+    b32  known = 0;
+    for (iz i = 0; i < countof(phoneverbs); i++) {
+        known |= verb == cmdnames[phoneverbs[i].cmd];
+    }
+    assert(known && validsid(jsonstr(jsonget(j.root, "sid"))));
+    assert(jsonstr(jsonget(j.root, "phone"))=="Pixel" && jsonint(jsonget(j.root, "id"), 0)==7);
+    assert(verb!="share" || jsonint(jsonget(j.root, "on"), 1)==0);
+    Str once = jsonstr(jsonget(j.root, "once"));
+    assert(once.len<=64 && !!once.len==(verb=="prompt" || verb=="steer"));
+    static Str const may[] = {
+        "cmd", "id", "sid", "phone", "text", "once", "item", "job", "call", "req",
+        "decision", "note", "answers", "on",
+    };
+    for (Json *k = j.root->child; k; k = k->next) {
+        b32 ok = 0;
+        for (iz i = 0; i < countof(may); i++) {
+            ok |= k->key == may[i];
+        }
+        assert(ok);
+    }
+
+    // It says what the phone said
+    Json *was = phonebody(&a, body);
+    static Str const strs[] = {"sid", "text", "once", "req", "decision", "note", "call"};
+    for (iz i = 0; i < countof(strs); i++) {
+        Json *is = jsonget(j.root, strs[i]);
+        assert(is->type==JSON_MISSING || jsonstr(is)==jsonstr(jsonget(was, strs[i])));
+    }
+    static Str const ints[] = {"item", "job"};
+    for (iz i = 0; i < countof(ints); i++) {
+        Json *is = jsonget(j.root, ints[i]);
+        assert(is->type==JSON_MISSING || jsonint(is, -1)==jsonint(jsonget(was, ints[i]), 0));
+    }
+    Json *answers = jsonget(j.root, "answers");
+    assert(answers->type==JSON_MISSING || answers->len==jsonget(was, "answers")->len);
+}
+
+static void fuzzhttpreq(Arena a, Str in)
+{
+    Cut c    = cut(in, 0);
+    Str addr = c.ok ? c.head : Str("https://mac.ts.net");
+    Str req  = c.ok ? c.tail : in;
+    Url url  = phoneurl(addr);
+    if (url.ok) {
+        addr = endswith(addr, "/") ? cuttail(addr, 1) : addr;
+        Str auth = cuthead(addr, find(addr, "://")+3);
+        assert(hostnamed(auth, &url) && originours(addr, auth, &url));
+        assert(equalfold(url.host, "evil.example") || !hostnamed("evil.example", &url));
+        assert(!originours("https://evil.example", auth, &url) ||
+               equalfold(url.host, "evil.example"));
+    } else {
+        url = phoneurl("https://mac.ts.net");
+    }
+
+    HttpAsk r = httpreq(req);
+    for (iz i = 0; i <= 64; i++) {
+        iz      n = i<16 ? r.head-8+i : req.len*(i-16)/48;
+        HttpAsk p = httpreq(takehead(req, n<0 ? 0 : n<req.len ? n : req.len));
+        assert(p.state==HTTPREQ_MORE || sameask(p, r));
+    }
+    Str body = req;
+    if (r.state == HTTPREQ_OK) {
+        Str head = takehead(req, r.head);
+        body = cuthead(req, r.head);
+        assert(r.head<=HTTPREQ_HEAD && find(head, "\r\n\r\n")==r.head-4);
+        assert(startswith(req, r.method) && r.method.len>0 && r.method.len<=16);
+        assert(r.target.len<=HTTPREQ_TARGET && startswith(r.target, "/"));
+        assert(r.length>=-1 && r.length<1000000000000000);
+        for (iz i = 0; i < r.target.len; i++) {
+            assert(r.target[i]>' ' && r.target[i]<0x7f);
+        }
+        struct {
+            Str name;
+            Str v;
+        } once[] = {
+            {"Host", r.host}, {"Origin", r.origin}, {"X-Prospero-Key", r.key},
+        };
+        for (iz i = 0; i < countof(once); i++) {
+            Str v = {};
+            i32 n = loosecount(head, once[i].name, &v);
+            assert(n==!!once[i].v.data && v==once[i].v);
+            for (iz k = 0; k < v.len; k++) {
+                assert((v[k]>=' ' && v[k]!=0x7f) || v[k]=='\t');
+            }
+        }
+        Str v = {};
+        i32 n = loosecount(head, "Content-Length", &v);
+        assert(n==(r.length>=0) && (!n || parseint(v).val==r.length));
+        assert(!loosecount(head, "Transfer-Encoding", &v));
+        fuzzaddress(&r, &url);
+    } else if (r.state == HTTPREQ_BAD) {
+        assert(httpreason(r.status) != "Error");
+    } else {
+        assert(req.len < HTTPREQ_HEAD);
+    }
+
+    fuzzdo(a, body);
+    Str sid = "20261227-222558-5e86";
+    i64 seq = lineseq(body, sid);
+    if (seq >= 0) {
+        EvRec rec = evparse(&a, body);
+        i32   n   = 0;
+        for (Json *k = rec.root->child; k; k = k->next) {
+            n += k->key=="sid" || k->key=="seq";
+        }
+        assert(!rec.ok || n>2 || (rec.sid==sid && rec.seq==seq));
+    }
+}
+#endif
+
 #if FUZZ_LINEINFO
 // What the lookups say of an offset, against a search of every function
 // and row.
@@ -2753,6 +2938,8 @@ int main()
         fuzzmath(a, {src, len});
         #elif FUZZ_LINEINFO
         fuzzlineinfo(a, {src, len});
+        #elif FUZZ_HTTPREQ
+        fuzzhttpreq(a, {src, len});
         #else
         fuzzjson(a, {src, len});
         #endif

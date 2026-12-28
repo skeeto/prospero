@@ -1533,11 +1533,12 @@ static void hostrecord(Host *h, Arena scratch, Str line)
     } else if (r.ev == EV_RELAYDATA) {
         hostserved(h, scratch, &r);
         return;
-    } else if (r.ev==EV_CONFIG || r.ev==EV_WORKTREE || r.ev==EV_RELIST || r.ev==EV_SHARE) {
+    } else if (r.ev==EV_CONFIG || r.ev==EV_WORKTREE || r.ev==EV_RELIST ||
+               r.ev==EV_SHARE || r.ev==EV_PHONES) {
         // The configuration loaded again, a worktree's news, sessions
-        // come by no command, or one shared with phones: for every
-        // client, but a client behind misses it (it asks for the
-        // configuration when it next shows it, and lists sessions)
+        // come by no command, one shared with phones, or news of these:
+        // for every client, but a client behind misses it (it asks for
+        // the configuration when it next shows it, and lists sessions)
         for (HostClient *c = h->clients; c; c = c->next) {
             if (!c->gone) {
                 hostput(c, line, hostreserve(c));

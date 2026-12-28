@@ -23,7 +23,9 @@
 // from which the agent could click in Prospero's own window, and
 // subagents on other hosts. A phone allows neither (phoneallow), and the
 // asks of those on other hosts don't wait for one, as it doesn't see
-// them (farattend).
+// them (farattend). As a phone may end the sharing too, with its own
+// message still at work, both go on asking until the user sends the
+// session one at the computer (phoneword).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -34,6 +36,7 @@ enum : i64 {
 
 enum : i32 {
     PHONE_NAMEMAX = 64,  // bytes
+    PHONE_QUEUE   = 32,  // messages waiting in a session, for one more
 };
 
 // How long sharing lasts without a phone, in milliseconds.
@@ -64,10 +67,14 @@ static Share *shareof(Engine *e, Str sid)
     return 0;
 }
 
-// Whether a session is shared with phones, or one that it works for is.
+// Whether phones may come to a session here, as it is shared, or one
+// that it works for is. None come to a process that doesn't serve them,
+// such as a run's, which has nobody wait for them.
 static b32 shared(Session *s)
 {
-    return s->e->shares.len && shareof(s->e, sharetop(s));
+    Engine *e = s->e;
+    Share  *h = e->shares.len && e->stays ? shareof(e, sharetop(s)) : 0;
+    return h && !h->away;
 }
 
 // The time a session's sidecar holds, or 0.
@@ -112,20 +119,35 @@ static Str shareput(Engine *e, Arena scratch, Str sid, i64 at)
     return sidecarput(e, scratch, sid, "shared", v);
 }
 
+static void phonesshares(Engine *, Str sid);  // phoneserve.cpp
+
+// Whether another process has it open, as was just seen.
+static void shareaway(Engine *e, Share *h, b32 away)
+{
+    if (h->away != away) {
+        h->away = away;
+        phonesshares(e, away ? h->sid : Str{});
+    }
+}
+
 static void shareset(Engine *e, Str sid, i64 at)
 {
     Share *h = shareof(e, sid);
     if (h) {
         h->used = at;
+        shareaway(e, h, 0);
     } else {
-        e->shares = push(&e->perm, e->shares, Share{clone(&e->perm, sid), at});
+        e->shares = push(&e->perm, e->shares, Share{clone(&e->perm, sid), at, 0});
+        phonesshares(e, {});
     }
 }
 
 static void sharedrop(Engine *e, Share *h)
 {
+    Str sid = h->sid;
     *h = e->shares[e->shares.len-1];
     e->shares.len--;
+    phonesshares(e, sid);  // the phones that have it open hear of it
 }
 
 // A session is gone for good (deletetree), and its sidecar with it.
@@ -144,16 +166,26 @@ static b32 shareours(Engine *e, Arena scratch, Str sid)
     return heldlock(e, sid)>=0 || !os_lockheld(e->os, scratch, lock);
 }
 
+static Str shareend(Engine *, Arena, Str sid);
+
 // How many shared sessions this process answers for (status): a host
-// doesn't exit as idle while there is one. What another process ended,
-// or deleted, meanwhile doesn't count.
+// doesn't exit as idle while there is one. Those not open here are
+// looked at again: another process may have one open, which is that
+// one's to share until it closes it, and may have ended its sharing, or
+// deleted it.
 static i64 sharecount(Engine *e, Arena scratch)
 {
     i64 n = 0;
-    for (iz i = 0; i < e->shares.len; i++) {
-        Str sid = e->shares[i].sid;
-        n += heldlock(e, sid)>=0 ||
-             (shareours(e, scratch, sid) && shareget(e, scratch, sid));
+    for (iz i = 0; i < e->shares.len;) {
+        Share *h = &e->shares[i];
+        if (heldlock(e, h->sid)<0 && shareours(e, scratch, h->sid) &&
+                !shareget(e, scratch, h->sid)) {
+            shareend(e, scratch, h->sid);  // the last takes its place
+            continue;
+        }
+        shareaway(e, h, !shareours(e, scratch, h->sid));
+        n += !h->away;
+        i++;
     }
     return n;
 }
@@ -163,14 +195,17 @@ static i64 sharecount(Engine *e, Arena scratch)
 // process has open is that one's to share.
 static void shareread(Session *s, Arena scratch)
 {
-    Engine *e   = s->e;
-    Str     sid = sharetop(s);
-    i64     at  = sid.len && shareours(e, scratch, sid) ? shareget(e, scratch, sid) : 0;
-    Share  *h   = shareof(e, sid);
+    Engine *e    = s->e;
+    Str     sid  = sharetop(s);
+    b32     ours = sid.len && shareours(e, scratch, sid);
+    i64     at   = ours ? shareget(e, scratch, sid) : 0;
+    Share  *h    = shareof(e, sid);
     if (at) {
         shareset(e, sid, at);
-    } else if (h) {
+    } else if (h && ours) {
         sharedrop(e, h);
+    } else if (h) {
+        shareaway(e, h, 1);
     }
 }
 
@@ -286,7 +321,7 @@ static Str shareend(Engine *e, Arena scratch, Str sid)
     if (err.len && !(h && shareours(e, scratch, sid))) {
         return err;  // another process's to end
     } else if (err.len) {
-        Share k = {clone(&e->perm, sid), sharetime(e, scratch, sid)};
+        Share k = {clone(&e->perm, sid), sharetime(e, scratch, sid), 0};
         e->shareends = push(&e->perm, e->shareends, k);
     }
     if (h) {
@@ -360,12 +395,24 @@ static Str phonesteer(Session *s)
     return {};
 }
 
-// Whether a phone may steer the session now. What no sandbox holds is
-// then the user's to allow, each time, whatever was allowed for good
-// (deskcall, taskneedsask).
+// The phone that what a session does goes back to, by its name: the
+// latest message or answer there is from it, or in a session that this
+// one works for. Null if it is the user's at the computer, or nobody's.
+static Str phoneword(Session *s)
+{
+    Str r = {};
+    for (i32 n = 0; s && !r.len && n<=TASK_DEPTH+8; s = s->parent, n++) {
+        r = s->byphone;
+    }
+    return r;
+}
+
+// Whether a phone may steer the session now, or did last, shared still
+// or not. What no sandbox holds is then the user's to allow, each time,
+// whatever was allowed for good (deskcall, taskneedsask).
 static b32 phoned(Session *s)
 {
-    return shared(s) && !phonesteer(s).len;
+    return (shared(s) || phoneword(s).len) && !phonesteer(s).len;
 }
 
 // Whether the sandbox hides from the session's commands what an ask is
@@ -455,7 +502,7 @@ static Str phoneallow(Session *s, Arena scratch)
 static void sharetell(Session *s, Arena scratch)
 {
     Engine *e = s->e;
-    Share  *h = e->shares.len ? shareof(e, sharetop(s)) : 0;
+    Share  *h = shared(s) ? shareof(e, sharetop(s)) : 0;
     if (!h && !s->sharesig) {
         s->shareask = 0;
         return;
@@ -548,40 +595,107 @@ static Str phoneof(Json *j)
     return ok ? name : Str{};
 }
 
-// Why a phone's command is refused, in *a, else null. The sessions above
-// the one it is for are brought into memory with it, as their modes and
-// shells count too (phonesteer).
-static Str phonerefuse(Engine *e, Arena *a, i32 cmd, Json *j)
+static u64 phonesentname(Str phone, Str once)
 {
-    Str      sid   = jsonstr(jsonget(j, "sid"));
-    Session *s     = findsession(e, sid);
-    i64      first = 0;
+    u64 v[] = {hash(phone), hash(once)};
+    return hash({(u8 *)v, (iz)sizeof(v)});
+}
+
+// The phone that a session takes a message from, by the command, or by
+// the message's record in the log: with the name it gave the message, it
+// is remembered, in the log too, so that the same message isn't taken
+// again as the phone sends it again, not knowing whether it came through.
+static FromPhone phonesends(Session *s, Json *j, Str text)
+{
+    FromPhone r = {phoneof(j), {}};
+    if (r.name.len) {
+        r.name = clone(&s->perm, r.name);
+        r.once = clone(&s->perm, jsonstr(jsonget(j, "once")));
+    }
+    if (r.once.len) {
+        PhoneSent m = {phonesentname(r.name, r.once), hash(text)};
+        s->phonesent = push(&s->perm, s->phonesent, m);
+    }
+    return r;
+}
+
+// Whether a phone's message was taken before: 1, or -1 if another by the
+// same name was.
+static i32 phonetwice(Session *s, Json *j)
+{
+    Str once = jsonstr(jsonget(j, "once"));
+    u64 name = phonesentname(phoneof(j), once);
+    u64 text = hash(jsonstr(jsonget(j, "text")));
+    for (iz i = 0; once.len && i < s->phonesent.len; i++) {
+        PhoneSent m = s->phonesent[i];
+        if (m.name == name) {
+            return m.text==text ? 1 : -1;
+        }
+    }
+    return 0;
+}
+
+// Whether a session not in memory is shared, or one that it works for, by
+// their logs. Of one that works for a session on another host it isn't
+// known: that one's host shares them.
+static b32 sharedlog(Engine *e, Arena scratch, Str sid)
+{
+    for (i32 n = 0; validsid(sid) && n<=TASK_DEPTH+8; n++) {
+        Str   log = sidecarpath(&scratch, e, sid, "events.jsonl");
+        EvRec rec = evparse(&scratch, loghead(e->os, &scratch, log).head);
+        if (rec.ev!=EV_SESSION || jsonint(jsonget(rec.root, "remote"), 0)==1) {
+            return 0;
+        }
+        Str up = jsonstr(jsonget(rec.root, "parent"));
+        if (!up.len) {
+            return shareof(e, sid) != 0;
+        }
+        sid = up;
+    }
+    return 0;
+}
+
+// Why a phone's command is refused, in *a, else null. A session that
+// isn't in memory comes into it, if it is shared, and the sessions above
+// it do, as their modes and shells count too (phonesteer). One that a
+// window has open read-only is opened for real once it can be. A message
+// that was taken before is neither refused nor to be taken: *twice.
+static Str phonerefuse(Engine *e, Arena *a, i32 cmd, Json *j, b32 *twice)
+{
+    Str      no  = "this session isn't shared with mobile devices";
+    Str      sid = jsonstr(jsonget(j, "sid"));
+    Session *s   = findsession(e, sid);
     if (!phoneof(j).len) {
         return "phone must name the phone, in a line of at most 64 bytes";
+    } else if ((!s || s->readonly) && !sharedlog(e, *a, sid)) {
+        return no;
     }
-    if (!s && !e->quitting) {
-        s = revive(e, *a, sid, {}, {}, &first);
-    }
-    if (!s) {
-        return "no such open session";
+    if ((!s || s->readonly) && !e->quitting) {
+        s = bgparent(e, *a, sid);
     }
     Session *top = s;
-    for (i32 n = 0; top->psid.len && n<=TASK_DEPTH+8; n++) {
-        if (!top->parent && !e->quitting) {
-            revive(e, *a, top->psid, {}, {}, &first);  // which links the two
+    for (i32 n = 0; top && top->psid.len && n<=TASK_DEPTH+8; n++) {
+        b32 here = top->parent && !top->parent->readonly;
+        if (!here && !e->quitting && (top->parent || sharedlog(e, *a, top->psid))) {
+            bgparent(e, *a, top->psid);  // which links the two
         }
-        if (!top->parent) {
-            break;
+        if (!top->parent && !shareof(e, sharetop(top))) {
+            return no;
         }
         top = top->parent;
     }
-    if (top->psid.len) {
-        return "the session that this one works for isn't open";
+    b32 away = top && (s->readonly || top->readonly);
+    if (!top || top->psid.len || away) {
+        Str which = !top ? sid : top->psid.len ? top->psid : top->sid;
+        return e->quitting ? Str("Prospero is closing") :
+               away || !shareours(e, *a, which)
+               ? Str("another Prospero on this computer has this session open")
+               : Str("this session can't be opened");
     }
-    Share *h   = top->readonly ? 0 : shareof(e, top->sid);
+    Share *h   = shareof(e, top->sid);
     i64    now = os_time(e->os);
     if (!h || now-h->used>=sharelasts(e)) {
-        return "this session isn't shared with mobile devices";
+        return no;
     }
     if (now<h->used || now-h->used>=scaled(e, SHARE_KEEP)/MS) {
         h->used = now;
@@ -590,7 +704,7 @@ static Str phonerefuse(Engine *e, Arena *a, i32 cmd, Json *j)
 
     upfresh(s, *a);
     Str steer = phonesteer(s);
-    Str no    = steer.len ? concat(a, "a mobile device can't steer this session: ", steer) : Str{};
+    no = steer.len ? concat(a, "a mobile device can't steer this session: ", steer) : Str{};
     switch (cmd) {
     case CMD_CANCEL:
     case CMD_CALLSTOP:
@@ -608,6 +722,17 @@ static Str phonerefuse(Engine *e, Arena *a, i32 cmd, Json *j)
             if (jsonget(j, more[i])->type != JSON_MISSING) {
                 return "a mobile device sends text alone";
             }
+        }
+        if (jsonstr(jsonget(j, "once")).len > PHONE_NAMEMAX) {
+            return "once must name the message, in at most 64 bytes";
+        }
+        i32 was = phonetwice(s, j);
+        if (was) {
+            *twice = was > 0;
+            return *twice ? Str{} : Str("once named another message before");
+        }
+        if (!no.len && s->queued.len+s->steers.len>=PHONE_QUEUE) {
+            return "too many messages wait in this session";
         }
     } return no;
     case CMD_CONTINUE:
@@ -639,19 +764,24 @@ static Str phonerefuse(Engine *e, Arena *a, i32 cmd, Json *j)
 }
 
 // Whether a phone's command goes on to its handler: else it is refused,
-// and answered here.
+// or was done before, and answered here.
 static b32 phonegate(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
 {
-    Str why = phonerefuse(e, &scratch, cmd, j);
-    if (why.len) {
-        reply(e, scratch, id, 0, why, jsonstr(jsonget(j, "sid")));
+    b32 twice = 0;
+    Str why   = phonerefuse(e, &scratch, cmd, j, &twice);
+    if (why.len || twice) {
+        reply(e, scratch, id, twice, why, jsonstr(jsonget(j, "sid")));
     }
-    return !why.len;
+    return !why.len && !twice;
 }
+
+static b32  phonescmd(Engine *, i64 id);  // phoneserve.cpp
+static void phonesopen(Session *, Arena, i64 id);
 
 // share {sid, on}: a session shared with phones, or with on 0 no longer,
 // open here or not. With seen, a phone (phone) says that it has it open
-// now, which phonegate noted.
+// now, which phonegate noted, and with state its server asks for the
+// rest of what a frontend learns as it opens a session.
 static void cmdshare(Engine *e, Arena scratch, i64 id, Json *j)
 {
     Str sid = jsonstr(jsonget(j, "sid"));
@@ -660,7 +790,12 @@ static void cmdshare(Engine *e, Arena scratch, i64 id, Json *j)
         err = "invalid session id";
         sid = {};
     } else if (jsonflag(jsonget(j, "seen"), 0)) {
+        Session *s = findsession(e, sid);
         err = phoneof(j).len ? Str{} : Str("seen is a mobile device's to say");
+        if (!err.len && s && phonescmd(e, id) && jsonflag(jsonget(j, "state"), 0)) {
+            phonesopen(s, scratch, id);
+            return;
+        }
     } else if (jsonflag(jsonget(j, "on"), 1)) {
         err = sharebegin(e, scratch, sid);
     } else {

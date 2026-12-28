@@ -1813,6 +1813,11 @@ static b32 connwatch(Os *os, Mailbox *mb, ConnWatch *w, i32 ms, b32 (*done)(Conn
 static b32 hasconn(ConnWatch *w) { return w->c != 0; }
 static b32 has10(ConnWatch *w)   { return w->got.len >= 10; }
 static b32 haseof(ConnWatch *w)  { return w->eof; }
+static b32 hasbody(ConnWatch *w)  // of 10 bytes
+{
+    iz end = find(finish(&w->got), "\r\n\r\n");
+    return w->c && end>=0 && w->got.len>=end+4+10;
+}
 
 static void testendpoints(Selftest *t, Arena *perm, Arena scratch, Str dir)
 {
@@ -1903,6 +1908,142 @@ static void testendpoints(Selftest *t, Arena *perm, Arena scratch, Str dir)
         os_unlisten(os, l);
     }
     say(os, "endpoints done");
+}
+
+// Connections as they come, beyond the n in cs, until there are as many
+// as wanted or ms pass. Returns how many there are.
+static i32 morecons(Os *os, Mailbox *mb, Conn **cs, i32 n, i32 want, i32 ms)
+{
+    i64 by = os_ticks(os) + (i64)ms*1000;
+    while (n<want && os_ticks(os)<by) {
+        mailwait(mb, 20);
+        Mail m = mailtake(mb);
+        for (Record r; (r = mailnext(&m)).ok;) {
+            Conn *c = 0;
+            if (r.type != CONN_NEW) {
+                continue;
+            }
+            copybytes(&c, r.data.data, sizeof(c));
+            if (n < want) {
+                cs[n++] = c;
+            } else {
+                os_connclose(os, c);
+            }
+        }
+    }
+    return n;
+}
+
+// A port of this computer's own (os_listenport): an HTTP request to it,
+// and a reply a megabyte long, which its end ends. No more connections
+// at once than it was told.
+static void testports(Selftest *t, Arena *perm, Arena scratch)
+{
+    Os       *os   = t->os;
+    Mailbox  *sm   = newmailbox(perm, 1<<16, 0, 0);   // the server's
+    Mailbox  *cm   = newmailbox(perm, 1<<21, 0, 0);   // the client's
+    Listener *l    = 0;
+    i32       port = 0;
+    for (i32 i = 0; !l && i < 20; i++) {
+        port = 20000 + (i32)(os_random(os)%20000);
+        l    = os_listenport(os, port, sm, 1000, 2);
+    }
+    if (!check(t, l!=0, "os_listenport")) {
+        return;
+    }
+    check(t, !os_listenport(os, port, sm, 0, 2), "a second listener on the port is refused");
+
+    Buf url(&scratch, 64);
+    print(&url, "http://127.0.0.1:");
+    print(&url, (i64)port);
+    print(&url, "/x");
+    HttpReq r = {};
+    r.method    = "POST";
+    r.url       = finish(&url);
+    r.headers   = "X-Prospero-Key: k\r\n";
+    r.body      = "0123456789";
+    r.connectms = 5000;
+    r.readms    = 10000;
+    r.maxbytes  = 1<<22;
+    r.mbox      = cm;
+    r.id        = 9;
+    Http *h = os_http(os, &r, scratch);
+    ConnWatch *w = alloc<ConnWatch>(perm, 2);
+    w[0].got = Buf(perm, 1<<16);
+    w[1].got = Buf(perm, 1<<21);
+    check(t, h && connwatch(os, sm, w, 5000, hasbody), "it takes a request, to its end");
+    check(t, w->id == 1001, "whose id is the next");
+    HttpAsk ask = httpreq(finish(&w->got));
+    check(t, ask.state==HTTPREQ_OK && ask.method=="POST" && ask.target=="/x" &&
+             ask.key=="k" && ask.length==10, "read as a request");
+    if (h && w->c) {
+        Str mega = {allocbytes(&scratch, 1<<20), 1<<20};
+        for (iz i = 0; i < mega.len; i++) {
+            mega[i] = (u8)(i * 7);
+        }
+        Buf head(&scratch, 512);
+        httpreplyhead(&head, 200, "application/octet-stream", -1);
+        os_connwrite(os, w->c, finish(&head));
+        os_connwrite(os, w->c, mega);
+        check(t, os_connqueued(os, w->c)<=head.len+mega.len, "what waits to be sent is known");
+        os_connwrite(os, w->c, {});
+        i64 t0   = os_ticks(os);
+        b32 done = 0;
+        i32 code = 0;
+        while (!done && os_ticks(os)-t0<10*SEC) {
+            mailwait(cm, 100);
+            Mail m = mailtake(cm);
+            for (Record x; (x = mailnext(&m)).ok;) {
+                code = x.type==HTTP_HEAD ? get32(x.data) : code;
+                if (x.type == HTTP_BODY) {
+                    print(&w[1].got, x.data);
+                }
+                done |= x.type == HTTP_DONE;
+            }
+        }
+        check(t, done && code==200 && finish(&w[1].got)==mega, "and its reply comes whole");
+        check(t, connwatch(os, sm, w, 5000, haseof), "then the client ends the connection");
+        check(t, !os_connqueued(os, w->c), "with nothing left to send");
+        os_connclose(os, w->c);
+    }
+    if (h) {
+        os_httpfree(os, h);
+    }
+
+    os_unlisten(os, l);
+    l = 0;
+    for (i64 t0 = os_ticks(os); !l && os_ticks(os)-t0<5*SEC;) {
+        l = os_listenport(os, port, sm, 0, 2);
+        if (!l) {
+            mailwait(sm, 20);
+        }
+    }
+    check(t, l!=0, "os_unlisten frees the port");
+    if (l) {
+        Http *hs[3] = {};
+        Conn *cs[3] = {};
+        for (i32 i = 0; i < countof(hs); i++) {
+            r.id  = (u64)(20 + i);
+            hs[i] = os_http(os, &r, scratch);
+        }
+        i32 n = morecons(os, sm, cs, 0, 2, 5000);
+        check(t, n==2 && morecons(os, sm, cs, n, 3, 200)==2, "it takes two at once, as told");
+        if (n == 2) {
+            os_connclose(os, cs[0]);
+            n = morecons(os, sm, cs, n, 3, 5000);
+            check(t, n==3, "and another once one is freed");
+        }
+        for (i32 i = n==3; i < n; i++) {
+            os_connclose(os, cs[i]);
+        }
+        for (i32 i = 0; i < countof(hs); i++) {
+            if (hs[i]) {
+                os_httpfree(os, hs[i]);
+            }
+        }
+        os_unlisten(os, l);
+    }
+    say(os, "ports done");
 }
 
 // One window per state directory (door.cpp): the window lock, which
@@ -2005,6 +2146,7 @@ static i32 selftestio(Os *os, Arena *perm, Arena scratch, Str url)
 
     testlocks(&t, a, dir);
     testendpoints(&t, perm, a, dir);
+    testports(&t, perm, a);
     testdoor(&t, perm, a, dir);
     testprocs(&t, perm, a, dir);
     if (url.len) {

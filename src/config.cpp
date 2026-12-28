@@ -263,6 +263,7 @@ static CfgKind cfgkinds[] = {
     {"desktop",  0, "The desktop tool: seeing the screen, and the mouse and keyboard"},
     {"web",      0, "Web search and reading web pages: the web_search and web_fetch tools"},
     {"host",     0, "The engine as a background host (prospero serve)"},
+    {"mobile",   0, "Mobile devices, which see the sessions you share with them, and steer them"},
     {"remote",   1, "An engine on another machine, reached over ssh, by a command, or in a WSL distro"},
     {"container", 0, "Container sessions: Docker or Podman containers made for sessions"},
     {"mcp",      1, "An MCP server, whose tools the agent may use"},
@@ -1020,6 +1021,15 @@ static CfgKey cfgschema[] = {
      "Seconds a host keeps the place of a client whose connection broke, "
      "its records kept for when it comes back"},
 
+    {"mobile", "url", CFG_URL, "", {}, {}, "mobile",
+     "The https:// address at which your mobile devices reach this computer: "
+     "tailscale serve's, or that of a proxy of your own, passing requests on "
+     "to the port below. Unset, no mobile device can. Prospero listens on "
+     "127.0.0.1 alone, and only while a session is shared or you pair a mobile "
+     "device"},
+    {"mobile", "port", CFG_INT, "8731", {}, {}, "mobile",
+     "The port of 127.0.0.1 at which Prospero takes the devices' requests"},
+
     {"remote", "ssh", CFG_STRING, "", {}, {}, "remote",
      "Where ssh reaches the machine: [user@]host, with :PORT for another port "
      "([ADDR]:PORT for IPv6), or a Host of ~/.ssh/config"},
@@ -1759,7 +1769,7 @@ static b32 cfgownonly(CfgKey *k, Str v)
     }
     return k->kind=="remote" || k->kind=="desktop" || k->kind=="shell" ||
            k->kind=="container" || k->kind=="command" || k->kind=="sandbox" ||
-           k->kind=="plugin" || cfgruns(k, v);
+           k->kind=="plugin" || k->kind=="mobile" || cfgruns(k, v);
 }
 
 // Whether a [command]'s program is one the engine can look for: a name
@@ -1903,6 +1913,11 @@ static i32 cfgjudge(CfgKey *k, Str v, b32 shared)
         return loopbackuri(v).ok ? CFG_OK : CFG_BAD;
     } else if (k->kind=="endpoint" && k->key=="integration_id") {
         return relayname(v) ? CFG_OK : CFG_BAD;
+    } else if (k->kind=="mobile" && k->key=="url") {
+        return phoneurl(v).ok ? CFG_OK : CFG_BAD;
+    } else if (k->kind=="mobile" && k->key=="port") {
+        Int n = parseint(v);
+        return n.ok && n.val>0 && n.val<=65535 ? CFG_OK : CFG_BAD;
     } else if (k->kind=="sessions" && k->key=="trash_days") {
         Int n = parseint(v);
         return n.ok && n.val>=0 && n.val<=36500 ? CFG_OK : CFG_BAD;
@@ -2023,6 +2038,9 @@ static Str cfgproblem(Arena *a, CfgKey *k, Str v, b32 shared)
     } else if (shared && k->kind=="desktop") {
         return "a [desktop] setting in an included file is ignored, since it "
                "lets the agent use the screen: set it in your own file";
+    } else if (shared && k->kind=="mobile") {
+        return "a [mobile] setting in an included file is ignored, since it "
+               "lets mobile devices in: set it in your own file";
     } else if (shared && k->kind=="web") {
         return "[web] ask = false in an included file is ignored, since it "
                "lets the agent search and read unasked: set it in your own "
@@ -2063,6 +2081,13 @@ static Str cfgproblem(Arena *a, CfgKey *k, Str v, b32 shared)
                "this is ignored";
     } else if (k->kind=="endpoint" && k->key=="integration_id") {
         return "expected a name of letters, digits, '.', '_' and '-', at most 64";
+    } else if (k->kind=="mobile" && k->key=="url") {
+        return "expected https://NAME, or https://NAME:PORT, with no path: over "
+               "plain http anyone on the way could act as your mobile device, so "
+               "that is for http://localhost:PORT alone, where the device forwards "
+               "the port by ssh";
+    } else if (k->kind=="mobile" && k->key=="port") {
+        return "expected a port, 1 to 65535";
     } else if (k->kind=="sessions" && k->key=="trash_days") {
         return "expected days, 0 or more (at most 36500): 0 turns the Trash off";
     } else if (cfgwaitkey(k)) {
