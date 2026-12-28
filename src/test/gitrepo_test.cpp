@@ -436,7 +436,14 @@ static void test_gitwalk(Test *t)
         print(&b, ask.gitasks[i].path);
         print(&b, " ");
     }
-    expect(t, "gitwalk asks", finish(&b), "/m/foo/.git /m/gone/.git /m/via/.git /m/hid/x/.git ");
+    Str asks = finish(&b);
+    Str todo = "/rebase-merge/git-rebase-todo ";
+    expect(t, "gitwalk asks", istr(a,
+           (find(asks, "/m/foo/.git ")>=0) + 2*(find(asks, "/m/gone/.git ")>=0) +
+           4*(find(asks, "/m/via/.git ")>=0) + 8*(find(asks, "/m/hid/x/.git ")>=0) +
+           16*(find(asks, concat(a, "/m/.git", todo))>=0) +
+           32*(find(asks, concat(a, "/m/old/in/.git", todo))>=0) +
+           64*(find(asks, "/m/old/.git ")>=0)), "63");
     ask = {};
     ask.asking = 1;
     sandboxgit(os, a, &ask, "/m/tools", {});
@@ -569,6 +576,9 @@ static void test_gitleft(Test *t)
     vgitdir(os, a, "/m/.git", "[core]\nhooksPath = y\n");
     vgitdir(os, a, "/m/old/.git", arm);
     vindex(os, a, "/m/.git", "r old\n");
+    vworktree(os, a, "/m", "tree", "/m/tree");
+    vworktree(os, a, "/m/old", "deep", "/m/deep");
+    vdirs(os, a, "/m/.git/rebase-merge /m/.git/worktrees/tree/rebase-merge");
 
     // A step's changes, each a word and its path: repo a plain one, arm
     // and disarm its config, index the names (, for r), shut and open a
@@ -582,6 +592,8 @@ static void test_gitleft(Test *t)
                 vgitdir(os, a, join(a, at, ".git"), "[core]\nbare = false\n");
             } else if (w.head=="arm" || w.head=="disarm") {
                 vfile(os, a, at, ".git/config", w.head=="arm" ? arm : Str{});
+            } else if (w.head == "own") {
+                vfile(os, a, concat(a, "/m/.git/worktrees/", at), "config.worktree", arm);
             } else if (w.head == "rearm") {
                 vfile(os, a, at, ".git/config", "[core]\npager = x\n");
             } else if (w.head == "index") {
@@ -600,13 +612,23 @@ static void test_gitleft(Test *t)
             } else if (w.head == "hook") {
                 os_write(os, *a, at, "ours");
                 vfind(os, at, 1)->exec = 1;
+            } else if (w.head == "tree") {
+                vworktree(os, a, "/m", at, concat(a, "/m/", at));
+            } else if (w.head=="todo" || w.head=="wtodo") {  // its lines by commas
+                Str text = {};
+                for (Cut n = {{}, at, at.len>0}; n.ok;) {
+                    n    = cut(n.tail, ',');
+                    text = concat(a, concat(a, text, n.head), "\n");
+                }
+                os_write(os, *a, w.head=="todo" ? Str("/m/.git/rebase-merge/git-rebase-todo") :
+                         Str("/m/.git/worktrees/tree/rebase-merge/git-rebase-todo"), text);
             } else if (w.head == "leads") {
                 os_mkdirs(os, *a, at);
                 vfile(os, a, at, ".git", "gitdir: ../mine/.git\n");
             }
         }
     };
-    struct { Str name; b32 jobs; Str before, during, runs, odd; } steps[] = {
+    struct { Str name; b32 jobs; Str before, during, runs, odd, todo = {}; } steps[] = {
         {"the user's",       0, "", "", "", ""},
         {"changed by them",  0, "rearm /m/old", "", "", ""},
         {"not in the index", 0, "", "repo /m/new; arm /m/new", "", ""},
@@ -645,6 +667,34 @@ static void test_gitleft(Test *t)
         {"by the user",      0, "index old", "", "", ""},
         {"theirs, unread",   0, "junk /m/.git/index", "", "", ""},
         {"modules unread",   0, "index old", "shut /m/.git/modules", "", "/m/.git/modules"},
+
+        // Linked worktrees: the .git file of one, which leads elsewhere,
+        // of a repository's inside too; one that a command makes is none,
+        // but for a configuration of its own
+        {"a worktree's",     0, "open /m/.git/modules; away /m/mine; repo /m/mine; arm /m/mine",
+                             "leads /m/tree", "/m/mine/.git/config (core.fsmonitor)", ""},
+        {"led back",         0, "tree tree; away /m/mine; repo /m/mine; arm /m/mine", "", "", ""},
+        {"a nested one's",   0, "", "leads /m/deep", "/m/mine/.git/config (core.fsmonitor)", ""},
+        {"a new worktree",   0, "", "tree more", "", ""},
+        {"a new one, armed", 0, "", "tree arms; own arms",
+                             "/m/.git/worktrees/arms/config.worktree (core.fsmonitor)", ""},
+        {"worktrees unread", 0, "", "shut /m/.git/worktrees", "", "/m/.git/worktrees"},
+
+        // A stopped rebase's commands: new ones, but not as steps are taken
+        {"no commands",      0, "open /m/.git/worktrees", "todo pick 1 a,# exec x,execute x",
+                             "", "", ""},
+        {"the user's own",   0, "todo exec a,pick 1,x b,exec c", "", "", "", ""},
+        {"a step taken",     0, "", "todo pick 1,x b,exec c", "", "", ""},
+        {"one more",         0, "", "todo pick 1,x b,exec c,  exec\td", "", "",
+                             "/m/.git/rebase-merge/git-rebase-todo"},
+        {"one more, once",   0, "", "", "", "", ""},
+        {"the same again",   0, "", "todo x b,x b,exec c,  exec\td", "", "",
+                             "/m/.git/rebase-merge/git-rebase-todo"},
+        {"half of one",      0, "todo exec ab", "todo b", "", "", ""},
+        {"in a job",         1, "todo x j", "", "", "", "/m/.git/rebase-merge/git-rebase-todo"},
+        {"done",             0, "", "todo", "", "", ""},
+        {"in a worktree",    0, "", "wtodo x", "", "",
+                             "/m/.git/worktrees/tree/rebase-merge/git-rebase-todo"},
     };
     GitKnown k    = {};
     Arena    perm = carve(a, 1<<16);
@@ -660,8 +710,9 @@ static void test_gitleft(Test *t)
         GitLeft left = gitleft(os, &perm, a, &k);
         expect(t, concat(a, "gitleft runs ", s->name), left.runs, s->runs);
         expect(t, concat(a, "gitleft odd ", s->name), left.odd, s->odd);
+        expect(t, concat(a, "gitleft todo ", s->name), left.todo, s->todo);
         expect(t, concat(a, "gitleft peek ", s->name),
-               istr(a, peek.runs==left.runs && peek.odd==left.odd), "1");
+               istr(a, peek.runs==left.runs && peek.odd==left.odd && peek.todo==left.todo), "1");
     }
     GitLeft none = gitleft(os, &perm, a, &k);
     expect(t, "gitleft none", istr(a, none.runs.len + none.odd.len), "0");

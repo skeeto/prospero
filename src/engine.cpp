@@ -10104,6 +10104,7 @@ struct GitWalk {
     SbGuard       *bg;
     Slice<GitRepo> todo;
     i32            skipped;  // of GITSKIP_DIRS
+    Str            making;   // the record of a worktree that git makes or removes
 };
 
 // What is left of GITKEEP_MOST. Landlock, which only has it summed, has
@@ -10131,8 +10132,9 @@ static void gitfound(GitWalk *w, GitRepo r)
         r.from = had->from;
         r.odd  = had->odd;
         *had   = r;
-    } else if (!had->at.len) {
-        had->at = r.at;
+    } else {
+        had->at      = had->at.len ? had->at : r.at;
+        had->shared |= r.shared;
     }
     w->todo = push(w->a, w->todo, r);
 }
@@ -10221,8 +10223,9 @@ static b32 gitkeepdir(GitWalk *w, Str dir, SbGuardPath const *names, iz len, b32
 }
 
 // What git finds in the folder at, which the index of a repository names
-// as one, its files in tree: kept too, as many as there is room for.
-static void gitvisit(GitWalk *w, Str at, Str tree)
+// as one, its files in tree: kept too, as many as there is room for. Or
+// at is a linked worktree of the repository whose git directory is main.
+static void gitvisit(GitWalk *w, Str at, Str tree, Str main = {})
 {
     Os      *os     = w->os;
     Arena   *a      = w->a;
@@ -10262,6 +10265,12 @@ static void gitvisit(GitWalk *w, Str at, Str tree)
     }
     if (r.kept) {
         r.kept = bg->sandbox != SANDBOX_LANDLOCK;  // which holds no folder whole
+    } else if (main.len && r.common==main && parentdir(r.git)==join(a, main, "worktrees")) {
+        // Its record, which is on the list already if it is to be held
+        i32 *whole = upsert(&bg->gitseen, r.git, (Arena *)0);
+        i32 *file  = upsert(&bg->gitseen, join(a, r.git, "commondir"), (Arena *)0);
+        r.kept   = (whole && *whole & 1<<GUARDP_DIRNOW) || (file && *file & 1<<GUARDP_FILE);
+        r.shared = 1;
     } else if (!gitrepoof(bg, r.git)) {
         r.kept = gitkeepdir(w, r.common, gitruns, countof(gitruns), 1) &&
                  (r.common==r.git ||
@@ -10273,8 +10282,34 @@ static void gitvisit(GitWalk *w, Str at, Str tree)
     gitfound(w, r);
 }
 
+// Look in each linked worktree of a repository, by the records in its git
+// directory, main: the user's git runs there too, and goes where the
+// worktree's .git file says, which a command could write.
+static void gittrees(GitWalk *w, Str main)
+{
+    Os    *os   = w->os;
+    Arena *a    = w->a;
+    Str    all  = join(a, main, "worktrees");
+    b32    part = 0;
+    for (Dirent *d = os_list(os, a, all, 0, &part); d; d = d->next) {
+        Str rec  = d->isdir ? gitreal(os, a, join(a, all, d->name)) : Str{};
+        Str back = rec.len && rec!=w->making ? gitline(os, a, join(a, rec, "gitdir")) : Str{};
+        Str file = back.len ? normpath(a, rec, back, HOST_WINDOWS) : Str{};
+        if (file.len && basename(file)==".git") {
+            gitvisit(w, parentdir(file), {}, main);
+        }
+    }
+    for (iz i = 0; part && i < w->bg->gitwhole.len; i++) {
+        part = !within(w->bg->gitwhole[i], all, HOST_WINDOWS);  // told of with that one
+    }
+    if (part) {
+        gitunseen(w, all, 1);
+    }
+}
+
 // Go into each repository found, and on into those that its index names,
-// as git's status, diff and commit do by themselves.
+// as git's status, diff and commit do by themselves, and into its linked
+// worktrees.
 static void gitwalk(GitWalk *w)
 {
     Os      *os = w->os;
@@ -10288,6 +10323,16 @@ static void gitwalk(GitWalk *w)
             r->hash = f.hash;
             r->tree = f.tree.len ? gitreal(os, a, f.tree) : Str{};
             r->told = !!f.tree.len;
+        }
+        if (bg->asking) {
+            Str todo = join(a, q.git, gittodo);
+            bg->gitasks = push(a, bg->gitasks, SbGuardPath{todo, GUARDP_FILE});
+        }
+        b32 *trees = upsert(&bg->gitgone, concat(a, r->common, Str{(u8 *)"", 1}), a);
+        if (!*trees) {
+            *trees = 1;
+            gittrees(w, r->common);
+            r = gitrepoof(bg, q.git);  // which may have moved
         }
         Str tree = r->told ? r->tree : q.at;
         if (!tree.len) {
@@ -10440,6 +10485,7 @@ static void sandboxgit(Os *os, Arena *a, SbGuard *bg, Str dir, Str mine, Str mak
     own.at     = top;
     own.kept   = 1;
     gitfound(&w, own);
+    w.making = its;
     gitwalk(&w);
     b32 writable = 0;
     if (g == c) {
@@ -10742,6 +10788,12 @@ static void gitknow(Os *os, Arena *perm, Arena scratch, GitKnown *k, SbGuard *bg
             Arena t = scratch;
             o->arms = hash(r->common.len ? gitarms(os, &t, r, k->ours) : Str{});
         }
+        if (was && !r->odd.len) {
+            Arena t     = scratch;
+            Str   execs = gitexecs(os, &t, r->git);
+            o->execs = gitexecsleft(o->execs, execs) ?
+                       cuthead(o->execs, o->execs.len-execs.len) : clone(perm, execs);
+        }
     }
     iz n = 0;
     for (iz i = 0; i < k->all.len; i++) {
@@ -10766,12 +10818,13 @@ static void gitknow(Os *os, Arena *perm, Arena scratch, GitKnown *k, SbGuard *bg
 
 // What programs left since for git to run, outside any sandbox: in a
 // repository that is new where git goes into it by itself, or in one that
-// isn't held. And where it can't be told now which ones there are. Lists
-// of paths, in a, each said once, but with no perm to keep it, k is left
-// as it was.
+// isn't held; where it can't be told now which ones there are; and a
+// stopped rebase's list with a new command in it. Lists of paths, in a,
+// each said once, but with no perm to keep it, k is left as it was.
 struct GitLeft {
     Str runs;
     Str odd;
+    Str todo;
 };
 
 static GitLeft gitleft(Os *os, Arena *perm, Arena *a, GitKnown *k)
@@ -10787,7 +10840,7 @@ static GitLeft gitleft(Os *os, Arena *perm, Arena *a, GitKnown *k)
     for (iz i = 0; i < k->all.len; i++) {
         *upsert(&at, k->all[i].git, &tmp) = i + 1;
     }
-    Slice<Str> said[2] = {};
+    Slice<Str> said[3] = {};
     for (iz i = 0; i < bg.gitrepos.len; i++) {
         GitRepo      *r   = &bg.gitrepos[i];
         iz           *had = upsert(&at, r->git, (Arena *)0);
@@ -10805,6 +10858,16 @@ static GitLeft gitleft(Os *os, Arena *perm, Arena *a, GitKnown *k)
             }
             o.arms = hash(arms);
         }
+        if (!r->odd.len) {
+            Str execs = gitexecs(os, &tmp, r->git);
+            if (!gitexecsleft(o.execs, execs)) {
+                said[2] = push(&tmp, said[2], join(&tmp, r->git, gittodo));
+                execs   = perm ? clone(perm, execs) : execs;
+            } else {
+                execs = cuthead(o.execs, o.execs.len-execs.len);
+            }
+            o.execs = execs;
+        }
         if (perm && had) {
             k->all[*had-1] = o;
         } else if (perm) {
@@ -10813,8 +10876,8 @@ static GitLeft gitleft(Os *os, Arena *perm, Arena *a, GitKnown *k)
         }
     }
     Buf b(&tmp, 1<<10);
-    iz  runs = 0;
-    for (i32 n = 0; n < 2; n++) {
+    iz  ends[countof(said)] = {};
+    for (iz n = 0; n < countof(said); n++) {
         for (iz i = 0; i<said[n].len && i<MOST; i++) {
             print(&b, i ? Str(", ") : Str{});
             print(&b, said[n][i]);
@@ -10824,12 +10887,12 @@ static GitLeft gitleft(Os *os, Arena *perm, Arena *a, GitKnown *k)
             print(&b, said[n].len-MOST);
             print(&b, said[n].len-MOST==1 ? Str(" other") : Str(" others"));
         }
-        runs = n ? runs : b.len;
+        ends[n] = b.len;
     }
     // Behind the scratch, then moved down to the front
     Str s = {allocbytes(a, b.len), b.len};
     __builtin_memmove(s.data, b.data, (uz)b.len);
-    return {takehead(s, runs), cuthead(s, runs)};
+    return {takehead(s, ends[0]), cuthead(takehead(s, ends[1]), ends[0]), cuthead(s, ends[1])};
 }
 
 // The same in words, on lines of their own in b: each from beg, who left
@@ -10850,6 +10913,14 @@ static void gitleftsay(Buf *b, GitLeft left, Str beg, Str end)
         print(b, left.odd);
         print(b, " so that it can't be told which repositories git goes into from there by "
                  "itself, and what it runs in them outside any sandbox");
+        print(b, end);
+    }
+    if (left.todo.len) {
+        print(b, b->len ? Str("\n") : Str{});
+        print(b, beg);
+        print(b, "exec lines in ");
+        print(b, left.todo);
+        print(b, ", which git rebase --continue runs outside any sandbox");
         print(b, end);
     }
 }

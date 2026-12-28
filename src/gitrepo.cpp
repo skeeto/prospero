@@ -19,6 +19,7 @@ enum : i64 {
     GITLINE_MAX  = 1 << 20,    // a file that holds a path: git takes no more
     GITCONF_MAX  = 1 << 20,    // a configuration's
     GITHOOK_MAX  = 1 << 20,    // a hook's, to tell whose it is
+    GITTODO_MAX  = 1 << 22,    // a rebase's list of steps
     GITINDEX_MAX = 1 << 28,    // an index's: a million files take 100 MB
     GITPATH_MAX  = 1 << 16,    // a name in one, of its version 4
 };
@@ -445,7 +446,7 @@ static b32 gitindextext(GitIndex *r, Buf *names, Str s, i32 hash, Str path, Str 
             }
         } else if (kind == "EOIE") {
             // Where git's threads look for these
-            if (x.len<4 || loadbe32(x.data)!=ends) {
+            if (x.len<4 || (i64)loadbe32(x.data)!=ends) {
                 return 0;
             }
         } else if (kind!="sdir" && (kind[0]<'A' || kind[0]>'Z')) {
@@ -603,6 +604,9 @@ static Str gitarms(Os *os, Arena *a, GitRepo *r, Str ours)
 
     Str confs[] = {join(a, r->common, "config"), join(a, r->git, "config.worktree")};
     for (Str conf : confs) {
+        if (r->shared && conf==confs[0]) {
+            continue;
+        }
         Read rd = os_read(os, a, conf, GITCONF_MAX);
         if (rd.err == READ_NOTFOUND) {
             continue;
@@ -630,7 +634,7 @@ static Str gitarms(Os *os, Arena *a, GitRepo *r, Str ours)
     Str     hooks = join(a, r->common, "hooks");
     b32     part  = 0;
     iz      n     = 0;
-    Dirent *list  = os_list(os, a, hooks, LIST_LINKS, &part);
+    Dirent *list  = r->shared ? 0 : os_list(os, a, hooks, LIST_LINKS, &part);
     for (Dirent *d = list; d && n<=MOST; d = d->next) {
         Str  at = join(a, hooks, d->name);
         Stat st = os_stat(os, *a, at);
@@ -654,4 +658,42 @@ static Str gitarms(Os *os, Arena *a, GitRepo *r, Str ours)
         print(&b, " (not readable)");
     }
     return finish(&b);
+}
+
+// The list of what a stopped rebase has left to do, which git takes up
+// with the user's git rebase --continue.
+static Str const gittodo = "rebase-merge/git-rebase-todo";
+
+// The lines in it that run a command, one after another, in a git
+// directory. One that can't be read may have some.
+static Str gitexecs(Os *os, Arena *a, Str git)
+{
+    Read rd = os_read(os, a, join(a, git, gittodo), GITTODO_MAX);
+    if (rd.err == READ_NOTFOUND) {
+        return {};
+    } else if (rd.err) {
+        return "?\n";
+    }
+    Buf b(a, 64);
+    for (Cut c = {{}, rd.data, rd.data.len>0}; c.ok;) {
+        c = cut(c.tail, '\n');
+        Str line = c.head;
+        for (; line.len && line[0]<=' '; line = cuthead(line, 1)) {}
+        iz n = 0;
+        for (; n<line.len && line[n]>' '; n++) {}
+        Str word = takehead(line, n);
+        if (word=="x" || word=="exec") {
+            print(&b, line);
+            print(&b, "\n");
+        }
+    }
+    return finish(&b);
+}
+
+// Whether a list of such lines, now, has none that was did not have: a
+// rebase takes its steps from the front.
+static b32 gitexecsleft(Str was, Str now)
+{
+    return endswith(was, now) &&
+           (!now.len || now.len==was.len || was[was.len-now.len-1]=='\n');
 }

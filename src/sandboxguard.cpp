@@ -64,6 +64,8 @@ struct GitRepo {
     i32 hash;    // the length of its objects' names, 0 before a look
     i32 from;    // which of gitfrom led to it
     b32 kept;    // its control files are in gitkeep
+    b32 shared;  // a worktree of one that is looked at too, whose config
+                 //   and hooks it has
     Str odd;     // what git may find more in than was found, if anything
 };
 
@@ -76,6 +78,7 @@ struct GitKnown {
         b32 loose;  // programs may change that: it isn't held, or wasn't
                     //   as one that still runs began
         b32 odd;    // it has something odd
+        Str execs;  // the commands of a rebase stopped there (gitexecs)
         b32 here;
     };
     Slice<One> all;

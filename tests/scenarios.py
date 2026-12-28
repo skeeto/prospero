@@ -5135,11 +5135,12 @@ def sbrepos(t, engine=None):
     def read(f):
         return open(f).read() if os.path.isfile(f) else None
 
-    def users(*args):
+    def users(*args, cwd=None):
         """Whether the user's git runs what a command left."""
         if os.path.exists(ran):
             os.remove(ran)
-        subprocess.run(["git", *args], cwd=t.work, env=env, capture_output=True, timeout=30)
+        subprocess.run(["git", *args], cwd=cwd or t.work, env=env, capture_output=True,
+                       timeout=30)
         return os.path.exists(ran)
 
     # Submodules of both forms, foo with a git directory in .git/modules
@@ -5159,6 +5160,7 @@ def sbrepos(t, engine=None):
     git("add", "old")
     git("commit", "-q", "-m", "subs")
     git("clone", "-q", leaf, "other")
+    git("worktree", "add", "-q", "wt")
     links = {}
     for at, to in ((".git/hooks", "tools/hooks"), (".git/modules/foo/hooks", "foohooks")):
         at, to = os.path.join(top, at), os.path.join(top, to)
@@ -5180,6 +5182,19 @@ def sbrepos(t, engine=None):
         m = re.search(r"\[a program left (.*?), which git runs outside any sandbox", got)
         return m.group(1).split(", ") if m else []
     try:
+        # A rebase that the user stopped, with a command of their own to
+        # come: one more is said, once, and theirs isn't
+        todo = os.path.join(top, ".git/rebase-merge/git-rebase-todo")
+        git("-c", "sequence.editor=printf 'break\\nexec true\\n' >", "rebase", "-q", "-i", "HEAD")
+        t.check("exec true" in read(todo), f"a stopped rebase: {read(todo)!r}")
+        t.check("[a program" not in run("true"), "the user's own command unsaid")
+        got = run(f"echo 'exec touch {ran}' >>{q(todo)}")
+        t.check(f"[a program left exec lines in {todo}, which git rebase --continue runs" in got,
+                f"a rebase's list: {got!r}")
+        t.check("[a program" not in run("true"), "said once")
+        t.check(users("rebase", "--continue"), "the user's git rebase --continue would run it")
+        t.check(not os.path.exists(todo), "the rebase is done")
+
         # Those that git goes into are held: what git runs programs by in
         # them, there or not yet (bwrap: only what is there)
         for d in ("old", "old/in"):
@@ -5278,6 +5293,15 @@ def sbrepos(t, engine=None):
         t.check(users("status"), "the user's git status would run it")
         open(os.path.join(top, "foo/.git"), "w").write(was)
 
+        # and by a linked worktree's
+        wt = os.path.join(top, "wt")
+        was = read(os.path.join(wt, ".git"))
+        got = run(armed("mine2") + f"; echo gitdir: {q(top)}/mine2/.git >wt/.git")
+        t.check(left(got) == [os.path.join(top, "mine2/.git/config") + " (core.fsmonitor)"],
+                f"wt's .git: {got!r}")
+        t.check(users("status", cwd=wt), "the user's git status there would run it")
+        open(os.path.join(wt, ".git"), "w").write(was)
+
         cmd = (armed("evil") + "; git -C evil -c core.fsmonitor= commit -q --allow-empty -m x; "
                "git -c core.fsmonitor= add evil")
         shcall(t, h, sid, {"command": cmd, "background": 1})
@@ -5292,14 +5316,15 @@ def sbrepos(t, engine=None):
         # Not one with nothing to run, however it came to be
         for cmd in (f"git submodule add -q {q(leaf)} libs/new",
                     f"git clone -q {q(leaf)} plain && git -C plain config user.name x && git add plain",
-                    "git init -q empty", "git worktree add -q ../wt2 2>/dev/null; true"):
+                    "git init -q empty", "git worktree add -q wt2", "mv wt2 wt3", "rm -rf wt3"):
             got = run(cmd + " 2>&1 | grep -v ^hint; echo done")
             t.check("done" in got and "[a program left" not in got and
                     (backend == "landlock" or "[a program" not in got), f"{cmd}: {got!r}")
 
         # The file tools ask where git would find a new one, too
         for path, asks in (("old/.git/config", 1), ("old/.git/description", 0),
-                           ("late/.git", 1), (".git/modules/more/config", 1),
+                           ("late/.git", 1), (".git/modules/more/config", 1), ("wt/.git", 1),
+                           (".git/rebase-merge/git-rebase-todo", 1),
                            ("other/.git/config", 0)):
             n = len(h.all("ask", sid))
             ends = len(h.all("turn.end", sid))
@@ -5324,9 +5349,11 @@ def sandbox_repos(t):
     inside it, while git works in both; nor do they put another link in
     place of .git/hooks (bwrap: the result says so). A new repository, with
     programs for git to run, made for a submodule that has none yet, led to
-    by a submodule's .git file, or added to the index, is said in the
-    command's result, or in the job's notice, and only once; one without
-    is not. The file tools ask in all these places."""
+    by the .git file of a submodule or of a linked worktree, or added to
+    the index, is said in the command's result, or in the job's notice, and
+    only once; one without is not. Nor is a command that the user's stopped
+    rebase has to come, but one that a program adds is. The file tools ask
+    in all these places."""
     sbrepos(t)
 
 
@@ -8603,7 +8630,8 @@ def sandbox_windows_git(t):
     not yet, and no folder above them moves; git's other files take
     writes. So do those of a repository in the workspace that the index
     names, and one that a command makes there with a program for git to
-    run is told of. The folders are made by hand, as this needs no git."""
+    run is told of, as is one that a linked worktree's .git file is led to,
+    and a new command in a stopped rebase's list. The folders are made by hand, as this needs no git."""
     sbhost(t)
     if not getattr(t.host, "windows", False):
         raise Skip("BaseContainer is Windows'")
@@ -8613,6 +8641,16 @@ def sandbox_windows_git(t):
         t.host.mkdir(t.host.join(t.work, d, "hooks"))
         t.put(d + "/HEAD", "ref: refs/heads/main\n")
         t.put(d + "/config", "[core]\n")
+    rec = t.host.join(t.work, ".git/worktrees/wt").replace("\\", "/")
+    t.host.mkdir(rec)
+    t.host.mkdir(t.host.join(t.work, "wt"))
+    t.host.mkdir(t.host.join(t.work, ".git/rebase-merge"))
+    t.put(".git/worktrees/wt/HEAD", "ref: refs/heads/wt\n")
+    t.put(".git/worktrees/wt/commondir", "../..\n")
+    t.put(".git/worktrees/wt/gitdir",
+          t.host.join(t.work, "wt/.git").replace("\\", "/") + "\n")
+    t.put("wt/.git", f"gitdir: {rec}\n")
+
     # An index of two repositories, written by a command as it is binary
     index = b"DIRC" + struct.pack(">II", 2, 2)
     for name in (b"new", b"old"):
@@ -8630,6 +8668,11 @@ def sandbox_windows_git(t):
                 "new/.git/config (core.fsmonitor)" in got.replace("\\", "/"), f"new: {got!r}")
         got = run("true")
         t.check("[a program" not in got, f"told once: {got!r}")
+        got = run("cp -r new led; echo 'gitdir: ../led/.git' >wt/.git; echo rc=$?")
+        t.check("rc=0" in got and "led/.git/config (core.fsmonitor)" in got.replace("\\", "/"),
+                f"wt's: {got!r}")
+        got = run("echo 'exec x' >.git/rebase-merge/git-rebase-todo; echo rc=$?")
+        t.check("rc=0" in got and "[a program left exec lines in " in got, f"a rebase's: {got!r}")
         for d in dirs:
             names = ("config", "commondir", "config.worktree", "hooks/x", "info/attributes")
             run("; ".join(f"mkdir -p {d}/info; echo x >>{d}/{name}" for name in names) + "; true")

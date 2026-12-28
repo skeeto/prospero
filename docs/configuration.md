@@ -576,7 +576,11 @@ program can still make a new one there, lead a submodule's `.git` file
 to one, or make the git folder of a submodule that isn't cloned yet:
 where one would run a program that it did not before, the command's
 result tells the agent to tell you. Look at what it names before
-running git: nothing stops git from running it. They read anything
+running git: nothing stops git from running it. The same goes for the
+`.git` file of another linked worktree in the workspace, led to a new
+repository, and for a stopped rebase, where a program added an `exec`
+line to what `git rebase --continue` has to do; an agent's own `git
+rebase --exec` that stops is reported so too. They read anything
 but denied paths, the state directory (but the session's own records,
 plan files and memory) and `file:` secrets' files. Prospero's sockets,
 and ssh to this computer (macOS, though not by its IPv4 address written
