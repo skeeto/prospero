@@ -2072,7 +2072,8 @@ static void testports(Selftest *t, Arena *perm, Arena scratch, Str dir)
                 break;
             }
             head = Buf(&scratch, 512);
-            httpreplyhead(&head, 200, "application/octet-stream", cut ? 1<<30 : HTTPREPLY_OPEN);
+            httpreplyhead(&head, 200, "application/octet-stream",
+                          cut ? 1<<30 : (i64)HTTPREPLY_OPEN);
             headed = finish(&head);
             os_connwrite(os, w->c, headed);
             iz sent = 0, left = 0;

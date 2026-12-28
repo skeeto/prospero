@@ -54,6 +54,17 @@ else()
   message(FATAL_ERROR "PROSPERO_EDITION is community or itch, not ${PROSPERO_EDITION}")
 endif()
 
+# The page that phones are shown (src/main_web.cpp, assets/phone). It is
+# WebAssembly, which takes Emscripten, so it isn't in every build: ON
+# builds it here too, with the emcmake on the PATH, and a zip, which
+# Emscripten's own build of this tree makes (cmake/PhonePage.cmake),
+# is taken as it is. Without either, no session can be shared with a
+# phone.
+option(PROSPERO_PHONE "Build the page for mobile devices too, with Emscripten" OFF)
+set(PROSPERO_PHONE_ZIP "" CACHE FILEPATH
+    "The page for mobile devices, already built: prospero-phone-VERSION.zip")
+string(CONFIGURE "${PROSPERO_PHONE_ZIP}" PROSPERO_PHONE_ZIP)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -183,7 +194,7 @@ add_compile_options("$<$<COMPILE_LANG_AND_ID:C,GNU>:-fno-tree-ter>"
 file(GLOB prospero_help CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/assets/help/*.md)
 file(GLOB prospero_hooks CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/assets/terminal/*)
 file(GLOB prospero_katex CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/assets/katex/*.ttf)
-set_property(SOURCE src/main_posix.cpp src/main_win32.cpp src/main_test.cpp
+set_property(SOURCE src/main_posix.cpp src/main_win32.cpp src/main_test.cpp src/main_web.cpp
   APPEND PROPERTY OBJECT_DEPENDS ${prospero_help} ${prospero_hooks}
   ${PROJECT_SOURCE_DIR}/assets/skills/prospero/SKILL.md
   ${PROJECT_SOURCE_DIR}/assets/greeting.md
@@ -198,6 +209,12 @@ set_property(SOURCE src/main_posix.cpp src/main_win32.cpp src/main_test.cpp
   ${PROJECT_SOURCE_DIR}/assets/codicon.ttf
   ${prospero_katex}
   ${PROJECT_SOURCE_DIR}/assets/prospero.png)
+
+# Emscripten builds the page for phones, and nothing else
+if(EMSCRIPTEN)
+  include(PhonePage)
+  return()
+endif()
 
 # Every program with the core decodes images (src/wuffs.c)
 include(FetchWuffs)
@@ -312,6 +329,52 @@ endif()
 if(PROSPERO_EDITION STREQUAL "itch")
   target_compile_definitions(prospero PRIVATE PROSPERO_ITCH=1
     "PROSPERO_ENGINES_ZIP=\"${PROSPERO_ENGINES_ZIP}\"")
+endif()
+if(PROSPERO_PHONE)
+  # A build of its own in phone/, for its compiler is another, and asked
+  # at every build whether its sources changed. It takes the libraries'
+  # sources that are here already, or were named, and downloads the
+  # others only if this one may.
+  find_program(PROSPERO_EMCMAKE NAMES emcmake emcmake.bat)
+  if(NOT PROSPERO_EMCMAKE)
+    message(FATAL_ERROR "PROSPERO_PHONE=ON needs Emscripten's emcmake on the PATH")
+  endif()
+  set(prospero_phone_zip ${CMAKE_BINARY_DIR}/phone/prospero-phone-${PROJECT_VERSION}.zip)
+  set(prospero_phone_sources)
+  foreach(dep imgui md4c freetype wuffs swashm ariel)
+    string(TOUPPER ${dep} upper)
+    if(${dep}_SOURCE_DIR)
+      list(APPEND prospero_phone_sources "-DFETCHCONTENT_SOURCE_DIR_${upper}=${${dep}_SOURCE_DIR}")
+    elseif(FETCHCONTENT_SOURCE_DIR_${upper})
+      list(APPEND prospero_phone_sources
+        "-DFETCHCONTENT_SOURCE_DIR_${upper}=${FETCHCONTENT_SOURCE_DIR_${upper}}")
+    endif()
+  endforeach()
+  list(APPEND prospero_phone_sources
+    "-DFETCHCONTENT_FULLY_DISCONNECTED=${FETCHCONTENT_FULLY_DISCONNECTED}")
+  add_custom_command(OUTPUT phone/CMakeCache.txt
+    COMMAND ${PROSPERO_EMCMAKE} ${CMAKE_COMMAND} -S ${PROJECT_SOURCE_DIR} -B phone
+            -G ${CMAKE_GENERATOR} -DCMAKE_BUILD_TYPE=Release ${prospero_phone_sources}
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+    VERBATIM USES_TERMINAL)
+  add_custom_target(prospero_phonepage
+    COMMAND ${CMAKE_COMMAND} --build phone
+    BYPRODUCTS ${prospero_phone_zip}
+    DEPENDS phone/CMakeCache.txt
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+    VERBATIM USES_TERMINAL)
+  add_dependencies(prospero prospero_phonepage)
+elseif(PROSPERO_PHONE_ZIP)
+  if(NOT IS_ABSOLUTE "${PROSPERO_PHONE_ZIP}" OR NOT EXISTS "${PROSPERO_PHONE_ZIP}")
+    message(FATAL_ERROR "PROSPERO_PHONE_ZIP is the absolute path of the page for "
+                        "mobile devices, not \"${PROSPERO_PHONE_ZIP}\"")
+  endif()
+  set(prospero_phone_zip ${PROSPERO_PHONE_ZIP})
+endif()
+if(prospero_phone_zip)
+  target_compile_definitions(prospero PRIVATE "PROSPERO_PHONE_ZIP=\"${prospero_phone_zip}\"")
+  set_property(SOURCE src/main_posix.cpp src/main_win32.cpp
+    APPEND PROPERTY OBJECT_DEPENDS ${prospero_phone_zip})
 endif()
 if(PROSPERO_GUI)
   target_compile_definitions(prospero PRIVATE PROSPERO_GUI=1)

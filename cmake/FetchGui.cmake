@@ -13,7 +13,8 @@
 #
 # Targets: md4c, freetype (or Freetype::Freetype), imgui (with its
 # platform backends and the FreeType loader), and SDL3::SDL3-static (or
-# SDL3::SDL3) on POSIX. Third-party code
+# SDL3::SDL3) on POSIX. For the phones' page (PhonePage.cmake) there is
+# no SDL3, and imgui has just WebGL's backend. Third-party code
 # keeps its own flags; consumers see its headers as system headers, so
 # the core's warnings stay quiet about them.
 
@@ -72,7 +73,9 @@ else()
   set(prospero_freetype Freetype::Freetype)
 endif()
 
-if(NOT WIN32 AND PROSPERO_DEPS STREQUAL "FETCH")
+if(EMSCRIPTEN)
+  set(prospero_sdl3)
+elseif(NOT WIN32 AND PROSPERO_DEPS STREQUAL "FETCH")
   fetch_content_bundled(SDL3 sdl3)
   # A fix of its own to the macOS clipboard, downloaded or bundled, for
   # macOS alone: only it compiles that file, and elsewhere a bundled
@@ -342,6 +345,9 @@ if(WIN32)
   target_link_libraries(imgui PUBLIC
     d3d11 dxgi d3dcompiler dwmapi imm32 user32 gdi32 shell32
   )
+elseif(EMSCRIPTEN)
+  target_sources(imgui PRIVATE ${IMGUI}/backends/imgui_impl_opengl3.cpp)
+  target_compile_definitions(imgui PUBLIC IMGUI_IMPL_OPENGL_ES3)
 else()
   target_sources(imgui PRIVATE
     ${IMGUI}/backends/imgui_impl_sdl3.cpp

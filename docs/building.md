@@ -69,6 +69,32 @@ Homebrew's clang, which gets these loops right:
             -DCMAKE_CXX_COMPILER=$llvm/clang++
     $ cmake --build build-llvm
 
+### The page for mobile devices
+
+The page that a mobile device opens when a session is shared with it
+([Mobile](mobile.md)) has the transcript's own code in it, as
+WebAssembly, so building it takes [Emscripten][] (7.0.5 is what it was
+tried with), and a Python, which Emscripten needs as well. Nothing else
+needs either: a build without the page is as before, and its window
+doesn't offer to share. With `emcmake` on the PATH, this builds the page
+along with the program, which has it inside, about 1.8 MB:
+
+    $ cmake -B build -DPROSPERO_PHONE=ON
+    $ cmake --build build
+
+Or build it once, on any machine, for each program that is to have it:
+
+    $ emcmake cmake -B build-phone
+    $ cmake --build build-phone
+    $ cmake -B build -DPROSPERO_PHONE_ZIP=$PWD/build-phone/prospero-phone-VERSION.zip
+
+As with the engines zip (below), the path may name `${PROJECT_VERSION}`.
+The same sources and the same Emscripten build the same page, byte for
+byte. Its dependencies are among those above, and come from the same
+places.
+
+### Developer tools
+
 The GUI's developer tools, the Metrics pane for now, are in Debug
 builds only, unless `-DPROSPERO_DEVTOOLS=ON` adds them to another, such
 as one for measuring performance.
@@ -172,6 +198,7 @@ builds nothing. `--push` uploads the four with [butler][], which needs
 an itch.io API key, from `butler login` or in `BUTLER_API_KEY`; without
 one, it builds nothing either.
 
+[Emscripten]: https://emscripten.org/
 [w64devkit]: https://github.com/skeeto/w64devkit
 [itch]: https://skeeto.itch.io/prospero
 [butler]: https://itch.io/docs/butler/

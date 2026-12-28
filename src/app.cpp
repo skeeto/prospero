@@ -37989,7 +37989,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         } else if (a=="--cwd" && i+1<nargs) {
             g->drivecwd = cstrclone(&mem, args[++i]);
         } else if (a == "--inbox-cap") {
-            g->inboxcap = optint(args, nargs, &i);
+            g->inboxcap = (iz)optint(args, nargs, &i);
         } else if (a=="--shots" && i+1<nargs) {
             g->shotdir = args[++i];
         } else if (a == "--fake") {
@@ -38149,7 +38149,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         Int vc = parseint(os_getenv(os, &a, "PROSPERO_TEST_VCACHE_MB"));
         g->vcachemin = DECOMMIT_MIN;
         if (vc.ok && vc.val>0 && vc.val<512) {
-            g->vcache->max = vc.val * mb;
+            g->vcache->max = (iz)vc.val * mb;
             g->vcachemin   = 0;  // every reset gives back, however little
         }
     }
