@@ -9078,7 +9078,14 @@ def sc_plugin_checkpoint_fail_compact(model, n, req):
     yield from finish(model, prompt=ptok(req))
 
 
-sc_plugin_compact_idle = sc_compact_manual
+def sc_plugin_compact_idle(model, n, req):
+    """The same, its first answer late: the plugin hears of the turn before
+    anything was read, though the calls' judgments keep it busy after."""
+    if n == 0:
+        yield S.sleep(0.5)
+    yield from sc_compact_manual(model, n, req)
+
+
 sc_plugin_compact_later = sc_compact_manual
 sc_plugin_summary_idle = sc_compact_manual
 
