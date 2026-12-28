@@ -517,6 +517,7 @@ struct GuardRoot {
                  // temporary directories, and grants from the user
     b32 deny;    // a hole the user made (a deny, the Permissions pane)
     b32 state;   // a hole that is Prospero's state directory (guardstate)
+    b32 goes;    // the run may take it away too: a worktree (gitboxwork)
 };
 
 // The workspace of one session.

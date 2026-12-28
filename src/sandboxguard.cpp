@@ -6,18 +6,19 @@
 //
 // The file, NUL-separated: a version line, then "mode" (build, plan or
 // bypass), "cwd", "win" (0 or 1), "roots" with a count and that many
-// lex, real and kind ("r" for reads only, else "w"), "holes" likewise
-// with lex, real and deny (0 or 1), "config" with a count of real
-// paths, "state" the state directory's real path, "plan" the plan
-// file, "scratch" the scratch directory's real path, "keys" with a
-// count of real paths, "sandbox" its backend (off, seatbelt, bwrap,
-// landlock or basecontainer), a detail for it and a test's fail flag (0 or 1), "temps",
-// "caches", "gitdirs", "gitkeep", "gitown", "sockets" and "runtime", each a
-// count of paths and kinds, "netsockets" and "namesockets" likewise,
-// "xpc" whether [sandbox] services names it (0 or 1),
-// "peers" the scratch directories' base, "cache" the repository's cache
-// folder (sandboxcacheenv), and "end". Roots and holes travel resolved,
-// so reading one needs no look at the file system.
+// lex, real and kind ("r" for reads only, "g" for one that the run may
+// take away, else "w"), "holes" likewise with lex, real and deny (0 or
+// 1), "config" with a count of real paths, "state" the state directory's
+// real path, "plan" the plan file, "scratch" the scratch directory's
+// real path, "keys" with a count of real paths, "sandbox" its backend
+// (off, seatbelt, bwrap, landlock or basecontainer), a detail for it and
+// a test's fail flag (0 or 1), "temps", "caches", "gitdirs", "gitkeep",
+// "gitown", "sockets" and "runtime", each a count of paths and kinds,
+// "netsockets" and "namesockets" likewise, "xpc" whether [sandbox]
+// services names it (0 or 1), "peers" the scratch directories' base,
+// "cache" the repository's cache folder (sandboxcacheenv), and "end".
+// Roots and holes travel resolved, so reading one needs no look at the
+// file system.
 
 enum : i32 {
     GUARD_BUILD,
@@ -94,7 +95,7 @@ struct SbGuard {
 
 // Bump it with any change to the format, so that a binary replaced
 // under a running engine says so (sbguardwhy) rather than "bad".
-static Str const sbguardmagic = "prospero-guard 10";
+static Str const sbguardmagic = "prospero-guard 11";
 
 static Str const sandboxnames[] = {"off", "seatbelt", "bwrap", "landlock", "basecontainer"};
 
@@ -132,7 +133,7 @@ static void sbguardroots(Buf *b, Str key, Slice<GuardRoot> rs, b32 holes)
         if (holes) {
             sbfield(b, rs[i].deny ? Str("1") : Str("0"));
         } else {
-            sbfield(b, rs[i].read ? Str("r") : Str("w"));
+            sbfield(b, rs[i].read ? Str("r") : rs[i].goes ? Str("g") : Str("w"));
         }
     }
 }
@@ -205,8 +206,9 @@ static Slice<GuardRoot> sbguardrootsof(Arena *a, Str *in, b32 *bad, b32 holes)
             *bad |= k!="0" && k!="1";
             t.deny = k == "1";
         } else {
-            *bad  |= k!="r" && k!="w";
+            *bad  |= k!="r" && k!="w" && k!="g";
             t.read = k == "r";
+            t.goes = k == "g";
         }
         *bad |= !t.lex.len || !t.real.len;
         r = push(a, r, t);

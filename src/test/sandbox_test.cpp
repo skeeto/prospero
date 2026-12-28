@@ -225,10 +225,24 @@ static void test_sandbox(Test *t)
         expect(t, "sbpl socket prefix", istr(a, sbhas(prof,
                "(remote unix-socket (require-all (subpath \"/tmp\") "
                "(regex #\"^..../prospero-501-\")))")), "1");
-        expect(t, "sbpl pin workspace", istr(a, sbhas(prof,
-               "(deny file-write-unlink (literal \"/w\"))\n")), "1");
-        expect(t, "sbpl pin git", istr(a, sbhas(prof,
-               "(deny file-write-unlink (literal \"/w/.git\"))\n")), "1");
+        // Folders that stay where they are: those that hold a protected
+        // path, and those opened for writes, which a link could replace
+        struct { Str path, pin; } pins[] = {
+            {"/w",        "1"},
+            {"/w/.git",   "1"},
+            {"/tmp/p/me", "1"},
+            {"/cache",    "1"},
+            {"/grant",    "1"},
+            {"/rgrant",   "0"},
+            {"/w/src",    "0"},
+            {"/tmp/p",    "0"},  // not theirs to move
+        };
+        for (iz i = 0; i < countof(pins); i++) {
+            Str rule = concat(a, "(deny file-write-unlink (require-all (vnode-type "
+                                 "DIRECTORY) (literal \"", pins[i].path);
+            expect(t, concat(a, "sbpl pin ", pins[i].path),
+                   istr(a, sbhas(prof, concat(a, rule, "\")))\n"))), pins[i].pin);
+        }
         expect(t, "sbpl ps", istr(a, sbhas(prof, "(with no-sandbox)")), "1");
 
         // The order: the hard denies come after every allow
@@ -429,7 +443,7 @@ static void test_sandbox(Test *t)
         expect(t, "sbchars", istr(a, sbchars("/w\xc3\xa9")), "3");
 
         SbGuard mg = bg;
-        GuardRoot r = {"/w\nx", "/w\nx", 0, 0, 0, 0};
+        GuardRoot r = {"/w\nx", "/w\nx", 0, 0, 0, 0, 0};
         mg.g.roots = push(a, mg.g.roots, r);
         SandboxPlan p = sandboxplan(a, &mg, 0);
         Str err  = {};
@@ -438,7 +452,7 @@ static void test_sandbox(Test *t)
         expect(t, "sbpl control char err", err, "a path holds a control character");
 
         SbGuard qg = bg;
-        GuardRoot q = {"/q/a\"b\\c", "/q/a\"b\\c", 0, 0, 0, 0};
+        GuardRoot q = {"/q/a\"b\\c", "/q/a\"b\\c", 0, 0, 0, 0, 0};
         qg.g.roots = push(a, qg.g.roots, q);
         p    = sandboxplan(a, &qg, 0);
         prof = sandboxsbpl(a, &p, {}, &err);
@@ -499,7 +513,7 @@ static void test_sandbox(Test *t)
         SbGuard mg = bg;
         for (i32 i = 0; i < 300; i++) {
             Str path = concat(a, "/w/g", istr(a, i));
-            GuardRoot r = {path, path, 0, 0, 0, 0};
+            GuardRoot r = {path, path, 0, 0, 0, 0, 0};
             mg.g.roots = push(a, mg.g.roots, r);
         }
         SandboxPlan big   = sandboxplan(a, &mg, 0);
@@ -767,6 +781,8 @@ static void test_sandbox(Test *t)
             "deny C:\\Users\\u\\secret\n"
             "deny C:\\w\\.git\\commondir\n"
             "list C:\\state\n"  // holds the session's records: git stats it
+            "pin C:\\state\\scratch\\s1\n"
+            "pin C:\\Users\\u\\AppData\\Local\\uv\\cache\n"
             "pin C:\\w\n"
             "pin C:\\w\\.git\n"
             "caps internetClient,privateNetworkClientServer,networkLoopback\n"
@@ -777,6 +793,8 @@ static void test_sandbox(Test *t)
             "ro C:\\state\\sess\n"
             "deny C:\\Users\\u\\secret\n"
             "list C:\\state\n"
+            "pin C:\\state\\scratch\\s1\n"
+            "pin C:\\Users\\u\\AppData\\Local\\uv\\cache\n"
             "caps internetClient,privateNetworkClientServer,networkLoopback\n"
             "egress allow\n",
             // Writable: each folder of the drive, but the state's
@@ -1141,7 +1159,8 @@ static void test_sandboxcache(Test *t)
                sbhas(prof, "(require-all (vnode-type REGULAR-FILE) (literal \"/var/M/S\"))") &&
                sbhas(prof, "(require-all (vnode-type DIRECTORY) (literal \"/Users/\xc3\xbc/C\"))")), "1");
         SandboxPlan zp = sandboxplan(a, &bg, 0);
-        expect(t, "sbxcwrites none", istr(a, sbhas(sandboxsbpl(a, &zp, {}, &err), "vnode-type")), "0");
+        expect(t, "sbxcwrites none", istr(a, sbhas(sandboxsbpl(a, &zp, {}, &err),
+                                                   "vnode-type REGULAR-FILE")), "0");
         zp.xcstamp = "/var/M\n/S";
         expect(t, "sbxcwrites control", istr(a, sandboxsbpl(a, &zp, {}, &err).len), "0");
     }

@@ -66,6 +66,19 @@ static void test_sandboxguard(Test *t)
         Str other = sbguardencode(a, &bad);
         expect(t, "guard bypass round trip",
                istr(a, sbguarddecode(a, other).mode == GUARD_BYPASS), "1");
+        SbGuard gone = bg;
+        gone.g.roots = {};
+        for (iz i = 0; i < 3; i++) {
+            GuardRoot r = {};
+            r.lex  = "/w";
+            r.real = "/w";
+            r.read = i == 1;
+            r.goes = i == 2;
+            gone.g.roots = push(a, gone.g.roots, r);
+        }
+        Slice<GuardRoot> roots = sbguarddecode(a, sbguardencode(a, &gone)).g.roots;
+        expect(t, "guard root kinds", istr(a, roots.len==3 && !roots[0].read && !roots[0].goes &&
+               roots[1].read && !roots[1].goes && !roots[2].read && roots[2].goes), "1");
     }
 
     // git's control files, by either path, a folder's all inside it

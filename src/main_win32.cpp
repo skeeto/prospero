@@ -5699,8 +5699,12 @@ static b32 psecleft(uz job)
 
     // Each pin held open, without FILE_SHARE_DELETE, so that it cannot
     // move while the command runs, which would carry what it protects
-    // out of its rule: one missing needs nothing
+    // out of its rule: one missing needs nothing, nor does a file that the
+    // user opened, which programs replace as they save it
     for (iz i = 0; i < pol.pins.len; i++) {
+        if (os_stat(os, a, pol.pins[i]).type == STAT_FILE) {
+            continue;
+        }
         uz h = CreateFileW(towide(&a, pol.pins[i]).data, (i32)FILE_LIST_DIRECTORY|SYNCHRONIZE,
                            3, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
         i32 err = h==INVALID_HANDLE_VALUE ? GetLastError() : 0;

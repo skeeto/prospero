@@ -89,7 +89,8 @@ struct SandboxPlan {
     b32                  xpc;      // macOS: XPC services may start (sbstarters)
     Slice<SbGuardPath> gitkeep;  // git's control files, as the guard has them
     Slice<Str>           pins;     // writable folders that hold protected
-                                   //   paths, which must not move
+                                   //   paths, or are opened by theirs, which
+                                   //   must not move
     Str                  tmpdir;   // TMPDIR where the run's is not writable
     Str                  cachedir; // tools' caches (sandboxcacheenv)
     Slice<Str>           mkdirs;   // to make before the sandbox applies
@@ -411,8 +412,35 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
     p.gitkeep = bg->gitkeep;
 
     // Pins: each writable folder above a protected path, which a rename
-    // would carry it out of its rule
+    // would carry it out of its rule; and each folder opened for writes,
+    // with those above it, as a link in its place would open where it
+    // leads from the next run on
     Slice<Str> prot = {};
+    auto       pin  = [&](Str at) {
+        if (!sandboxallows(&p, at, 1)) {
+            return;
+        }
+        for (iz j = 0; j < p.pins.len; j++) {
+            if (win ? equalfold(p.pins[j], at) : p.pins[j]==at) {
+                return;
+            }
+        }
+        p.pins = push(a, p.pins, at);
+    };
+    auto opened = [&](Str at) {
+        if (!bypass && at.len>pathroot(at, win)) {
+            pin(at);
+            prot = push(a, prot, at);
+        }
+    };
+    opened(bg->scratchreal);
+    for (iz i = 0; i < bg->caches.len; i++) {
+        opened(bg->caches[i].path);
+    }
+    for (iz i = 0; i < bg->g.roots.len; i++) {
+        GuardRoot *r = &bg->g.roots[i];
+        opened(r->read || r->goes ? Str{} : r->real);
+    }
     for (iz i = 0; i < p.writes.len; i++) {
         if (p.writes[i].act==SBR_DENY && p.writes[i].tier>=1) {
             prot = push(a, prot, p.writes[i].path);
@@ -433,16 +461,7 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
                 break;
             }
             at = takehead(at, n-1);
-            if (!sandboxallows(&p, at, 1)) {
-                continue;
-            }
-            b32 dup = 0;
-            for (iz j = 0; j<p.pins.len && !dup; j++) {
-                dup = win ? equalfold(p.pins[j], at) : p.pins[j]==at;
-            }
-            if (!dup) {
-                p.pins = push(a, p.pins, at);
-            }
+            pin(at);
         }
     }
 
@@ -1292,10 +1311,12 @@ static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
     print(&b, "(version 1)\n(allow default)\n");
     b32 ok = sbrules(&b, *a, p->writes, sbwrites, bypass, firmlinks) && sbxcwrites(&b, p);
     for (iz i = 0; ok && i < p->pins.len; i++) {
+        // A folder alone: what the user opened may be a file, which
+        // programs replace as they save it
         SandboxRule r = {p->pins[i], 0, SBR_DENY, 0, 0, 0};
-        print(&b, "(deny file-write-unlink");
+        print(&b, "(deny file-write-unlink (require-all (vnode-type DIRECTORY)");
         ok = sbfilter(&b, *a, &r, firmlinks);
-        print(&b, ")\n");
+        print(&b, "))\n");
     }
     ok = ok && sbrules(&b, *a, p->reads, sbreads, 1, firmlinks);
     if (!ok) {
@@ -1564,7 +1585,9 @@ static Slice<Str> sandboxbwrap(Arena *a, Os *os, SandboxPlan *p, b32 pidns, Slic
         sbpoint(a, &ps, p->reads[i].path, p->reads[i].tree);
     }
     for (iz i = 0; i < p->pins.len; i++) {
-        sbpoint(a, &ps, p->pins[i], 1, SBM_RW, 1);
+        if (os_stat(os, *a, p->pins[i]).type != STAT_FILE) {
+            sbpoint(a, &ps, p->pins[i], 1, SBM_RW, 1);
+        }
     }
     sbsockets(a, os, p, &ps);
     for (iz i = 0; i < p->runtime.len; i++) {

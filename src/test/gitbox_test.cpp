@@ -235,6 +235,11 @@ static void test_gitbox(Test *t)
                    istr(a, sandboxallows(&p, writes[i].path, 1)),
                    mac ? writes[i].mac : writes[i].other);
         }
+        b32 kept = 0;  // git may take the worktree away again
+        for (iz i = 0; i < p.pins.len; i++) {
+            kept |= p.pins[i] == "/r/.prospero/worktrees/new";
+        }
+        expect(t, "gitboxwork goes", istr(a, kept), "0");
 
         // What changed of git's control files, where they may not be held
         expect(t, "gitboxloose none", gitboxloose(os, a, scr, &b), "");

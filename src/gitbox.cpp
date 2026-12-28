@@ -536,6 +536,7 @@ static Str gitboxwork(Os *os, Arena *a, Arena scratch, GitBox *b, Str main, Str 
     GuardRoot r      = {};
     r.lex  = byname ? mine : dir;
     r.real = r.lex;
+    r.goes = byname;  // git's to take away
     bg.g.roots = push(&scratch, bg.g.roots, r);
     bg.g.holes = {};
     for (iz i = 0; i < b->bg.g.holes.len; i++) {
