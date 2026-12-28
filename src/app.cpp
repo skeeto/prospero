@@ -3296,6 +3296,7 @@ struct Gui {
     i64                markat;
     i32                reveal;       // RECT_* the settings scroll to, or -1
     Str                showpage;     // the settings page the list scrolls to
+    Str                shownamed;    // the checklist's item to scroll to (itemnamed)
     Str                longval;      // the long setting before its edit
     WinGeom            geommark;     // the window's, as OP_GEOMMARK found it
     b32                slashshown;   // the slash popup drew
@@ -17259,9 +17260,14 @@ enum : i32 {
     OP_THINKING,  // show reasoning as dx (THINK_*), as a setting would
     OP_TOOLS,     // fold tool rows as dx (TOOLS_*), as a setting would
     OP_SHOWCODE,  // scroll to the code block selectcode chose
+    OP_SHOWRUN,   // scroll to the first run's line, messages only, or with
+                  // dx 1 the first opened one's
     OP_ANCHOR,    // remember what is at the transcript's top edge
     OP_GAUGE,     // a live record with ctx dx, compact_at dy, tokens text
     OP_SHOWPAGE,  // scroll the settings' pages to the one text names
+    OP_SHOWNAMED, // scroll the item named text (T_NAMED) into its pane's
+                  // view, where the window is too small to show it, and
+                  // wait until it drew there, for at most ms
     OP_GEOMMARK,  // remember the window's geometry
     OP_PLACE,     // move the window as if saved: dx 1 on a display to the
                   // right of all, gone since; 0 back as remembered
@@ -18597,6 +18603,8 @@ enum : i32 {
                   // hasn't
     W_CHAT,       // the transcript shows text, as CHK_CHAT
     W_LISTEDBUSY, // the session the checklist made is at work, not open here
+    W_SHOWN,      // the item named text drew within its pane's view
+                  // (OP_SHOWNAMED)
 };
 
 static Str waitnames[] = {
@@ -18632,8 +18640,9 @@ static Str waitnames[] = {
     "the debugger", "the source's breakpoint column", "the source's line",
     "the row of a session stopped", "a call's run", "a variable's value",
     "the chat", "a session at work that isn't open",
+    "a named item in view",
 };
-static_assert(countof(waitnames) == W_LISTEDBUSY+1);
+static_assert(countof(waitnames) == W_SHOWN+1);
 
 enum : i32 {
     KEY_CTRL  = 1,
@@ -19672,21 +19681,23 @@ static DriveOp m3ops[] = {
     {OP_KEYUP, 0, GKEY_SHIFT, KEY_CMD, 50, ""},
     {OP_KEYUP, 0, GKEY_CMD, 0, 300, ""},
     {OP_CHECK, CHK_THINKBACK, 0, 0, 0, ""},
-    // Messages only (#142): each turn's work one line, from the top one
-    // opened from it and closed again from its rail, then everything
-    // again, at the end. A short window (the Mac's) has that line at its
-    // foot, its work opened below, so a scroll brings the work in view
+    // Messages only (#142): each turn's work one line, from the first
+    // one, which is below a short window's first screen (Windows'), opened
+    // from it and closed again from its rail, then everything again, at
+    // the end. The line clicked is the last drawn, maybe at the window's
+    // foot, its work opened below, so the opened one is scrolled to
     {OP_MOVE, T_BRIEFBTN, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 400, ""},
     {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
     {OP_WHEEL, 0, 0, 100, 50, ""},
     {OP_WHEEL, 0, 0, 100, 800, ""},
+    {OP_SHOWRUN, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_BRIEFON, 0, 0, 0, ""},
     {OP_MOVE, T_RUNLINE, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 400, ""},
-    {OP_WHEEL, 0, 0, -2, 800, ""},
+    {OP_SHOWRUN, 0, 1, 0, 800, ""},
     {OP_CHECK, CHK_RUNOPEN, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "22-runopen"},
     {OP_MOVE, T_RUNRAIL, 0, 0, 100, ""},
@@ -19838,12 +19849,14 @@ static DriveOp m3ops[] = {
     // The Permissions pane, from the session bar's shield: a folder
     // added there for reads, then checked for writes on its row, lets
     // the agent write in it unasked; unchecked, the next write asks.
-    // Hidden from the shield, shown again from the Session menu.
+    // Hidden from the shield, shown again from the Session menu. A short
+    // window cuts the pane, whose text is the longest on Windows.
     {OP_MOVE, T_NAMED, 0, 0, 100, "permissions"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_PANEOPEN, 0, 0, 0, "Permissions"},
     {OP_WAIT, W_NAMED, 0, 0, 10000, "perm path"},
+    {OP_SHOWNAMED, 0, 0, 0, 10000, "perm path"},
     {OP_MOVE, T_NAMED, 0, 0, 100, "perm path"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
@@ -19851,15 +19864,17 @@ static DriveOp m3ops[] = {
     {OP_MOVE, T_NAMED, 0, 0, 100, "perm add"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
-    {OP_WAIT, W_NAMED, 0, 0, 10000, "perm write "},
+    {OP_WAIT, W_NAMED, 0, 0, 10000, "perm write gui-perms"},
     {OP_MARK, 0, 0, 0, 500, ""},
-    {OP_MOVE, T_NAMED, 0, 0, 100, "perm write "},
+    {OP_SHOWNAMED, 0, 0, 0, 10000, "perm write gui-perms"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "perm write gui-perms"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 1000, ""},
     {OP_SHOT, 0, 0, 0, 300, "2-permissions"},
     {OP_PROMPT, 0, 0, 0, 100, "Write where the pane granted."},
     {OP_WAIT, W_SAID, 0, 0, 10000, "Written unasked."},
-    {OP_MOVE, T_NAMED, 0, 0, 100, "perm write "},
+    {OP_SHOWNAMED, 0, 0, 0, 10000, "perm write gui-perms"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "perm write gui-perms"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 1000, ""},
     {OP_PROMPT, 0, 0, 0, 100, "Write where the pane granted."},
@@ -19870,6 +19885,7 @@ static DriveOp m3ops[] = {
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_SAID, 0, 0, 10000, "Not written"},
     // The sandbox turned off there, from its list, and back
+    {OP_SHOWNAMED, 0, 0, 0, 10000, "perm sandbox"},
     {OP_MOVE, T_NAMED, 0, 0, 100, "perm sandbox"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
@@ -32150,6 +32166,8 @@ static b32 drivewaitdone(Gui *g)
             }
         }
         return 0;
+    case W_SHOWN:
+        return !g->shownamed.len;
     case W_NAMED:
         for (i32 i = 0; i < g->nnamed; i++) {
             Named *n = &g->named[i];
@@ -36115,6 +36133,7 @@ static void drivestep(Gui *g)
             g->drivefails++;
         }
         g->drivewait = W_NONE;
+        g->shownamed = {};
         g->driveat   = g->sched.now;
         return;
     }
@@ -36887,6 +36906,18 @@ static void drivestep(Gui *g)
             scheddirty(&g->sched);
         }
     } break;
+    case OP_SHOWRUN: {
+        View *v = g->view;
+        for (iz i = 0; i < v->msgs.len; i++) {
+            if (runhead(v, i) && (op->dx==0 || v->msgs[i].runopen)) {
+                g->scrollto = v->msgs[i].top - v->runh - 120*g->scale;
+                g->scrollto = g->scrollto<0 ? 0 : g->scrollto;
+                if (g->sess) g->sess->stick = 0;
+                scheddirty(&g->sched);
+                break;
+            }
+        }
+    } break;
     case OP_ANCHOR: {
         View       *v  = g->view;
         GuiSession *gs = g->sess;
@@ -36915,6 +36946,11 @@ static void drivestep(Gui *g)
     } break;
     case OP_SHOWPAGE:
         g->showpage = op->text;  // static
+        scheddirty(&g->sched);
+        break;
+    case OP_SHOWNAMED:
+        g->shownamed = op->text;  // static
+        g->drivewait = W_SHOWN;
         scheddirty(&g->sched);
         break;
     case OP_THINKING:

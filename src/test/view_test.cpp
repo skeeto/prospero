@@ -138,6 +138,8 @@ static void test_view(Test *t)
                       "*** Delete File: b.c\\n*** End Patch\"}";
         Arena tmp   = carve(&a, 1<<16);
         expect(t, "view.patch summary", toolsummary(&a, tmp, "edit", patch, "/w"), "a.c, b.c");
+        expect(t, "view.windows summary", toolsummary(&a, tmp, "read",
+               "{\"path\":\"C:/Users/me/w/src/a.c\"}", "C:\\Users\\me\\w"), "src/a.c");
         expect(t, "view.web_search summary", toolsummary(&a, tmp, "web_search",
                "{\"query\":\"zlib 1.3 release\"}", "/w"), "\"zlib 1.3 release\"");
         expect(t, "view.web_fetch summary", toolsummary(&a, tmp, "web_fetch",

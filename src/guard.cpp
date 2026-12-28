@@ -430,6 +430,35 @@ static DosDrive dosdrive(Str target)
     return r;
 }
 
+// Whether path begins with dir, a whole folder's path without a slash at
+// its end: byte for byte, but on Windows (win) in any case, with either
+// separator.
+static b32 headdir(Str path, Str dir, b32 win)
+{
+    if (path.len < dir.len) {
+        return 0;
+    }
+    for (iz i = 0; i < dir.len; i++) {
+        u8  x    = path[i];
+        u8  y    = dir[i];
+        b32 same = win ? (issep(x, 1) && issep(y, 1)) || equalfold({&x, 1}, {&y, 1}) : x==y;
+        if (!same) {
+            return 0;
+        }
+    }
+    return path.len==dir.len || issep(path[dir.len], win);
+}
+
+// A path below dir, a session's folder, relative to it, else as it is.
+// On Windows, as dir's drive or "\\" tells, the folder is recorded with
+// backslashes, while the engine names files with slashes.
+static Str belowdir(Str dir, Str path)
+{
+    b32 win = isdrive(dir) || startswith(dir, "\\\\");
+    return dir.len && path.len>dir.len+1 && headdir(path, dir, win)
+         ? cuthead(path, dir.len+1) : path;
+}
+
 // The other way: a path in the home directory as "~" or "~/x", else as
 // it is. A home with a drive (C:) is a Windows path, compared without
 // case, its separators either. The path keeps its own separators.
@@ -438,18 +467,10 @@ static Str tildeform(Arena *a, Str path, Str home)
     b32 win  = home.len>=2 && home[1]==':';
     iz  root = pathroot(home, win);
     for (; home.len>root && issep(home[home.len-1], win); home.len--) {}
-    if (!root || root==home.len || path.len<home.len) {
+    if (!root || root==home.len) {
         return path;  // no home, or a root: the whole file system
     }
-    for (iz i = 0; i < home.len; i++) {
-        u8  x    = path[i];
-        u8  y    = home[i];
-        b32 same = win ? (issep(x, 1) && issep(y, 1)) || equalfold({&x, 1}, {&y, 1}) : x==y;
-        if (!same) {
-            return path;
-        }
-    }
-    if (path.len>home.len && !issep(path[home.len], win)) {
+    if (!headdir(path, home, win)) {
         return path;
     }
     return concat(a, "~", cuthead(path, home.len));

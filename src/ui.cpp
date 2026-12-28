@@ -10354,10 +10354,22 @@ static void namedrect(Gui *g, Str name, ImVec2 a, ImVec2 z)
     }
 }
 
-// The last item, by name.
+// The last item, by name, scrolled to while the checklist asks for it
+// (OP_SHOWNAMED) and its window's edge cuts it.
 static void itemnamed(Gui *g, Str name)
 {
-    namedrect(g, name, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+    ImVec2 p0 = ImGui::GetItemRectMin();
+    ImVec2 p1 = ImGui::GetItemRectMax();
+    namedrect(g, name, p0, p1);
+    if (g->shownamed.len && name==g->shownamed) {
+        ImRect r = ImGui::GetCurrentWindow()->InnerClipRect;
+        if (p0.y<r.Min.y || p1.y>r.Max.y) {
+            ImGui::SetScrollHereY(0.5f);
+            scheddirty(&g->sched);  // drawn there the next frame
+        } else {
+            g->shownamed = {};
+        }
+    }
 }
 
 // A tooltip for the last item, disabled or not: why it is disabled.
@@ -16687,18 +16699,18 @@ static void drawperms(Gui *g)
         b32      dn = r->access=="deny";
         Str      to = {};
         ImGui::PushID((i32)order[n]);
-        if (permcheck(g, "##r", rd, concat(&a, "perm read ", r->name))) {
+        if (permcheck(g, "##r", rd, concat(&a, "perm read ", basename(r->name)))) {
             to = rd ? Str("none") : Str("read");
         }
         itemtip("Read: the agent may read it, and everything in it, without asking");
         ImGui::SameLine();
-        if (permcheck(g, "##w", wr, concat(&a, "perm write ", r->name))) {
+        if (permcheck(g, "##w", wr, concat(&a, "perm write ", basename(r->name)))) {
             to = wr ? Str("read") : Str("write");
         }
         itemtip("Write: the agent may change it too, and everything in it, "
                 "without asking");
         ImGui::SameLine();
-        if (permcheck(g, "##d", dn, concat(&a, "perm deny ", r->name))) {
+        if (permcheck(g, "##d", dn, concat(&a, "perm deny ", basename(r->name)))) {
             to = dn ? Str("none") : Str("deny");
         }
         itemtip("Deny: the agent's file tools ask here, even inside its folder "

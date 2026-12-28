@@ -178,6 +178,23 @@ static void test_guard(Test *t)
         Str got = tildeform(a, tildes[i].path, tildes[i].home);
         expect(t, concat(a, "tilde form ", tildes[i].path), got, tildes[i].want);
     }
+    struct { Str path; Str dir; Str want; } belows[] = {
+        {"/w/a/b.c", "/w/a", "b.c"},
+        {"/w/ab/c", "/w/a", "/w/ab/c"},
+        {"/w/A/b.c", "/w/a", "/w/A/b.c"},
+        {"/w/a", "/w/a", "/w/a"},
+        {"/w/a/", "/w/a", "/w/a/"},
+        {"/w/a/b.c", "", "/w/a/b.c"},
+        {"C:/Users/me/w/AGENTS.md", "C:\\Users\\me\\w", "AGENTS.md"},
+        {"c:/users/Me/w/x/y.c", "C:\\Users\\me\\w", "x/y.c"},
+        {"C:\\Users\\me\\w\\x\\y.c", "C:\\Users\\me\\w", "x\\y.c"},
+        {"C:/Users/me/work/y.c", "C:\\Users\\me\\w", "C:/Users/me/work/y.c"},
+        {"//srv/share/w/y.c", "\\\\srv\\share\\w", "y.c"},
+    };
+    for (iz i = 0; i < countof(belows); i++) {
+        Str got = belowdir(belows[i].dir, belows[i].path);
+        expect(t, concat(a, "below ", belows[i].path), got, belows[i].want);
+    }
 
     // A workspace on a virtual file system with symlinks
     Os *os = newos(a, 1<<20);

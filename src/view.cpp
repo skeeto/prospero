@@ -2151,11 +2151,7 @@ static Str toolsummary(Arena *perm, Arena scratch, Str name, Str args, Str cwd,
         }
         return oneline(perm, paths.len ? finish(&b) : Str("patch"));
     } else if (p.data) {
-        if (cwd.len && p.len>cwd.len+1 && startswith(p, cwd) &&
-                (p[cwd.len]=='/' || p[cwd.len]=='\\')) {
-            p = cuthead(p, cwd.len+1);
-        }
-        return oneline(perm, p);
+        return oneline(perm, belowdir(cwd, p));
     }
     return oneline(perm, args);
 }
@@ -2676,12 +2672,7 @@ static i32 vjobstatus(Str s)
 // when inside it.
 static Str showpath(View *v, Str p)
 {
-    Str cwd = v->cwd;
-    if (cwd.len && p.len>cwd.len+1 && startswith(p, cwd) &&
-            (p[cwd.len]=='/' || p[cwd.len]=='\\')) {
-        return cuthead(p, cwd.len+1);
-    }
-    return p;
+    return belowdir(v->cwd, p);
 }
 
 // The folder message i's relative paths are from: where the session
