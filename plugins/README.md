@@ -292,8 +292,8 @@ module in the plugins folder.
   A plugin with no `env` imports at all is built with wasi-libc
   instead, as below.
 
-[tests/plugins](../tests/plugins) has one of each but Go's and
-Emscripten's, `libc.c` and `rust/lib.rs`, which its `build.py` builds.
+[tests/plugins](../tests/plugins) has one of each but Emscripten's,
+`libc.c`, `rust/lib.rs` and `go/main.go`, which its `build.py` builds.
 
 ### An interpreter, such as Lua
 

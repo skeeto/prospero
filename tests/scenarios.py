@@ -337,6 +337,7 @@ class SshHost:
 
     def popen(self, args, cwd, stdin=False, env=None):
         def q(a):
+            a = a.replace('"', '\\"')
             return '"' + a + '"' if (" " in a or not a) else a
         win = lambda p: p.replace("/", "\\")
         # cmd.exe keeps a blank before && in the value, hence the quotes
@@ -34273,6 +34274,13 @@ def wasipath(t, path):
     return path if path.startswith("/") else "/" + path
 
 
+def gomodule():
+    """Go's test plugin, by the name its table has, where it was built: at
+    3 MB it isn't committed ("uv run tests/plugins/build.py golang")."""
+    built = os.path.exists(os.path.join(PLUGINS, "golang.wasm"))
+    return {"g": "golang"} if built else {}
+
+
 @scenario(bound=40)
 def plugin_wasi_files(t):
     """The files of plugins built for WASI, by each language's own library:
@@ -34282,7 +34290,7 @@ def plugin_wasi_files(t):
     granted = t.host.join(t.base, "granted")
     t.host.mkdir(granted)
     t.host.write(t.host.join(t.base, "elsewhere.txt"), "elsewhere")
-    names = {"c": "libc", "r": "rust"}
+    names = {"c": "libc", "r": "rust", **gomodule()}
     for name, module in names.items():
         plugin(t, name, module, _write=granted)
     args = {"mode": "files", "dir": wasipath(t, granted)}
@@ -34293,11 +34301,20 @@ def plugin_wasi_files(t):
             "mkdir 0 rename 0 stat 0 48899 1, list n.txt d/, rmdir 55 unlink 0 rmdir 0, "
             "outside 44 76 76 76",
             "read relative, absolute its pa, moved 18 true, list rust.txt, removed true, "
-            "outside 44 76 76"]
+            "outside 44 76 76",
+            "write ok, read relative ok, append ok ok, absolute ok by its path ok, "
+            "mkdirall ok rename ok, walk x x/y x/y/go.txt:18 x/y/z, removeall ok "
+            "No such file or directory, createtemp ok ok, "
+            "outside No such file or directory, No such file or directory, " +
+            # ".." taken out by Go, it is a path in the plugin's own folder,
+            # or a drive's
+            ("Capabilities insufficient" if getattr(t.host, "windows", False) else
+             "No such file or directory")][:len(names)]
     for got, w in zip(texts, want):
         t.check(got == w, f"got  {got!r}, want {w!r}")
     t.check(len(texts) == len(want), f"results {texts}")
-    for name, data in (("made.txt", "by its path"), ("rust.txt", "by its pa")):
+    for name, data in (("made.txt", "by its path"), ("rust.txt", "by its pa"),
+                       ("go.txt", "by its path"))[:len(names)]:
         got = t.host.read(t.host.join(granted, name))
         t.check(got == data, f"{name}: {got!r}")
     got = t.host.read(t.host.join(t.base, "elsewhere.txt"))
@@ -34309,7 +34326,7 @@ def plugin_wasi_links(t):
     """A folder with a link to another that the plugin may not reach, and
     one to a folder it may: listed, they are links, and each language's
     own way to clear a folder removes them, and nothing they lead to."""
-    names = {"c": "libc", "r": "rust"}
+    names = {"c": "libc", "r": "rust", **gomodule()}
     out = t.host.join(t.base, "outside")
     t.host.mkdir(out)
     t.host.write(t.host.join(out, "o.txt"), "outside")
@@ -34330,7 +34347,7 @@ def plugin_wasi_links(t):
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     texts = [e["text"] for e in r.all("tool.end")]
     tree = "tree: a.txt in@ out@ sub/, removed"
-    t.check(texts == [tree + " 6 of 6, 0", tree], f"results {texts}")
+    t.check(texts == [tree + " 6 of 6, 0", tree, tree][:len(names)], f"results {texts}")
     t.check(t.host.read(t.host.join(out, "o.txt")) == "outside", "what is outside stays")
     for name in names:
         granted = t.host.join(t.base, f"granted-{name}")
@@ -34345,13 +34362,18 @@ def plugin_wasi_links(t):
 def plugin_wasi_net(t):
     """A connection of prospero_net_open's as a descriptor, by each
     language's own library: C's read, write, recv, send, poll, select,
-    shutdown and stdio, and Rust's TcpStream."""
-    names = {"c": "libc", "r": "rust"}
+    shutdown and stdio, Rust's TcpStream, and Go's net.Conn, with a
+    deadline, and as much written as read at once, which only works
+    without waiting; and one that a plugin keeps from call to call, also
+    past one that is cut off as it reads."""
+    names = {"c": "libc", "r": "rust", **gomodule()}
     for name, module in names.items():
         plugin(t, name, module, _tool_timeout=5, _fuel=100)
     url = urllib.parse.urlparse(t.host.url)
     args = {"host": url.hostname, "port": str(url.port)}
-    r = t.run(plugcalls(*[(module, {"mode": "net", **args}) for module in names.values()]))
+    r = t.run(plugcalls(*[(module, {"mode": "net", **args}) for module in names.values()],
+                        *[("golang", {"mode": mode, **args}) for mode in ("keep", "hang", "keep")
+                          if "g" in names]))
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     texts = [e["text"] for e in r.all("tool.end")]
     want = ['a socket 0 1, a terminal 0, seeks -1 70, read "* hello", net_line "* hello", '
@@ -34359,10 +34381,15 @@ def plugin_wasi_net(t):
             'recv "too", nonblock -1 1, sent 100000 shutdown 0 -1 1, recv "100000 bytes", '
             'end 0 1 1 close 0, stdio 4, the last "bye", eof 1 0 fclose 0 -1',
             "read * hello, one, two, nonblocking Err(true), 100000 bytes, timeout false, "
-            "again * hello bye"]
+            "again * hello bye",
+            "read * hello, timeout true, meanwhile, written 20000, bye, eof true, close ok",
+            "new * hello, kept", None, "kept"][:6 if "g" in names else 2]
     for got, w in zip(texts, want):
-        t.check(got == w, f"got  {got!r}, want {w!r}")
+        t.check(w is None or got == w, f"got  {got!r}, want {w!r}")
     t.check(len(texts) == len(want), f"results {texts}")
+    log = pluglog(t, "g") if "g" in names else ""
+    t.check("g" not in names or "golang: hung, failed: read " in log and "Operation canceled" in log,
+            f"log {log!r}")
 
 
 TT_SECRET = "tt-secret-5e1f0a93"

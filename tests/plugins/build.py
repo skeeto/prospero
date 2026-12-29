@@ -1,13 +1,14 @@
 # /// script
 # requires-python = ">=3.10"
 # ///
-"""Build the test plugins (tests/plugins/*.wasm), which are committed.
+"""Build the test plugins (tests/plugins/*.wasm), which are committed, but
+for golang.wasm, whose 3 MB are not: scenarios leave it out where it is missing.
 
 Needs a clang that targets wasm32 and wasm64, and wasm-ld (Homebrew's llvm and lld,
 or LLVM's own releases): CLANG names it if it's not on PATH. libc.wasm
 also needs wasi-libc (Homebrew's wasi-libc, or WASI_SYSROOT names its
 sysroot), rust.wasm rustc with its std for wasm32-wasip1 (RUSTC
-names it), moon.wasm MoonBit's moon, and the Wasm GC ones written as
+names it), moon.wasm MoonBit's moon, golang.wasm Go, and the Wasm GC ones written as
 text (*.wat) wasm-tools: without them, those stay as they are. Names
 given build only those plugins.
 
@@ -37,9 +38,9 @@ def clang():
 def wanted(out):
     return not only or out.stem in only
 
-def run(cmd, cwd=None):
+def run(cmd, cwd=None, env=None):
     print(" ".join(cmd))
-    subprocess.run(cmd, check=True, cwd=cwd)
+    subprocess.run(cmd, check=True, cwd=cwd, env=env)
 
 def build(src, out, *flags, target="wasm32"):
     # -I the source's directory, where prospero_manifest finds its file
@@ -103,6 +104,20 @@ def buildrust(src, out):
     run([r, "--edition", "2021", "--target", "wasm32-wasip1", "--crate-type", "cdylib",
          "-C", "opt-level=2", "-C", "strip=debuginfo", *flags, "-o", str(out), src.name],
         cwd=src.parent)
+
+# Go's own runtime, os and net, its manifest added as addmanifest.py does
+def buildgo(src, out):
+    if not wanted(out):
+        return
+    elif not shutil.which("go"):
+        print(f"build.py: no go, so {out.name} stays")
+        return
+    env = os.environ | {"GOOS": "wasip1", "GOARCH": "wasm", "GOTOOLCHAIN": "local",
+                        "GOPROXY": "off", "GOWORK": "off", "GOFLAGS": ""}
+    run(["go", "build", "-trimpath", "-buildvcs=false", "-buildmode=c-shared",
+         "-ldflags=-s -w -buildid=", "-o", str(out), "."], cwd=src, env=env)
+    run([sys.executable, str(examples.parent / "addmanifest.py"), str(out),
+         str(src / f"{out.stem}.json")])
 
 def leb(n):
     return bytes([n & 0x7f]) if n < 0x80 else bytes([n & 0x7f | 0x80]) + leb(n >> 7)
@@ -185,3 +200,4 @@ for name in ["deep", "gcbytes", "recimport", "refused-gcimm", "refused-gci16", "
         run(["wasm-tools", "parse", str(here / f"{name}.wat"), "-o", str(here / f"{name}.wasm")])
 buildrust(here / "rust" / "lib.rs", here / "rust.wasm")
 buildmoon(here / "moon", here / "moon.wasm")
+buildgo(here / "go", here / "golang.wasm")
