@@ -1269,6 +1269,7 @@ def tabs(r):
     r.px.cut(down=True)
     q.until("con.why", "no connection")
     p.js("text.value = 'From the first'; send(); keep(); 1")
+    time.sleep(0.01)  # they go in the order of their times, in ms
     q.js("text.value = 'From the second'; send(); keep(); 1")
     p.go("about:blank")  # one that the browser drops
     q.until("outbox().length === 2", "both are kept")
