@@ -34267,6 +34267,80 @@ def plugin_wasi(t):
         t.check(line in log, f"r's log has {line!r}: {log!r}")
 
 
+def wasipath(t, path):
+    """An absolute path as WASI has it, where Windows's begin with "/C:"."""
+    path = path.replace("\\", "/")
+    return path if path.startswith("/") else "/" + path
+
+
+@scenario(bound=40)
+def plugin_wasi_files(t):
+    """The files of plugins built for WASI, by each language's own library:
+    written, appended to, read, sought in, moved, listed and removed, in
+    the plugin's own folder by relative paths, and in one it is granted
+    by absolute ones; and none outside them."""
+    granted = t.host.join(t.base, "granted")
+    t.host.mkdir(granted)
+    t.host.write(t.host.join(t.base, "elsewhere.txt"), "elsewhere")
+    names = {"c": "libc", "r": "rust"}
+    for name, module in names.items():
+        plugin(t, name, module, _write=granted)
+    args = {"mode": "files", "dir": wasipath(t, granted)}
+    r = t.run(plugcalls(*[(module, args) for module in names.values()]))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    texts = [e["text"] for e in r.all("tool.end")]
+    want = ["wrote 0, appended 0, 5001 lines, \"the last\", absolute \"by its path\", "
+            "mkdir 0 rename 0 stat 0 48899 1, list n.txt d/, rmdir 55 unlink 0 rmdir 0, "
+            "outside 44 76 76 76",
+            "read relative, absolute its pa, moved 18 true, list rust.txt, removed true, "
+            "outside 44 76 76"]
+    for got, w in zip(texts, want):
+        t.check(got == w, f"got  {got!r}, want {w!r}")
+    t.check(len(texts) == len(want), f"results {texts}")
+    for name, data in (("made.txt", "by its path"), ("rust.txt", "by its pa")):
+        got = t.host.read(t.host.join(granted, name))
+        t.check(got == data, f"{name}: {got!r}")
+    got = t.host.read(t.host.join(t.base, "elsewhere.txt"))
+    t.check(got == "elsewhere", f"the file outside: {got!r}")
+
+
+@scenario(bound=40)
+def plugin_wasi_links(t):
+    """A folder with a link to another that the plugin may not reach, and
+    one to a folder it may: listed, they are links, and each language's
+    own way to clear a folder removes them, and nothing they lead to."""
+    names = {"c": "libc", "r": "rust"}
+    out = t.host.join(t.base, "outside")
+    t.host.mkdir(out)
+    t.host.write(t.host.join(out, "o.txt"), "outside")
+    for name, module in names.items():
+        granted = t.host.join(t.base, f"granted-{name}")
+        kept = t.host.join(granted, "kept")
+        tree = t.host.join(granted, "tree")
+        for d in (kept, tree, t.host.join(tree, "sub")):
+            t.host.mkdir(d)
+        t.host.write(t.host.join(kept, "k.txt"), "kept")
+        t.host.write(t.host.join(tree, "a.txt"), "a")
+        t.host.write(t.host.join(tree, "sub", "b.txt"), "b")
+        linkmade(t, t.host.join(tree, "in"), kept)
+        linkmade(t, t.host.join(tree, "out"), out)
+        plugin(t, name, module, _write=granted)
+    r = t.run(plugcalls(*[(module, {"mode": "links", "dir": wasipath(
+        t, t.host.join(t.base, f"granted-{name}"))}) for name, module in names.items()]))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    texts = [e["text"] for e in r.all("tool.end")]
+    tree = "tree: a.txt in@ out@ sub/, removed"
+    t.check(texts == [tree + " 6 of 6, 0", tree], f"results {texts}")
+    t.check(t.host.read(t.host.join(out, "o.txt")) == "outside", "what is outside stays")
+    for name in names:
+        granted = t.host.join(t.base, f"granted-{name}")
+        t.check(t.host.read(t.host.join(granted, "kept", "k.txt")) == "kept",
+                f"{name}: what a link leads to stays")
+        t.check(t.host.read(t.host.join(granted, "tree", "a.txt")) is None and
+                t.host.read(t.host.join(granted, "tree", "sub", "b.txt")) is None,
+                f"{name}: the tree is gone")
+
+
 TT_SECRET = "tt-secret-5e1f0a93"
 
 

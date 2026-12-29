@@ -9326,6 +9326,8 @@ def sc_an_plugin_skill(model, n, req):
 sc_plugin_tool = sc_command_calls
 sc_plugin_display = sc_command_calls
 sc_plugin_wasi = sc_command_calls
+sc_plugin_wasi_files = sc_command_calls
+sc_plugin_wasi_links = sc_command_calls
 sc_plugin_tool_http = sc_command_calls
 sc_plugin_tool_cancel = sc_command_calls
 sc_plugin_debug = sc_command_calls

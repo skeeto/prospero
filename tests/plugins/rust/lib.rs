@@ -1,19 +1,26 @@
 // rust: a plugin for Prospero's tests written in Rust, with its std on
 // WASI preview 1 (wasm32-wasip1), which offers one tool:
 //
-//     rust {mode}
+//     rust {mode, dir}
 //       print    println! and eprintln!: replies "printed"
 //       sleep    thread::sleep 20 ms, timed by Instant: "slept MS ms"
 //       time     "time T", SystemTime's seconds since the epoch
 //       map      a HashMap, its hasher's keys from random_get: "map SUM"
 //       panic    panics
 //       exit     println!, then process::exit(2)
+//       files    writes, reads, renames, lists and removes files in its own
+//                folder, by relative paths, and in dir, a folder it was
+//                granted, by absolute ones; and opens what it may not
+//       links    lists dir/tree, and clears it with remove_dir_all:
+//                "tree: a dir/ ..., removed"
 //
 // Build with tests/plugins/build.py, which needs rustc and its std for
 // wasm32-wasip1 (rustup's, or Debian's and Ubuntu's libstd-rust-dev-wasm32).
 //
 // This is free and unencumbered software released into the public domain.
 use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[link(wasm_import_module = "prospero")]
@@ -32,16 +39,79 @@ fn answer(s: &str) {
     unsafe { reply(s.as_ptr(), s.len() as i32) };
 }
 
-#[no_mangle]
-pub extern "C" fn prospero_tool(_len: i32) -> i32 {
-    let ptr      = b"/input/mode";
-    let mut mode = [0u8; 16];
+// A string of the call's input, empty for none.
+fn input(ptr: &str) -> String {
+    let mut b = [0u8; 400];
     let n = unsafe {
         json_text(std::ptr::null(), -1, ptr.as_ptr(), ptr.len() as i32,
-                  mode.as_mut_ptr(), mode.len() as i32)
+                  b.as_mut_ptr(), b.len() as i32)
     };
-    let mode = if n > 0 && n as usize <= mode.len() { &mode[..n as usize] } else { &[][..] };
-    let out = match mode {
+    let n = if n > 0 && n as usize <= b.len() { n as usize } else { 0 };
+    String::from_utf8_lossy(&b[..n]).into_owned()
+}
+
+// A folder's entries, sorted: "/" after a folder's name, "@" after a link's.
+fn list(dir: &str) -> std::io::Result<String> {
+    let mut v = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let e    = e?;
+        let kind = e.file_type()?;
+        let mark = if kind.is_dir() { "/" } else if kind.is_symlink() { "@" } else { "" };
+        v.push(format!(" {}{}", e.file_name().to_string_lossy(), mark));
+    }
+    v.sort();
+    Ok(v.concat())
+}
+
+// How it went: "ok", or the errno.
+fn how<T>(r: std::io::Result<T>) -> String {
+    match r {
+        Ok(_) => String::from("ok"),
+        Err(e) => e.raw_os_error().map_or(e.to_string(), |n| n.to_string()),
+    }
+}
+
+fn files(dir: &str) -> std::io::Result<String> {
+    fs::write("rust.txt", "relative")?;
+    let mut s = format!("read {}", fs::read_to_string("rust.txt")?);
+    let mut f = fs::OpenOptions::new().append(true).open("rust.txt")?;
+    f.write_all(b", appended")?;
+    f.sync_all()?;
+    drop(f);
+
+    let path  = format!("{dir}/rust.txt");
+    let mut f = fs::OpenOptions::new().read(true).write(true).create(true).open(&path)?;
+    f.write_all(b"by its path")?;
+    f.set_len(9)?;
+    f.seek(SeekFrom::Start(3))?;
+    let mut rest = String::new();
+    f.read_to_string(&mut rest)?;
+    s += &format!(", absolute {rest}");
+
+    fs::create_dir_all("d/e")?;
+    fs::rename("rust.txt", "d/e/rust.txt")?;
+    let m = fs::metadata("d/e/rust.txt")?;
+    s += &format!(", moved {} {}, list{}", m.len(), m.is_file(), list("d/e")?);
+    fs::remove_dir_all("d")?;
+    s += &format!(", removed {}", !fs::exists("d")?);
+
+    s += &format!(", outside {}", how(fs::read("/etc/hosts")));
+    s += &format!(" {}", how(fs::read("../x.wasm")));
+    s += &format!(" {}", how(fs::read(format!("{dir}/../elsewhere.txt"))));
+    Ok(s)
+}
+
+fn links(dir: &str) -> std::io::Result<String> {
+    let tree = format!("{dir}/tree");
+    let s    = format!("tree:{}", list(&tree)?);
+    fs::remove_dir_all(&tree)?;
+    Ok(s + ", removed")
+}
+
+#[no_mangle]
+pub extern "C" fn prospero_tool(_len: i32) -> i32 {
+    let mode = input("/input/mode");
+    let out = match mode.as_bytes() {
         b"print" => {
             println!("rust: println {}", 1);
             eprintln!("rust: eprintln, {} {}", "in", "pieces");
@@ -63,6 +133,8 @@ pub extern "C" fn prospero_tool(_len: i32) -> i32 {
             }
             format!("map {}", m.values().sum::<i32>())
         }
+        b"files" => files(&input("/input/dir")).unwrap_or_else(|e| format!("failed: {e}")),
+        b"links" => links(&input("/input/dir")).unwrap_or_else(|e| format!("failed: {e}")),
         b"panic" => panic!("rust: panicking, as asked"),
         b"exit" => {
             println!("rust: exiting");
