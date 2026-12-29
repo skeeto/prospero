@@ -1375,10 +1375,12 @@ waiting is what it is for, and it is called again at once; else it is
 when the pause it asked for is over, or an agent used one of its tools.
 When a call fails, the next comes a second later, then ever less often,
 up to 5 minutes apart. As nobody watches, a call has 60 times the
-plugin's `fuel` in all, and may make 100 requests. Such work goes on
-only while Prospero runs, and doesn't keep it running: a remote's engine
-that is idle ends all the same (`[host] idle_exit`). Of the Prosperos
-that share a state directory one does it, and `prospero run` never does.
+plugin's `fuel` in all, and may make 100 requests, or open connections
+in their place. One it holds stays open from call to call. Such work
+goes on only while Prospero runs, and doesn't keep it running: a
+remote's engine that is idle ends all the same (`[host] idle_exit`). Of
+the Prosperos that share a state directory one does it, and `prospero
+run` never does.
 
 A plugin that watches, or works by itself, may leave an agent a notice,
 which the agent reads at its next request, as it reads a job's end. The
@@ -1471,16 +1473,31 @@ to a server of yours takes its address as a setting, and that's all
 there is to set. (Versions up to 0.27 needed its host in `hosts` too, a
 key no longer used.) A redirect is the plugin's to follow.
 
+What isn't HTTP, such as mail, a plugin speaks over connections of its
+own (`prospero_net_open`), with TLS by Prospero, which checks the
+server's certificate as for `https`. These go to any host too, and
+nothing asks you about one, so a plugin is to take the host from its
+settings, never from the agent. Its log says where each went, and why
+one failed.
+
     [plugin github]
     setting.token = env:GITHUB_TOKEN
 
 A setting the manifest declares a secret, such as an API key or a
 token, is set as `env:NAME`, `file:PATH` or the value itself, as
-`[web] key` is, and the plugin never sees it: its requests name it, as
-`{{token}}`, and Prospero puts it in on their way out and takes it out
-of what comes back. Settings shows a value written in the
+`[web] key` is, and with HTTP the plugin never sees it: its requests
+name it, as `{{token}}`, and Prospero puts it in on their way out and
+takes it out of what comes back. Settings shows a value written in the
 file as hidden, and the commands the agent runs don't get the
 variable an `env:` one names.
+
+A login on a connection names it likewise, but there what comes back
+isn't searched, as taking a secret out would break the protocol. So a
+server that repeats a password shows it to the plugin, and a plugin that
+wants the password can have it: this keeps one out of its memory and its
+log by accident, not on purpose. Without TLS, Prospero holds a secret
+back, unless the plugin opened the connection as one that never has any,
+as for a server on this computer.
 
 A loaded plugin whose module or settings change goes on judging while
 the new ones load, and they take its place once they are ready. If
@@ -1495,8 +1512,9 @@ and what is wrong, and the log of the one picked: the plugin's own
 lines and Prospero's, on loading, failing and unloading. For the one
 picked it also says what it judges, the search kinds it offers and its
 calls for them, the tools it offers and their calls, the skills it
-offers and their loads, whether it uses files, sleeps, the network, or
-the agent's files and the web as the agent, its records delivered,
+offers and their loads, whether it uses files, sleeps, the network,
+connections, or the agent's files and the web as the agent, its records
+delivered,
 failed and dropped, its calls for tools and skills running and its
 workers, its own work (what that waits for or when it goes on, its
 calls, and why they fail), and what its call waits for; Show its folder
@@ -1549,8 +1567,9 @@ the plugin's requests from others that machine might make in its name,
 it lets them reach only the hosts the plugin declares: those of its
 settings that are URLs, and those its manifest names. The plugin's page
 in Settings lists them. In a container with no network, its requests are
-refused. A section of the thin engine's own file wins over a plugin of
-its name delivered to it, and when two computers deliver one, the
+refused. Connections it has none there, so one that needs them, as for
+mail, is for this computer alone: say `remote = no`. A section of the
+thin engine's own file wins over a plugin of its name delivered to it, and when two computers deliver one, the
 first to offer it of those connected does. One that works by itself does
 so on each machine that has it. The Plugins pane, while a
 session of that host shows, lists them, each delivered from this

@@ -18906,6 +18906,7 @@ static Str plugrolesline(Gui *g, Arena *a, Str name)
 static Str pluguse(Str use)
 {
     return use=="http"        ? Str("the network")
+         : use=="net"         ? Str("connections")
          : use=="agent_files" ? Str("the agent's files")
          : use=="agent_web"   ? Str("the web, as the agent")
          : use=="notify"      ? Str("notices to the agent")
@@ -18916,11 +18917,12 @@ static Str pluguse(Str use)
          :                      use;
 }
 
-// Whether a plugin's module makes requests, as the main engine has it.
-static b32 plugusesnet(PlugRow *r)
+// Whether a plugin's module makes requests ("http"), or connections
+// ("net"), as the main engine has it.
+static b32 plugusesnet(PlugRow *r, Str use)
 {
     for (iz i = 0; r && i<r->uses.len; i++) {
-        if (r->uses[i] == "http") {
+        if (r->uses[i] == use) {
             return 1;
         }
     }
@@ -18928,8 +18930,9 @@ static b32 plugusesnet(PlugRow *r)
 }
 
 // The hosts a plugin's requests may reach from the other machines it goes
-// to, as its page says, or that there are none: null for one that makes no
-// requests, or stays here. From here they go anywhere.
+// to, as its page says, or that there are none, and that it has no
+// connections there: null for one that makes neither, or stays here. From
+// here they go anywhere.
 static Str plughostsline(Gui *g, Arena *a, Str name)
 {
     PlugRow *r = 0;
@@ -18937,8 +18940,12 @@ static Str plughostsline(Gui *g, Arena *a, Str name)
         r = g->plugs.rows[i].name==name ? &g->plugs.rows[i] : r;
     }
     Json *m = cfgplugof(g, name);
-    if (!plugusesnet(r) || !jsonint(jsonget(m, "remote"), 0)) {
+    b32   http = plugusesnet(r, "http");
+    b32   net  = plugusesnet(r, "net");
+    if ((!http && !net) || !jsonint(jsonget(m, "remote"), 0)) {
         return {};
+    } else if (!http) {
+        return "Run by a remote or a container, it has no connections";
     }
     Buf b(a, 256);
     for (Json *h = jsonget(m, "hosts")->child; h; h = h->next) {
@@ -18949,6 +18956,7 @@ static Str plughostsline(Gui *g, Arena *a, Str name)
         print(&b, "Run by a remote or a container, it may reach no host, as neither its "
                   "manifest nor a setting that is a URL names one");
     }
+    print(&b, net ? Str(", and it has no connections there") : Str{});
     return finish(&b);
 }
 
@@ -20143,6 +20151,7 @@ static Str plugserving(Gui *g, Arena *a, PlugRow *cur)
     print(&b, "Works by itself: ");
     if (cur->service == "running") {
         print(&b, cur->svwait=="http"  ? Str("waiting on the network")
+                : cur->svwait=="connection" ? Str("waiting on a connection")
                 : cur->svwait=="file"  ? Str("waiting on a file")
                 : cur->svwait=="agent" ? Str("leaving a notice")
                 : cur->svwait=="sleep" ? Str("sleeping")
@@ -20368,6 +20377,7 @@ static void drawplugins(Gui *g)
         print(&more, more.len ? Str(" \xc2\xb7 ") : Str{});
         print(&more, cur->waiting=="file"  ? Str("Its call waits on a file")
                    : cur->waiting=="http"  ? Str("Its call waits on the network")
+                   : cur->waiting=="connection" ? Str("Its call waits on a connection")
                    : cur->waiting=="agent" ? Str("Its call waits on a request for the agent")
                                            : Str("Its call sleeps"));
     }

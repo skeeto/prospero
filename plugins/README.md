@@ -54,6 +54,25 @@ Prospero's on a reply or of a tool's on its arguments. What lasts past
 a call, as an observer's table of sessions, is kept in the arena too
 (`ntfy` and `watch` do it). The header's opening comment says how.
 
+## Connections
+
+What isn't HTTP, such as IMAP, SMTP or IRC, goes over a connection
+(`prospero_net_open` and the other `prospero_net_*` in `prospero.h`):
+bytes and lines, with TLS and the certificate's check done by Prospero.
+One stays open between calls, so `prospero_service` may wait on a server
+for as long as Prospero runs, logged in once. It may go to any host, and
+nobody is asked, so take the host from a setting and never from the
+agent. A login names its password as `{{password}}`, for Prospero to put
+in, which it does only once there is TLS:
+
+    static char auth[] = "\0me\0{{password}}";
+    i32 h = prospero_net_open((char *)host.data, (i32)host.len, 993, PROSPERO_TLS);
+    ...
+    i32 r = prospero_net_write(h, auth, (i32)sizeof(auth)-1,
+                               PROSPERO_FILL|PROSPERO_BASE64);
+
+A plugin delivered to a remote or a container has none there.
+
 ## Use from a plugin's project
 
     cmake_minimum_required(VERSION 3.21)

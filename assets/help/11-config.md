@@ -272,10 +272,13 @@ Plan mode runs only those its manifest says only read. `tool_timeout` is how man
 A plugin's own requests may go to any host, but those of one that this
 computer delivers to a remote or a container
 ([Hosts](help:hosts#a-remote-with-no-models-of-its-own)) only to the
-hosts of its settings that are URLs and those its manifest names. A
-setting its manifest declares a secret, such as a token, is set as
+hosts of its settings that are URLs and those its manifest names. So may
+its connections, for what isn't HTTP, such as mail, but on those other
+machines it has none. A setting its manifest declares a secret, such as a token, is set as
 `env:NAME`, `file:PATH` or the value, and the plugin never sees it:
-Prospero puts it in the requests that name it.
+Prospero puts it in the requests that name it. On a connection it is
+sent only under TLS, unless the plugin opened it as one that never has
+any, and there a server that repeats it shows it to the plugin.
 
     [plugin github]
     setting.token = env:GITHUB_TOKEN
