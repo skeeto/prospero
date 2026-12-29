@@ -522,6 +522,7 @@ static Stat os_stat(Os *os, Arena scratch, Str path)
         s.size  = f->data.len;
         s.mtime = f->mtime;
         s.exec  = f->exec;
+        s.id    = hash(f->path);
     }
     return s;
 }
@@ -831,11 +832,13 @@ static Stat os_lstat(Os *os, Arena, Real path)
     } else if (l) {
         s.type = STAT_LINK;
         s.size = l->to.len;
+        s.id   = hash(path.path);
     } else if (f && f->exists) {
         s.type  = f->isdir ? STAT_DIR : STAT_FILE;
         s.size  = f->data.len;
         s.mtime = f->mtime;
         s.exec  = f->exec;
+        s.id    = hash(f->path);
     }
     return s;
 }
@@ -918,6 +921,7 @@ static Stat os_filestat(Os *os, iz fd)
     s.size  = os->opens[fd].f->data.len;
     s.mtime = os->opens[fd].f->mtime;
     s.exec  = os->opens[fd].f->exec;
+    s.id    = hash(os->opens[fd].f->path);
     return s;
 }
 

@@ -77,6 +77,7 @@ struct Stat {
     i32 type;
     b32 exec;   // POSIX: a file any may execute (git runs only those)
     i64 ctime;  // POSIX: as mtime, but also of its owner and mode
+    u64 id;     // which file it is, on which disk, or 0 where that isn't known
 };
 
 struct Dirent {

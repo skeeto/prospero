@@ -1029,6 +1029,7 @@ static Stat statof(struct stat *st)
               S_ISLNK(st->st_mode) ? STAT_LINK :
               STAT_OTHER;
     r.exec  = S_ISREG(st->st_mode) && (st->st_mode & 0111);
+    r.id    = (u64)st->st_ino ^ (u64)st->st_dev*0x9e3779b97f4a7c15;
     return r;
 }
 

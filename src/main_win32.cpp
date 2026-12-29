@@ -817,7 +817,9 @@ static Stat statopen(uz h)
     Stat     r  = {};
     FileInfo fi = {};
     if (GetFileInformationByHandle(h, &fi) && GetFileType(h)==FILE_TYPE_DISK) {
-        return statattr(fi.attr, fi.mtime, fi.sizehi, fi.sizelo);
+        r    = statattr(fi.attr, fi.mtime, fi.sizehi, fi.sizelo);
+        r.id = ((u64)fi.indexhi<<32 | fi.indexlo) ^ (u64)fi.volume*0x9e3779b97f4a7c15;
+        return r;
     }
     r.type = STAT_OTHER;  // a device, pipe, or console
     return r;
