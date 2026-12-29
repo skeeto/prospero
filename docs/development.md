@@ -95,7 +95,9 @@ cross-build with mingw-w64, and the program runs on any Windows machine:
 `tests/land.py`, the check before anything lands on master, does this
 beside the suites here and the GUI checklists on Linux. A warning or a
 failed test stops the landing. Where neither of its Windows hosts can be
-reached, it skips the run, not the build, and says so at the end.
+reached, it skips the run, not the build, and says so at the end. It
+also builds the page for mobile devices, which takes Emscripten, and tries
+it in Chrome.
 Prefer a real x86 processor: Windows on ARM emulates the x87 with 64
 bits rather than 80, which hides some rounding failures.
 

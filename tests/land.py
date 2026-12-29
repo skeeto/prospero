@@ -26,6 +26,12 @@ after the checks pass, so nothing is ever undone:
    rounds to 64 bits, not 80, so that it misses some rounding failures.
    With neither reachable the build still counts, the tests are skipped,
    and the last lines say so.
+   And the page for phones, which build/ leaves out unless asked for:
+   built with Emscripten in build-phone/, with no warnings, then tried
+   in Chrome (tests/phonepage.py) with build/'s program, after ctest, as
+   both bound how long things take. Without Emscripten the landing
+   fails. Without Chrome the build still counts, and the last lines say
+   that the page wasn't tried.
 6. Passed: git push origin HEAD:master, never forced, then the local
    master fast-forwards, in whichever worktree has it checked out. If it
    can't (it diverged, or local changes are in the way), it says so and
@@ -39,6 +45,7 @@ unavailable, 130 cancelled.
 
 import argparse
 import fcntl
+import glob
 import os
 import re
 import signal
@@ -254,6 +261,68 @@ def i686check(top, logdir, report, notes):
     i686run(os.path.join(top, "build-i686", "prospero_test.exe"), logdir, report, notes)
 
 
+def pagebuild(top, logdir, report, zips):
+    """Build the page for phones. Its zip goes to zips."""
+    log = os.path.join(logdir, "page-configure.log")
+    try:
+        rc = stream(["emcmake", "cmake", "-B", "build-phone", "-DCMAKE_BUILD_TYPE=Release"],
+                    top, log)
+    except FileNotFoundError:
+        rc = 127
+    if ENDING.is_set():
+        return
+    if rc:
+        report.append("page: configuring failed (it needs Emscripten's emcmake on the PATH): " + log)
+        say(report[-1])
+        return
+    # Always anew, as the i686 tests are, and no zip of an earlier version
+    build = os.path.join(top, "build-phone")
+    obj = os.path.join(build, "CMakeFiles", "prospero_phone.dir", "src", "main_web.cpp.o")
+    for path in [obj, *glob.glob(os.path.join(glob.escape(build), "prospero-phone-*.zip"))]:
+        if os.path.exists(path):
+            os.remove(path)
+    log = os.path.join(logdir, "page-build.log")
+    t0 = time.monotonic()
+    rc = stream(["cmake", "--build", "build-phone", "-j", str(os.cpu_count() or 8)], top, log)
+    if ENDING.is_set():
+        return
+    problems = buildproblems("page", rc, log)
+    made = glob.glob(os.path.join(glob.escape(build), "prospero-phone-*.zip"))
+    if not problems and len(made) != 1:
+        problems = [f"page: the build made no zip ({log})"]
+    if problems:
+        say(problems[0].splitlines()[0])
+        report += problems
+        return
+    say(f"page: built in {time.monotonic() - t0:.0f} s, no warnings")
+    zips += made
+
+
+def pagetest(top, logdir, report, notes, page):
+    """Try the page in Chrome, with the program in build/."""
+    log = os.path.join(logdir, "page.log")
+    t0 = time.monotonic()
+    rc = stream([sys.executable, os.path.join(top, "tests", "phonepage.py"),
+                 "--prospero", os.path.join(top, "build", "prospero"), "--page", page, "-j", "4"],
+                top, log)
+    if ENDING.is_set():
+        return
+    with open(log, errors="replace") as f:
+        lines = f.read().splitlines()
+    m = next((m for l in reversed(lines)
+              if (m := re.fullmatch(r"(\d+)/(\d+) cases passed", l.strip()))), None)
+    if rc == 77:
+        notes.append("page: BROWSER TEST SKIPPED, there is no Chrome, only the build was checked")
+        say(notes[-1])
+    elif rc or not m or m[1] != m[2]:
+        say(f"page: the browser test failed: {m[0] if m else 'no summary'}, exit {rc} ({log})")
+        report.append(f"page: the browser test failed, exit {rc} ({log}):\n  "
+                      + "\n  ".join([l[:300] for l in lines if not l.startswith("ok ")][-30:]))
+    else:
+        notes.append(f"page: {m[0]} in Chrome in {time.monotonic() - t0:.0f} s")
+        say(notes[-1])
+
+
 def ctest(top, logdir, report):
     log = os.path.join(logdir, "ctest.log")
     t0 = time.monotonic()
@@ -357,6 +426,8 @@ def main():
     logdir = tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=base)
     report = []
     i686report = []
+    pagereport = []
+    zips = []
     notes = []
     t0 = time.monotonic()
     try:
@@ -382,23 +453,36 @@ def main():
             i686 = threading.Thread(target=i686check, args=(top, logdir, i686report, notes),
                                     daemon=True)  # a failed Mac build does not wait for it
             i686.start()
+            page = threading.Thread(target=pagebuild, args=(top, logdir, pagereport, zips),
+                                    daemon=True)
+            page.start()
             report += macbuild(top, logdir)
             if not report:
                 vmrc = [None]
-                if args.serial:
+
+                def suites():
                     ctest(top, logdir, report)
+                    page.join()
+                    if zips:
+                        pagetest(top, logdir, pagereport, notes, zips[0])
+                    elif not pagereport:
+                        pagereport.append("page: its build broke off, as above")
+
+                if args.serial:
+                    suites()
                     vmrc[0] = vmcheck(top, logdir, report, args.slow_ok)
                 else:
                     t = threading.Thread(target=lambda: vmrc.__setitem__(
                         0, vmcheck(top, logdir, report, args.slow_ok)))
                     t.start()
-                    ctest(top, logdir, report)
+                    suites()
                     t.join()
                 i686.join()
-                if vmrc[0] == 75 and len(report) == 1 and not i686report:
+                if vmrc[0] == 75 and len(report) == 1 and not i686report \
+                        and not pagereport:
                     say("land.py: the VM became unavailable; nothing changed")
                     return 75
-            report += i686report
+            report += i686report + pagereport
     finally:
         with LOCK:
             ENDING.set()
