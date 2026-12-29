@@ -81,7 +81,12 @@ struct Measure {
     void         *chartctx;
     i32           chartmsg;
     b32           streaming;
+    // Code blocks don't wrap: a wide one is drawn scrolled sideways, in
+    // its box (BlockLayout.over, Placed.x)
+    b32           nowrap;
 };
+
+enum : i32 { CODE_COLS = 1000 };  // where even such a line breaks
 
 enum : u32 {
     RUN_NODRAW = 1u<<0,  // a tab or break: occupies space, draws nothing
@@ -149,6 +154,7 @@ struct BlockLayout {
     f32          width;
     f32          scale;
     f32          h;
+    f32          over;     // how far its code reaches past its box, unwrapped
     i32          nblocks;  // blocks covered: more than one for a table
     b32          grid;     // a table: lines are not in y order
     Slice<Line>  lines;
@@ -675,6 +681,10 @@ static BlockLayout *layoutblock(Arena *perm, Measure *m, Doc *d, i32 bi,
         w.x      = w.x0;
         w.width -= 2*sp.pad;
         w.y      = noteh + sp.pad;
+        if (m->nowrap && b->type==DOC_CODE) {
+            f32 most = (f32)CODE_COLS * m->advance(m->ctx, STYLE_CODE, 'x');
+            w.width = w.width<most ? most : w.width;
+        }
         FontMetrics f = m->font(m->ctx, STYLE_CODE);
         w.lineh  = f.lineh;
         w.ascent = f.ascent;
@@ -789,6 +799,11 @@ static BlockLayout *layoutblock(Arena *perm, Measure *m, Doc *d, i32 bi,
     f32 h = w.y;
     if ((b->type==DOC_CODE && !drawn) || mathcode) {
         h += sp.pad;
+        for (iz i = 0; m->nowrap && i < bl->runs.len; i++) {
+            Run *r    = &bl->runs[i];
+            f32  over = r->x + r->w - (x0 + w0 - sp.pad);
+            bl->over = !(r->flags&RUN_NODRAW) && over>bl->over ? over : bl->over;
+        }
         adddeco(&w, DECO_CODEBG, x0, noteh, w0, h-noteh, "");
     }
     if (b->item && bl->lines.len) {
@@ -1079,6 +1094,7 @@ static BlockLayout *getlayout(LayoutCache **cache, Arena *perm, Measure *m,
         Spacing sp = spacing(m);  // likewise a chart's
         hash ^= chartbox(m, d, bi, blockroom(&sp, b, width)).key * 1111111111111111111u;
     }
+    hash ^= b->type==DOC_CODE && m->nowrap ? 0x5ca1ab1e0ddba115u : 0;
     u64    key  = layoutkey(hash, width, scale);
     LayoutCache **slot = cache;
     for (u64 h = key; *slot; h <<= 2) {
@@ -1108,6 +1124,7 @@ struct Placed {
     i32          block;  // first block covered
     f32          y;
     BlockLayout *bl;
+    f32          x;  // its code is scrolled right by, at most bl->over
 };
 
 struct MsgLayout {
@@ -1144,7 +1161,7 @@ static MsgLayout layoutmsg(LayoutCache **cache, Arena *perm, Measure *m,
         if (bi) {
             y += blockgap(&sp, &d->blocks[bi-1], &d->blocks[bi]);
         }
-        Placed p = {bi, y, bl};
+        Placed p = {bi, y, bl, 0};
         r.blocks = push(perm, r.blocks, p);
         y  += bl->h;
         bi += bl->nblocks;
@@ -1264,6 +1281,7 @@ static i32 blockhit(Measure *m, Doc *d, Placed *p, f32 x, f32 y)
     BlockLayout *bl     = p->bl;
     DocBlock       *b      = &d->blocks[p->block];
     Piece       *pieces = d->pieces.data + b->piece0;
+    x += p->x;
     i32          li     = linehit(bl, x, y - p->y);
     if (li < 0) {
         return b->off0;

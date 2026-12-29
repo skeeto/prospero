@@ -1316,6 +1316,7 @@ static void drawblock(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
     Palette     *pal    = g->pal;
     b32          code   = b->type==DOC_CODE || b->type==DOC_LINE;
     b32          chart  = 0;  // drawn in place of its runs (drawchart)
+    ImVec2       boxa   = {}, boxz = {};  // the code's box
 
     for (iz i = 0; i < bl->decos.len; i++) {
         Deco *dc = &bl->decos[i];
@@ -1325,6 +1326,8 @@ static void drawblock(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
         case DECO_CODEBG:
             sp->SetCurrentChannel(dl, CH_BG);
             dl->AddRectFilled(a, z, fade(pal->codebg, alpha), 4*g->scale);
+            boxa = a;
+            boxz = z;
             break;
         case DECO_HEADERBG:
             sp->SetCurrentChannel(dl, CH_BG);
@@ -1368,6 +1371,10 @@ static void drawblock(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
                     fade(pal->dim, alpha), note.cdata, note.cdata+note.len);
     }
 
+    if (bl->over > 0) {
+        dl->PushClipRect(boxa, boxz, true);
+        ox -= p->x;
+    }
     b32 selected = !poseq(sel.beg, sel.end) && sel.beg.msg<=msg && msg<=sel.end.msg;
     i32 candat   = -1;  // the last candidate piece looked up, and whether a link
     b32 candlink = 0;
@@ -1490,7 +1497,23 @@ static void drawblock(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
             }
         }
     }
+    if (bl->over > 0) {
+        // It fades out where there is more
+        f32 w  = 20*g->scale;
+        u32 c  = fade(pal->codebg, alpha);
+        u32 c0 = c & ~IM_COL32_A_MASK;
+        sp->SetCurrentChannel(dl, CH_TEXT);
+        if (p->x > 0) {
+            dl->AddRectFilledMultiColor(boxa, v2(boxa.x+w, boxz.y), c, c0, c0, c);
+        }
+        if (p->x < bl->over) {
+            dl->AddRectFilledMultiColor(v2(boxz.x-w, boxa.y), boxz, c0, c, c, c0);
+        }
+        dl->PopClipRect();
+    }
 }
+
+static void pagewide(Gui *, View *, i32 msg, Placed *, ImVec2 origin);  // phonepage.cpp
 
 // Copy a view's selection to the clipboard.
 static void copyout(Gui *g, Arena scratch, View *v, i32 how)
@@ -5336,6 +5359,9 @@ static void drawmsgtext(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitte
         Placed *pl = &ml->blocks[k];
         if (origin.y+pl->y > bot) {
             break;
+        }
+        if (PHONEPAGE && pl->bl->over>0) {
+            pagewide(g, v, i, pl, origin);
         }
         drawblock(g, scratch, dl, sp, d, i, pl, origin, sel, mk, top, bot, alpha, from);
         if (d->maths) {

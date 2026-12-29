@@ -861,6 +861,7 @@ $('more').onclick = () => {
     st.steer && st.busy && !st.paused && choice('Pause before the next request', () => act({do: 'pause'})),
     ...st.jobs.map(j => choice(`Stop “${j.name}”, in the background`, () => act({do: 'job.kill', job: j.n}))),
     toggle('Messages only', st.brief, setbrief),
+    toggle('Wrap code', load('wrap', 0), on => { save('wrap', on ? 1 : 0); look(); }),
     choice('Stop sharing…', () => sure('Stop sharing this session?',
       'No mobile device shows it then, until you share it again at the computer. The agent goes on.',
       'Stop sharing', () => {
@@ -1164,7 +1165,7 @@ function worker() {
 }
 
 const dark = matchMedia('(prefers-color-scheme: dark)');
-const looks = () => ({dark: dark.matches ? 1 : 0, text: load('text', 1)});
+const looks = () => ({dark: dark.matches ? 1 : 0, text: load('text', 1), wrap: load('wrap', 0)});
 function look() {
   if (cur.core) cur.core.post({tell: {look: looks()}});
 }
@@ -1300,6 +1301,7 @@ function heard(c, m) {
       picture(c, k);
     }
     if (j.zoom) viewimage(j.zoom);
+    if (j.side) c.side = j.side.id;
     if (j.link) linksheet(j.link.url);
     if (j.hint) toast(sentence(j.hint.text));
     if (j.press) presssheet(c, j.press);
@@ -1390,7 +1392,8 @@ if (seen) {
 }
 
 // Fingers on it. Down and up go on as they are, but for one that moves
-// to the right, which pulls out the list of sessions.
+// to the right, which pulls out the list of sessions, but where it moves
+// code back that is scrolled sideways (side).
 
 function listen(c) {
   const canvas = c.canvas;
@@ -1409,6 +1412,7 @@ function listen(c) {
       first = {id: e.pointerId, x: e.clientX, y: e.clientY};
       pull = null;
       moved = false;
+      c.side = null;
     }
     try {
       canvas.setPointerCapture(e.pointerId);
@@ -1418,7 +1422,8 @@ function listen(c) {
   const move = e => {
     if (first && e.pointerId === first.id) {
       const dx = e.clientX - first.x, dy = e.clientY - first.y;
-      if (!moved && dx > 12 && dx > 2*Math.abs(dy) && e.pointerType !== 'mouse') {
+      if (!moved && dx > 12 && dx > 2*Math.abs(dy) && e.pointerType !== 'mouse' &&
+          c.side !== (first.id & 0x7fffffff)) {
         tell(CANCEL, e);
         pull = puller(0);
       }

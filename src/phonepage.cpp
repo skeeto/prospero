@@ -30,6 +30,8 @@
 //   {"link":{"url"}}                a link was tapped
 //   {"hint":{"text"}}               why nothing came of a tap
 //   {"press":{...}}                 a long press: what is there to copy
+//   {"side":{"id"}}                 that finger went down on code which
+//                                   scrolls back to the left
 //   {"field":{"key","hint","text","max"}} text to be typed in the page's
 //                                   box, for the question that key names
 //   {"note":{"req","plan"}}         likewise, to deny an ask with it
@@ -43,7 +45,8 @@
 //   {"answer":{"req","decision","note"?}}
 //   {"done":{"id","err"?}}          how a command went
 //   {"source":{"msg","block","on"}} a chart as its source, or drawn again
-//   {"look":{"dark","text"}}        the theme, and the text's size
+//   {"look":{"dark","text","wrap"}} the theme, the text's size, and
+//                                   whether code wraps
 //   {"brief":0|1}                   messages only, or all there is
 //
 // This is free and unencumbered software released into the public domain.
@@ -68,6 +71,8 @@ enum : i32 {
     PAN_DRAG,    // scrolling under the finger
     PAN_FLING,   // and after it
     PAN_SPRING,  // back from past an edge
+    PAN_SIDE,    // a code block, sideways under the finger
+    PAN_SLIDE,   // and after it
 };
 
 // Scrolling as iOS does it, whose numbers these are, for CSS pixels and
@@ -92,7 +97,8 @@ struct Pan {
     i32      state;
     i32      finger;
     f64      x0, y0, t0;  // where and when it went down
-    f64      y;           // where it was last
+    f64      y;           // where it was last (x, in PAN_SIDE)
+    i32      wide;        // the code block under it as it went down, or -1
     f64      owed;        // scroll to apply, + toward the end
     f64      frac;        // of a pixel, left over
     f64      raw;         // past an edge, + past the end, before the band
@@ -105,10 +111,23 @@ struct Pan {
     i32      row;         // flicks one after another
 };
 
+// A code block wider than its box, as last drawn, and how far it is
+// scrolled, by its place in the view, as its layout comes and goes.
+struct PageWide {
+    View  *v;
+    i32    msg;
+    i32    block;
+    f64    x;     // of at most over
+    f64    over;
+    ImVec2 a, z;  // where it is
+    i64    seen;  // in that frame
+};
+
 struct Page {
     PageHost host;
     PageSize size;
     Pan      pan;
+    PageWide wide[64];
     b32      all;      // the records are all there: it may be drawn
     i64      last;     // the last frame's ticks
 
@@ -696,6 +715,54 @@ static void panscroll(Gui *g, f64 d)
     p->over = panband(p->raw, g->page->size.h);
 }
 
+// A wide code block is about to be drawn: scrolled as it was.
+static void pagewide(Gui *g, View *v, i32 msg, Placed *pl, ImVec2 origin)
+{
+    PageWide *ws = g->page->wide;
+    PageWide *w  = 0;
+    for (i32 i = 0; !w && i < countof(g->page->wide); i++) {
+        w = ws[i].v==v && ws[i].msg==msg && ws[i].block==pl->block ? &ws[i] : 0;
+    }
+    if (!w) {
+        w = &ws[0];
+        for (i32 i = 1; i < countof(g->page->wide); i++) {
+            w = ws[i].seen<w->seen ? &ws[i] : w;
+        }
+        *w = {};
+        w->v     = v;
+        w->msg   = msg;
+        w->block = pl->block;
+    }
+    w->over = pl->bl->over;
+    w->x    = w->x<w->over ? w->x : w->over;
+    w->a    = v2(origin.x, origin.y + pl->y);
+    w->z    = v2(origin.x + pl->bl->width, w->a.y + pl->bl->h);
+    w->seen = g->total.frames;
+    pl->x   = (f32)(i64)(w->x + 0.5);
+}
+
+// The one at a point of the last frame, or -1.
+static i32 pagewideat(Gui *g, f64 x, f64 y)
+{
+    for (i32 i = 0; i < countof(g->page->wide); i++) {
+        PageWide *w = &g->page->wide[i];
+        if (w->v==g->view && w->seen==g->total.frames-1 && x>=w->a.x && x<w->z.x &&
+                y>=w->a.y && y<w->z.y) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Scroll the one under the finger. Whether it went all the way.
+static b32 panside(Gui *g, f64 d)
+{
+    PageWide *w  = &g->page->wide[g->page->pan.wide];
+    f64       to = w->x + d;
+    w->x = to<0 ? 0 : to>w->over ? w->over : to;
+    return w->x == to;
+}
+
 static void pagetap(Gui *g, f64 x, f64 y)
 {
     ImGuiIO &io = ImGui::GetIO();
@@ -733,6 +800,24 @@ static b32 panstep(Gui *g, f64 now)
         }
         return d != 0;
     }
+    case PAN_SIDE: {
+        f64 d = p->owed;
+        p->owed = 0;
+        if (d != 0) {
+            panside(g, d);
+        }
+        return d != 0;
+    }
+    case PAN_SLIDE: {
+        f64 r = __builtin_exp(-PAN_FRICTION*dt);
+        f64 d = p->vel*(1 - r)/PAN_FRICTION;
+        p->vel *= r;
+        if (!panside(g, d) || panabs(p->vel)<still) {
+            p->state = PAN_IDLE;
+            p->vel   = 0;
+        }
+        return 1;
+    }
     case PAN_FLING: {
         f64 r = __builtin_exp(-PAN_FRICTION*dt);
         f64 d = p->vel*(1 - r)/PAN_FRICTION;
@@ -769,8 +854,10 @@ static f64 pandue(Pan *p, f64 now)
     f64 left = p->t0 + PAN_LONGPRESS - now;
     switch (p->state) {
     case PAN_PRESS:  return left>0 ? left : 0;
-    case PAN_DRAG:   return p->owed!=0 ? 0 : -1;
+    case PAN_DRAG:
+    case PAN_SIDE:   return p->owed!=0 ? 0 : -1;
     case PAN_FLING:
+    case PAN_SLIDE:
     case PAN_SPRING: return 0;
     }
     return -1;
@@ -781,7 +868,7 @@ static void pandown(Gui *g, i32 id, f64 x, f64 y, f64 t)
     Page *page   = g->page;
     Pan  *p      = &page->pan;
     b32   moving = p->state==PAN_FLING || p->state==PAN_SPRING;
-    if (p->state!=PAN_IDLE && !moving) {
+    if (p->state!=PAN_IDLE && p->state!=PAN_SLIDE && !moving) {
         return;  // a second finger
     }
     page->downkey = page->askkey;
@@ -796,6 +883,15 @@ static void pandown(Gui *g, i32 id, f64 x, f64 y, f64 t)
     p->carry  = moving ? p->vel : 0;
     p->vel    = 0;
     p->hist[p->nhist++] = {t, y};
+    p->wide = moving ? -1 : pagewideat(g, x, y);
+    if (p->wide>=0 && page->wide[p->wide].x>0) {
+        Arena   a = newarena(g->cmdr);
+        Buf     b(&a, 128);
+        JsonOut w = {&b};
+        pagemsg(&w, "side");
+        putintkey(&w, "id", id);
+        pagesend(g, &w);
+    }
     if (moving) {
         p->raw   = p->over!=0 ? panunband(p->over, page->size.h) : 0;
         p->state = PAN_DRAG;  // it stops what moves, and is no tap
@@ -816,11 +912,17 @@ static void panmove(Gui *g, i32 id, f64 x, f64 y, f64 t)
         if (panabs(y-p->y0)<slop && panabs(x-p->x0)<slop) {
             return;
         }
-        p->state = PAN_DRAG;
-        p->y     = y;  // from here on, with no jump
-    } else if (p->state != PAN_DRAG) {
+        // Sideways where there is code that way, for as long as it is down
+        f64       dx = x - p->x0;
+        PageWide *w  = p->wide>=0 ? &g->page->wide[p->wide] : 0;
+        b32 side = w && panabs(dx)>panabs(y-p->y0) && (dx<0 ? w->x<w->over : w->x>0);
+        p->state = side ? PAN_SIDE : PAN_DRAG;
+        p->y     = side ? x : y;  // from here on, with no jump
+        p->nhist = side ? 0 : p->nhist;
+    } else if (p->state!=PAN_DRAG && p->state!=PAN_SIDE) {
         return;
     }
+    y        = p->state==PAN_SIDE ? x : y;
     p->owed += p->y - y;
     p->y     = y;
     if (p->nhist == countof(p->hist)) {
@@ -843,12 +945,17 @@ static void panup(Gui *g, i32 id, f64 t, b32 cancel)
         p->state = PAN_IDLE;
         pagetap(g, p->x0, p->y0);
         return;
-    } else if (p->state != PAN_DRAG) {
+    } else if (p->state!=PAN_DRAG && p->state!=PAN_SIDE) {
         p->state = p->state==PAN_PRESS || p->state==PAN_HELD ? PAN_IDLE : p->state;
         return;
     }
+    b32 side = p->state == PAN_SIDE;
     if (p->owed != 0) {
-        panscroll(g, p->owed);
+        if (side) {
+            panside(g, p->owed);
+        } else {
+            panscroll(g, p->owed);
+        }
         p->owed = 0;
     }
     // Its speed over the last 80 ms, none if it had come to rest
@@ -869,6 +976,10 @@ static void panup(Gui *g, i32 id, f64 t, b32 cancel)
         return;
     } else if (panabs(v) < 0.1*g->scale) {
         p->state = PAN_IDLE;
+        return;
+    } else if (side) {
+        p->vel   = v;
+        p->state = PAN_SLIDE;
         return;
     }
     // Flicks in a row go faster from the fourth on, as Safari's do
@@ -1229,6 +1340,11 @@ static void pagemessage(Gui *g, Arena scratch, Str json)
         gui_systheme(g, jsonint(jsonget(look, "dark"), 1) != 0);
         g->fontdirty |= g->zoom != (f32)text;
         g->zoom       = (f32)text;
+        b32 nowrap = !jsonint(jsonget(look, "wrap"), 0);
+        for (iz i = 0; nowrap!=g->measure.nowrap && i < g->view->msgs.len; i++) {
+            g->view->msgs[i].layoutw = -1;
+        }
+        g->measure.nowrap = nowrap;
     }
     gui_force(g);
 }

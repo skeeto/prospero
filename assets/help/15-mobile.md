@@ -83,6 +83,10 @@ turn's work one line, which a tap opens, as the button of that name does
 in the window. The device keeps it for each session, and the window
 doesn't follow.
 
+Code wider than the screen scrolls sideways under a finger, and fades out
+where there is more. **Wrap code**, in the same menu, wraps it instead,
+in all sessions on that device.
+
 A mobile device can't start sessions or share them, switch modes or
 models, change settings, use a terminal, or open your files. The one
 exception is a picture that a message of the session links, as in

@@ -114,6 +114,7 @@ ALLOW = (49, 111, 185)   # a main button in the messages (phonepage.cpp): the ac
 ASK = (235, 180, 80)     # an ask's frame, in the dark theme,
 BAD = (250, 132, 132)    # and what failed
 PINK = (255, 0, 200)     # the picture's
+STRING = (214, 157, 133)  # a string in code
 FILES = ("index.html", "page.css", "page.js", "core.js", "prospero.js", "prospero.wasm",
          "prospero.webmanifest", "icon.png")
 
@@ -375,13 +376,13 @@ class Page:
         self.chrome.answer(down, what)
         self.chrome.answer(up, what)
 
-    def drag(self, x, y, dy, steps=10, rest=0):
+    def drag(self, x, y, dy, steps=10, rest=0, dx=0):
         """With a rest before the finger lifts, what it moved stays there."""
         self.call("Input.dispatchTouchEvent", type="touchStart", touchPoints=[{"x": x, "y": y}])
         for i in range(1, steps + 1):
             time.sleep(0.016)
             self.call("Input.dispatchTouchEvent", type="touchMove",
-                      touchPoints=[{"x": x, "y": y + dy*i/steps}])
+                      touchPoints=[{"x": x + dx*i/steps, "y": y + dy*i/steps}])
         time.sleep(rest)
         self.call("Input.dispatchTouchEvent", type="touchEnd", touchPoints=[])
 
@@ -1069,6 +1070,59 @@ def linked(r):
     r.fails()
     p.area(PINK, "it, once it comes through")
     r.check(not r.px.fails["/file"], "at the third try")
+
+
+@case
+def wide(r):
+    """Wide code scrolls sideways under a finger, in its box: back to the
+    left too, where at its left edge that pulls out the sessions. Or it
+    wraps, for this phone."""
+    p = r.p
+    r.t.host.write(r.t.host.join(r.t.work, "p.png"), png(300, 100, PINK))
+    sid = r.session("Say hello")
+    r.pair()
+    r.rests(sid)
+    r.say("Wide code")
+    r.rests(sid, turns=2)
+    mid = WIDE/2
+    pic = p.area(PINK, "the picture under it")
+    y = pic["y"] - 40  # the long line's
+
+    def end():
+        time.sleep(0.4)
+        return p.look(STRING)["box"]
+
+    drawer = "!$('drawer').hidden"
+    r.check(end() is None, "its end is out of sight")
+    p.drag(mid, y, 0, dx=-150, rest=0.1)
+    r.check(end() is None and not p.js(drawer), "nor after some way")
+    p.drag(mid, y, 0, dx=60, rest=0.1)
+    r.check(not p.js(drawer), "back a little, with no drawer")
+    for _ in range(6):
+        p.drag(WIDE - 20, y, 0, dx=-(WIDE - 40), steps=5)
+    b = end()
+    r.check(b and WIDE*0.5 < b["x"] and b["x"] + b["w"] < WIDE, f"its end: {b}")
+    r.check(p.area(PINK, "it") == pic, "all else is where it was")
+    p.drag(mid, y, 60, rest=0.1)
+    r.check(end() is not None, "it stays there as the messages scroll")
+    p.go(r.url)
+    r.rests(sid, turns=2)
+    r.check(end() is None, "at its start again")
+    p.tap("#more")
+    p.tap("Wrap code")
+    p.until("$('sheet').hidden", "it is flipped")
+    r.check(end() is not None, "wrapped, it is all there")
+    low = p.area(PINK, "the picture")
+    p.go(r.url)
+    r.rests(sid, turns=2)
+    r.check(end() is not None and p.area(PINK, "it") == low, "kept with the page")
+    p.tap("#more")
+    p.tap("Wrap code")
+    p.until("$('sheet').hidden", "it is flipped back")
+    r.check(end() is None, "one line again")
+    p.area(PINK, "the picture")
+    p.drag(mid, p.area(PINK, "it")["y"] - 40, 0, dx=150, rest=0.1)
+    p.until(drawer, "at its left edge, the sessions come")
 
 
 @case

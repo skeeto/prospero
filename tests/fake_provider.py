@@ -3952,6 +3952,9 @@ def sc_page(model, n, req):
     elif said == "Draw it":
         yield from answer(model, "Here:\n\n![The plot](plots/a%20b.png)\n\nand, outside,\n\n"
                                  "![Another](../far.png)\n\nand ![none](none.png).", 10)
+    elif said == "Wide code":
+        yield from answer(model, "It is:\n\n```c\nint x = 1;\nchar *s = first(a, b)" +
+                          " + more(c, d)"*8 + " + \"the end\";\n```\n\n![P](p.png)\n", 40)
     elif said == "Read outside":
         yield from tool(model, n, "read", {"path": "../notes.txt"})
     elif said == "Read far":
