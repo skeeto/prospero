@@ -590,6 +590,8 @@ static b32 pagefield(Gui *g, char const *id, Str hint, char *buf, f32 width)
         JsonOut w = {&b};
         pagemsg(&w, "field");
         putintkey(&w, "key", key);
+        putkey(&w, "req");
+        putstr(&w, f ? f->req : Str{});
         putkey(&w, "hint");
         putstr(&w, hint);
         putkey(&w, "text");

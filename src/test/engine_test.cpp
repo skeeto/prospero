@@ -990,7 +990,7 @@ static void testphonerefuse(Test *t)
         }
     }
     expect(t, "a phone's commands", finish(&b), "prompt steer cancel answer job.kill unqueue "
-           "background call.stop pause continue ");
+           "background ask.touch call.stop pause continue ");
 
     struct { Str what; Str json; i32 cmd; Str want; } cases[] = {
         {"seen",        "\"phone\":\"S22\",\"seen\":1", CMD_SHARE, {}},

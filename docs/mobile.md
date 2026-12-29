@@ -82,10 +82,14 @@ says so before you share, with how many of them run without one, and
 what the shared session's agent may do beyond its sandbox with no ask.
 
 While it is shared, a session counts as attended: what its agent asks
-waits, with no deadline, and a notification at the computer tells of it
-there too. Closing the session leaves it at work, its background jobs
-too, and closing the window can leave Prospero running in the background
-for it. The computer is kept from going to
+waits, open in a window or not, and a notification at the computer tells
+of it there too. It has longer than elsewhere, `[mobile] ask_timeout`
+(600 s) at least, as you may have to get to the device first, and again
+as much as you write an answer. Then it is denied, or a question skipped,
+and the agent goes on: one that waited for good would do nothing all
+night. `0` has it wait for good. Closing the session leaves it at work,
+its background jobs too, and closing the window can leave Prospero
+running in the background for it. The computer is kept from going to
 sleep by itself. Sharing ends when you say so, here or on a mobile device,
 when the session is archived or deleted, and once no mobile device has had
 it open for a day.

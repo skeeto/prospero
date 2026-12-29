@@ -545,13 +545,14 @@ static CfgKey cfgschema[] = {
      "Seconds to wait for an answer when a tool asks to leave the roots, "
      "or asks for anything else, then deny; 0 waits until answered while "
      "a window has the session open (with none, asks are denied at once); "
-     "no limit while the session is shared with mobile devices"},
+     "longer while the session is shared with mobile devices ([mobile] "
+     "ask_timeout)"},
     {"guard", "question_timeout", CFG_SECONDS, "300", {}, {}, "guard",
      "Seconds to wait for answers to the agent's questions (ask_user), "
      "counted again whenever the user works on them, then skip them; in "
      "plan mode they wait with no limit; 0 waits until answered while a window "
-     "has the session open (with none, they are skipped at once); no limit "
-     "while the session is shared with mobile devices"},
+     "has the session open (with none, they are skipped at once); longer while "
+     "the session is shared with mobile devices ([mobile] ask_timeout)"},
     {"guard", "temp", CFG_ENUM, "allow", {}, "allow ask", "guard",
      "The system's temporary directory: allow the file tools there without "
      "asking, or ask as for any directory outside the roots"},
@@ -735,8 +736,8 @@ static CfgKey cfgschema[] = {
     {"desktop", "ask_timeout", CFG_SECONDS, "60", {}, {}, "desktop",
      "Seconds to wait for an answer to a desktop action, then deny; 0 "
      "waits until answered while a window has the session open (with none, "
-     "actions are denied at once); no limit while the session is shared with "
-     "mobile devices"},
+     "actions are denied at once); longer while the session is shared with "
+     "mobile devices ([mobile] ask_timeout)"},
 
     {"web", "search", CFG_ENUM, "none", {}, "none searxng exa keenable anthropic", "web",
      "The service web_search uses: none (no web_search), searxng (an "
@@ -1032,6 +1033,12 @@ static CfgKey cfgschema[] = {
      "Prospero takes the devices' requests. With a url set, or a mobile device "
      "paired, it has the port for as long as it runs, so that no other program "
      "can get them"},
+    {"mobile", "ask_timeout", CFG_SECONDS, "600", {}, {}, "mobile",
+     "Seconds that what the agent asks in a shared session waits at least, as "
+     "you may have to get to your mobile device first; then it is denied, or a "
+     "question skipped, and the agent goes on. A longer timeout of the ask's own "
+     "([guard], [desktop]) counts instead. 0 waits until answered, or until "
+     "sharing ends"},
 
     {"remote", "ssh", CFG_STRING, "", {}, {}, "remote",
      "Where ssh reaches the machine: [user@]host, with :PORT for another port "
@@ -1727,7 +1734,7 @@ static b32 cfgeffortmap(Str v)
 static b32 cfgwaitkey(CfgKey *k)
 {
     return (k->kind=="guard" && (k->key=="ask_timeout" || k->key=="question_timeout")) ||
-           (k->kind=="desktop" && k->key=="ask_timeout");
+           ((k->kind=="desktop" || k->kind=="mobile") && k->key=="ask_timeout");
 }
 
 static b32 cfgtilde(Str p)

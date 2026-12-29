@@ -462,7 +462,7 @@ recommendations. In Plan mode it then asks again what is still
 undecided, rather than plan on its own choices, so a question of yours
 gets its answer first. In Plan mode the questions wait with no countdown;
 otherwise they are skipped after `[guard] question_timeout` (300 s;
-0 for no limit, and none while the session is [shared with
+0 for no limit, and longer while the session is [shared with
 mobile devices](mobile.md)), a countdown that starts over whenever you work on
 the card. A notification tells of them (`[ui] notify` `allow`). Only the
 sessions you start yourself, attended, get the tool, in a role or with a `tools`

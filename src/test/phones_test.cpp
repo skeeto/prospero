@@ -272,6 +272,7 @@ static void test_phonedo(Test *t)
         {R"({"do":"continue","sid":"S"})", "continue}"},
         {R"({"do":"unqueue","sid":"S","item":3,"x":1})", R"(unqueue,"item":3})"},
         {R"({"do":"unqueue","sid":"S"})", R"(unqueue,"item":0})"},
+        {R"({"do":"ask.touch","sid":"S","req":"c1/ask","on":1})", R"(ask.touch,"req":"c1/ask"})"},
         {R"({"do":"unqueue","sid":"S","item":3,"once":"b"})", R"(unqueue,"item":3,"once":"b"})"},
         {R"({"do":"cancel","sid":"S","once":7})", "cancel}"},
         {R"({"do":"cancel","sid":"S","once":"01234567890123456789012345678901234567890123456789012345678901234"})",

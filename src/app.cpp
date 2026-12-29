@@ -6562,7 +6562,7 @@ static void planwith(Gui *g, GuiSession *s, Str req, Str decision)
 static void guitouch(Gui *g, GuiSession *s, Str req, i64 *touched, Str cap)
 {
     i64 now = os_time(g->os);
-    if (now-*touched<10000 || !hostcap(s->host, cap)) {
+    if (now-*touched<10000 || (!PHONEPAGE && !hostcap(s->host, cap))) {
         return;
     }
     *touched = now;
@@ -22839,7 +22839,8 @@ static DriveOp settingsops[] = {
     {OP_UP, 0, 0, 0, 200, ""},
     {OP_TEXT, 0, 0, 0, 500, "timeout"},
     {OP_CHECK, CHK_CFGFIND, 0, 0, 0, "ask_timeout question_timeout job_timeout "
-                                      "job_timeout_max ask_timeout connect_timeout"},
+                                      "job_timeout_max ask_timeout ask_timeout "
+                                      "connect_timeout"},
     {OP_SHOT, 0, 0, 0, 300, "settings-find"},
     // Its context menu, as the Prompt's (#66): no text on the
     // clipboard, so no Paste, and nothing selected; Select all, then
@@ -22866,7 +22867,8 @@ static DriveOp settingsops[] = {
     {OP_DOWN, 0, 0, 0, 60, ""}, {OP_UP, 0, 0, 0, 100, ""},
     {OP_WAIT, W_PICKED, 0, 0, 5000, ""},
     {OP_CHECK, CHK_CFGFIND, 0, 0, 0, "ask_timeout question_timeout job_timeout "
-                                      "job_timeout_max ask_timeout connect_timeout"},
+                                      "job_timeout_max ask_timeout ask_timeout "
+                                      "connect_timeout"},
     {OP_CLIPBACK, 0, 0, 0, 100, ""},
     {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
     {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},

@@ -599,7 +599,7 @@ static void phonesmeans(Gui *g, Arena a)
     ImGui::Spacing();
     phonetext("It ends when you say so, here or on the device, or once no mobile device has had "
               "it open for a day. Until then this computer doesn't go to sleep by itself, and "
-              "what the agent asks waits for as long as it takes.", g->pal->dim);
+              "what the agent asks waits longer for you ([mobile] ask_timeout).", g->pal->dim);
 }
 
 // A code as the camera wants it, dark on light whatever the theme, with

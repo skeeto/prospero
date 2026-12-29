@@ -865,9 +865,15 @@ def asks(r):
     p.until("cur.state.asks", "another ask")
     b = p.area(ALLOW, "its button")
     time.sleep(0.6)
+    p.js("""window.touches = []; const go = fetch; window.fetch = (url, how) => {
+           const j = how && typeof how.body === 'string' ? JSON.parse(how.body) : {};
+           if (j.do === 'ask.touch') touches.push(j.req);
+           return go(url, how); }; 1""")
     p.touch(200, b["y"] + b["h"] + 8 + 23)  # "Deny with a note", below
     p.until("document.activeElement.closest('#sheet')", "a box for the note")
     p.write("Not there, please.")
+    req = r.log(sid, "ask")[-1]["req"]
+    r.check(p.js("touches") == [req], f"its time starts over, but not at each key: {p.js('touches')}")
     r.fails("graphics")  # as when a browser takes them away
     r.px.fails["/do"] = ["drop", "drop"]
     p.tap("Deny")

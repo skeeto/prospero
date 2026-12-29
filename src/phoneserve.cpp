@@ -202,6 +202,7 @@ static PhoneVerb const phoneverbs[] = {
     {"call.stop",  CMD_CALLSTOP},    // call?
     {"job.kill",   CMD_JOBKILL},     // job
     {"answer",     CMD_ANSWER},      // req, decision, note?, answers?
+    {"ask.touch",  CMD_ASKTOUCH},    // req: its answer is being written
     {"pause",      CMD_PAUSE},
     {"continue",   CMD_CONTINUE},
     {"background", CMD_BACKGROUND},  // call?
@@ -315,6 +316,9 @@ static PhoneDo phonedo(Arena *a, Str body, Str phone, i64 id)
             r.err = "answers must be a list of {pick, text}, one for each question";
         }
     } break;
+    case CMD_ASKTOUCH:
+        putstrkey(&w.json, "req", jsonstr(jsonget(j, "req")));
+        break;
     case CMD_SHARE:
         putintkey(&w.json, "on", 0);
         break;

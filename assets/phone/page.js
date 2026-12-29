@@ -169,9 +169,10 @@ function sure(title, text, yes, go) {
 }
 
 // Text to be typed, over the page's own box
-function typesheet(title, hint, text, max, yes, go) {
+function typesheet(title, hint, text, max, yes, go, touch) {
   const box = el('textarea', {
     className: 'field', rows: 3, placeholder: hint, value: text, maxLength: max || 100000,
+    oninput: touch,
   });
   box.setAttribute('aria-label', title);
   sheet(title, [
@@ -896,6 +897,10 @@ async function act(body) {
 // One that the transcript asks for, which hears how it went
 async function docommand(c, m) {
   const {cmd, id, ...rest} = m;
+  if (cmd === 'ask.touch') {
+    command({...rest, do: cmd});  // no matter if it's lost
+    return;
+  }
   const r = await insist({...rest, do: cmd});
   c.post({tell: {done: r.ok ? {id} : {id, err: r.err}}});
   if (r.ok && cmd === 'unqueue' && typeof r.text === 'string') {
@@ -1228,6 +1233,19 @@ function crash(c, why) {
 // session by now, if that one failed meanwhile
 const heir = c => cur.core && cur.core.sid === c.sid ? cur.core : c;
 
+// The ask that is being answered has its time over, so that it doesn't
+// run out amid a sentence. It is no matter if that gets lost.
+function toucher(c, req) {
+  let last = -Infinity;
+  const touch = () => {
+    if (performance.now() - last < 10000) return;
+    last = performance.now();
+    command({do: 'ask.touch', sid: c.sid, req});
+  };
+  touch();
+  return touch;
+}
+
 // Words for an ask, to deny it with. Should they not get there, the user
 // has them again.
 let noted = null;
@@ -1236,7 +1254,7 @@ function notesheet(c, ask, words = '') {
   typesheet(ask.plan ? 'What should be different?' : 'Deny, and say why',
             ask.plan ? 'What the plan lacks, or should do instead' : 'What it should do instead', words,
             0, ask.plan ? 'Send' : 'Deny',
-            s => heir(c).post({tell: {answer: {req: ask.req, decision: 'deny', note: s}}}));
+            s => heir(c).post({tell: {answer: {req: ask.req, decision: 'deny', note: s}}}), toucher(c, ask.req));
 }
 
 function heard(c, m) {
@@ -1267,7 +1285,7 @@ function heard(c, m) {
     if (j.field) {
       const f = j.field;
       typesheet('Your answer', f.hint, f.text, f.max, 'Done',
-                s => heir(c).post({tell: {field: {key: f.key, text: s}}}));
+                s => heir(c).post({tell: {field: {key: f.key, text: s}}}), toucher(c, f.req));
     }
     if (j.note) notesheet(c, j.note);
   }

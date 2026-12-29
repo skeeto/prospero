@@ -9,8 +9,8 @@
 // open for a day (SHARE_DAY).
 //
 // Until then a phone counts as one more window on the session, whether
-// one is there or not (attending): an ask waits, with no deadline
-// (askclock), and closing the session leaves it running (closesession).
+// one is there or not (attending): an ask waits, for longer than it
+// would else (askwaits), and closing the session leaves it running (closesession).
 //
 // Commands from a phone carry its name (phone), which the log keeps with
 // the messages and answers they make. The name only takes away: whoever
@@ -295,7 +295,7 @@ static Str sharebegin(Engine *e, Arena scratch, Str sid)
         if (sharetop(t) == sid) {
             shareheed(t);
             mcpaskagain(t);
-            askclock(t, scratch, 0);  // it waits as long as it takes
+            askclock(t, scratch, 1);  // it has longer (askwaits)
         }
     }
     if (!findsession(e, sid)) {
@@ -333,7 +333,7 @@ static Str shareend(Engine *e, Arena scratch, Str sid)
     }
     for (Session *t = e->sessions; h && t; t = t->next) {
         if (sharetop(t) == sid) {
-            askclock(t, scratch, 0);
+            askclock(t, scratch, 1);
             if (t->left && !t->alone) {
                 closesession(t, scratch, t->left==LEFT_FORGET);
             }
@@ -744,6 +744,7 @@ static Str phonerefuse(Engine *e, Arena *a, i32 cmd, Json *j, b32 *twice)
     case CMD_UNQUEUE:
     case CMD_PAUSE:
     case CMD_BACKGROUND:
+    case CMD_ASKTOUCH:
         return no;
     case CMD_ANSWER: {
         if (s->state!=S_ASK || jsonstr(jsonget(j, "req"))!=s->ask.req) {

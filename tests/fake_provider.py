@@ -3866,7 +3866,7 @@ sc_links_rewind = sc_command_calls
 sc_links_memory = sc_command_calls
 sc_links_inside = sc_command_calls
 sc_links_inside_patch = sc_command_calls
-sc_share_list = sc_share_keep = sc_share_close = sc_share_day = sc_command_calls
+sc_share_list = sc_share_keep = sc_share_wait = sc_share_longer = sc_share_close = sc_share_day = sc_command_calls
 sc_share_phone = sc_share_unboxed = sc_share_allow = sc_share_web = sc_command_calls
 sc_share_desktop = sc_share_plan = sc_share_host = sc_share_park = sc_command_calls
 sc_share_slept = sc_share_asks = sc_share_run = sc_share_ask = sc_command_calls

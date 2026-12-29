@@ -140,6 +140,9 @@ static void testcfgschema(Test *t)
         {"mobile", "port", "65536", CFG_BAD, 0},
         {"mobile", "port", "0", CFG_BAD, 0},
         {"mobile", "port", "8731", CFG_BAD, 1},
+        {"mobile", "ask_timeout", "0", CFG_OK, 0},
+        {"mobile", "ask_timeout", "20 min", CFG_BAD, 0},
+        {"mobile", "ask_timeout", "0", CFG_BAD, 1},
         {"guard", "roots", "/a; ~/b; ~; C:\\x; //srv/share", CFG_OK, 0},
         {"guard", "roots", "/a; b", CFG_ODD, 0},
         {"guard", "roots", ";;", CFG_OK, 0},
@@ -2019,6 +2022,7 @@ static void testcfgjson(Test *t)
         "host//grace=10800*\n"
         "mobile//url=*\n"
         "mobile//port=8731*\n"
+        "mobile//ask_timeout=600*\n"
         "container//runtime=auto*\n"
         "container//network=false*\n"
         "container//cpus=*\n"

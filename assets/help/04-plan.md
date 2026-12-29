@@ -119,8 +119,8 @@ answers a question of yours first, then asks again what is still
 undecided, rather than plan on its own choices. A notification tells of the questions while you look elsewhere (`[ui]
 notify`). In Plan mode they wait for you with no countdown, as you
 mean to review a plan soon. Otherwise they are skipped after `[guard]
-question_timeout` (300 seconds, or no limit at 0, nor while the session
-is [shared with mobile devices](help:mobile)), with the agent
+question_timeout` (300 seconds, or no limit at 0, and longer while the
+session is [shared with mobile devices](help:mobile)), with the agent
 going with its recommendations, and the countdown starts over whenever
 you pick an option or type in the card. **Keep waiting**, at the card's
 top right, drops the countdown for those questions. While they wait, the model, the shell and

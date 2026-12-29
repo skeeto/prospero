@@ -38781,34 +38781,44 @@ def share_list(t):
 OUTSIDE = json.dumps([["write", {"path": "../asked.txt", "content": "outside"}]])
 
 
-@scenario(conf={"_guard": {"ask_timeout": 2, "question_timeout": 2}}, bound=25)
+ASKUSER = json.dumps([["ask_user", {"questions": [
+    {"question": "Which one?", "header": "Which",
+     "options": [{"label": "This"}, {"label": "That"}]}]}]])
+
+
+@scenario(conf={"_guard": {"ask_timeout": 2, "question_timeout": 2},
+                "_mobile": {"ask_timeout": 4}}, bound=40)
 def share_keep(t):
-    """Asks of a shared session have no deadline: one that waits as it is
-    shared loses its own, one made after has none, nor does a question;
-    each has its own again, whole, once sharing ends."""
+    """Asks of a shared session have longer: one that waits as it is
+    shared, one made after, and a question. A phone where an answer is
+    written starts it over. It ends all the same, and the agent goes on.
+    Each has its own time again, whole, once sharing ends."""
     h = t.headless()
     try:
         sid = sharesess(t, h)
         h.send("prompt", sid=sid, text=OUTSIDE)
         ask = nextask(h, sid)
-        t.check(ask["deadline"] > 0, f"a deadline first: {ask}")
+        t.check(1500 <= ask["deadline"] - ask["ts"] <= 2100, f"its own time first: {ask}")
         share(t, h, sid)
         d = h.wait(lambda e: e.get("ev") == "ask.deadline")
-        t.check(d["deadline"] == 0 and d["req"] == ask["req"], f"none now: {d}")
-        t.check(h.call("ask.touch", sid=sid, req=ask["req"]).get("ok") == 1, "touched")
+        t.check(3500 <= d["deadline"] - d["ts"] <= 4100 and d["req"] == ask["req"], f"longer: {d}")
         time.sleep(2.5)
-        t.check(not h.all("answer", sid), f"waits past it: {h.all('answer', sid)}")
-        h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        t.check(not h.all("answer", sid), f"waits past its own: {h.all('answer', sid)}")
+        refused(t, phone(h, "ask.touch", sid, req="nope"), "no such request")
+        t.check(phone(h, "ask.touch", sid, req=ask["req"]).get("ok") == 1, "touched, on a phone")
+        time.sleep(2.5)
+        t.check(not h.all("answer", sid), f"and past that: {h.all('answer', sid)}")
+        ans = h.wait(lambda e: e.get("ev") == "answer" and e["req"] == ask["req"])
+        t.check(ans["by"] == "timeout" and ans["decision"] == "deny" and
+                ans["ts"] - ask["ts"] >= 6000, f"denied, with nobody there: {ans}")
         ended(h, sid, 1)
+        t.check(outside_file(t) is None, "nothing written outside")
 
-        for n, (prompt, kind) in enumerate([
-                (OUTSIDE, "path"),
-                (json.dumps([["ask_user", {"questions": [
-                    {"question": "Which one?", "header": "Which",
-                     "options": [{"label": "This"}, {"label": "That"}]}]}]]), "question")]):
+        for n, (prompt, kind) in enumerate([(OUTSIDE, "path"), (ASKUSER, "question")]):
             h.send("prompt", sid=sid, text=prompt)
             ask = nextask(h, sid, ask["seq"])
-            t.check(ask["kind"] == kind and ask["deadline"] == 0, f"none at all: {ask}")
+            t.check(ask["kind"] == kind and 3500 <= ask["deadline"] - ask["ts"] <= 4100,
+                    f"longer from the first: {ask}")
             time.sleep(2.5 if n else 0.1)
             t.check(len(h.all("answer", sid)) == n+1, "waits")
             share(t, h, sid, 0)
@@ -38819,6 +38829,58 @@ def share_keep(t):
                     f"timed out by it: {ans}")
             ended(h, sid, n+2)
             share(t, h, sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_guard": {"ask_timeout": 2, "question_timeout": 900},
+                "_mobile": {"ask_timeout": 0}}, bound=25)
+def share_wait(t):
+    """[mobile] ask_timeout = 0: the asks of a shared session have no
+    deadline, a touch arms none, and one that waits loses its own."""
+    h = t.headless()
+    try:
+        sid = sharesess(t, h)
+        h.send("prompt", sid=sid, text=OUTSIDE)
+        ask = nextask(h, sid)
+        share(t, h, sid)
+        d = h.wait(lambda e: e.get("ev") == "ask.deadline")
+        t.check(d["deadline"] == 0 and d["req"] == ask["req"], f"none now: {d}")
+        t.check(phone(h, "ask.touch", sid, req=ask["req"]).get("ok") == 1, "touched")
+        time.sleep(2.5)
+        t.check(not h.all("answer", sid), f"waits past it: {h.all('answer', sid)}")
+        h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        ended(h, sid, 1)
+        h.send("prompt", sid=sid, text=ASKUSER)
+        ask = nextask(h, sid, ask["seq"])
+        t.check(ask["kind"] == "question" and ask["deadline"] == 0, f"none at all: {ask}")
+        h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        ended(h, sid, 2)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_guard": {"ask_timeout": 900}}, bound=25)
+def share_longer(t):
+    """A longer time of the ask's own counts in a shared session too, and
+    in Plan mode a question waits with no deadline as ever."""
+    h = t.headless()
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        h.send("prompt", sid=sid, text=OUTSIDE)
+        ask = nextask(h, sid)
+        t.check(899000 <= ask["deadline"] - ask["ts"] <= 901000, f"its own: {ask}")
+        h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        ended(h, sid, 1)
+        t.check(h.call("mode", sid=sid, mode="plan").get("ok") == 1, "Plan mode")
+        h.send("prompt", sid=sid, text=ASKUSER)
+        ask = nextask(h, sid, ask["seq"])
+        t.check(ask["kind"] == "question" and ask["deadline"] == 0, f"none: {ask}")
+        h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        ended(h, sid, 2)
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -38849,7 +38911,7 @@ def share_run(t):
         t.check(listentry(h, sid).get("shared"), "shared still")
         h.call("open", sid=sid, attended=1, **{"from": 1 << 40})
         h.send("prompt", sid=sid, text=OUTSIDE)
-        t.check(nextask(h, sid)["deadline"] == 0, "where it waits")
+        t.check(sharelong(nextask(h, sid)), "where it waits")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -38940,7 +39002,7 @@ def share_close(t):
         two = sharesess(t, h, attended=0)
         share(t, h, two)
         h.send("prompt", sid=two, text=OUTSIDE)
-        t.check(nextask(h, two)["deadline"] == 0, "it waits for a phone")
+        t.check(sharelong(nextask(h, two)), "it waits for a phone")
         share(t, h, two, 0)
         t.check(ended(h, two, 1) and h.all("answer", two)[-1]["by"] == "policy", "denied then")
 
@@ -38975,7 +39037,7 @@ def share_close(t):
         ask = nextask(h, sid, ask["seq"])
         t.check(h.call("close", sid=sharesess(t, h)).get("ok") == 1, "another closed")
         time.sleep(0.3)
-        t.check(ask["deadline"] == 0 and len(h.all("answer", sid)) == 2,
+        t.check(sharelong(ask) and len(h.all("answer", sid)) == 2,
                 f"it waits: {h.all('answer', sid)}")
         t.check(phone(h, "answer", sid, req=ask["req"], decision="deny").get("ok") == 1, "denied")
         ended(h, sid, 5)
@@ -39670,6 +39732,11 @@ def share_allow(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+def sharelong(ask):
+    """Whether an ask has the longer time of a shared session."""
+    return 599000 <= ask["deadline"] - ask["ts"] <= 601000
+
+
 def sharewait(h, sid, ask):
     """The share record that tells of an ask, what a phone may do with it."""
     return h.wait(lambda e: e.get("ev") == "share" and e.get("sid") == sid and
@@ -39786,7 +39853,7 @@ def share_desktop(t):
         share(t, h, sid)
         h.send("prompt", sid=sid, text=look)
         ask = nextask(h, sid)
-        t.check(ask["kind"] == "desktop" and ask["deadline"] == 0 and "always" not in ask and
+        t.check(ask["kind"] == "desktop" and sharelong(ask) and "always" not in ask and
                 "scope" not in ask, f"asked now: {ask}")
         a = sharewait(h, sid, ask)
         t.check(a["allow"] == 0 and "desktop" in a["why"], f"not the phone's: {a}")
@@ -39886,7 +39953,8 @@ def share_plan(t):
             h.send("prompt", sid=sid, text=json.dumps(calls))
             h.wait(lambda e: len(h.all("ask", sid)) > seen)
             ask = h.all("ask", sid)[-1]
-            t.check(ask["kind"] == kind and ask["deadline"] == 0, f"asked: {ask}")
+            t.check(ask["kind"] == kind and
+                    (ask["deadline"] == 0 if kind == "plan" else sharelong(ask)), f"asked: {ask}")
             t.check(sharewait(h, sid, ask)["allow"] == 1, "the phone's too")
             return ask
 
@@ -39947,7 +40015,7 @@ def share_asks(t):
 
     def settle(sid, kind, why, after=0):
         ask = nextask(h, sid, after)
-        t.check(ask["kind"] == kind and ask["deadline"] == 0, f"asked: {ask}")
+        t.check(ask["kind"] == kind and sharelong(ask), f"asked: {ask}")
         a = sharewait(h, sid, ask)
         t.check(a["allow"] == (not why) and why in a.get("why", ""), f"{kind}: {a}")
         r = phone(h, "answer", sid, req=ask["req"], decision="allow")
@@ -40004,7 +40072,7 @@ def share_tree(t):
         h.send("prompt", sid=sid, text="go")
         ask = nextask(h)
         kid = ask["sid"]
-        t.check(kid != sid and ask["deadline"] == 0, f"the subagent asks: {ask}")
+        t.check(kid != sid and sharelong(ask), f"the subagent asks: {ask}")
         a = sharewait(h, kid, ask)
         t.check(a["allow"] == 0 and "can't write there" in a["why"], f"told of it: {a}")
         refused(t, h.call("share", sid=kid, on=1), "subagent")
@@ -40153,7 +40221,7 @@ def share_deep(t):
         mid = logged(t, low)[0].get("parent")
         t.check(mid not in (None, sid) and logged(t, mid)[0].get("parent") == sid,
                 f"two levels down: {mid}")
-        t.check(ask["deadline"] == 0 and sharewait(h, low, ask)["allow"] == 0,
+        t.check(sharelong(ask) and sharewait(h, low, ask)["allow"] == 0,
                 f"it waits, and isn't a phone's to allow: {ask}")
         time.sleep(2.5)
         t.check(not h.all("answer", low), "past its time")
@@ -40251,7 +40319,7 @@ def share_told(t):
         for x in (sid, two):
             t.check(servetell(t, h, ctl, 1, x, "write it") == 0, "told")
             ask = nextask(h, x)
-            t.check(ask["deadline"] == 0 and
+            t.check(sharelong(ask) and
                     sharerec(h, x, lambda e: "ask" in e)["ask"]["req"] == ask["req"],
                     f"it waits: {ask}")
             h.wait(lambda _: any(e.get("ev") == "relist"

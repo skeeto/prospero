@@ -6387,15 +6387,26 @@ static i64 questiondelay(Engine *e)
     return cfgwaitms(e->cfg, "guard", "question_timeout")*MS;
 }
 
+// How long an ask with this delay waits as the session is now: while it
+// is shared with phones, at least [mobile] ask_timeout, as the user may
+// have to get to one first. It ends all the same, or an ask at midnight
+// would hold the agent until morning. 0, of either, is no deadline.
+static i64 askwaits(Session *s, i64 delay)
+{
+    if (!delay || !shared(s)) {
+        return delay;
+    }
+    i64 least = cfgwaitms(s->e->cfg, "mobile", "ask_timeout")*MS;
+    return !least || least>delay ? least : delay;
+}
+
 // Arm a waiting ask's deadline, from now, and keep its delay for the
 // user's touches to start over (askclock). A delay of 0 waits with no
-// deadline ([guard] ask_timeout = 0), and so does every ask of a session
-// shared with phones, until that ends: hours may pass before the user
-// looks at one.
+// deadline ([guard] ask_timeout = 0).
 static void askarm(Session *s, i64 delay)
 {
     s->ask.delay = delay;
-    delay = shared(s) ? 0 : delay;
+    delay = askwaits(s, delay);
     if (delay) {
         arm(s, T_ASK, delay);
     } else {
@@ -6409,7 +6420,8 @@ static void askarm(Session *s, i64 delay)
 static i64 askdue(Session *s, b32 wait, i64 delay)
 {
     i64 now = os_time(s->e->os);
-    return !wait ? now : delay && !shared(s) ? now + delay/MS : 0;
+    delay = askwaits(s, delay);
+    return !wait ? now : delay ? now + delay/MS : 0;
 }
 
 // The clock of a waiting ask, from now with restart, as the user works
@@ -6417,9 +6429,8 @@ static i64 askdue(Session *s, b32 wait, i64 delay)
 // The agent's questions have none in plan mode, where the user means to
 // review a plan soon, else question_timeout; other asks keep the delay
 // they were armed with, and one that waits with none keeps none, as
-// does one the user chose to keep waiting (ask.hold). None has one while
-// the session is shared with phones, and each has its own again, from
-// then on, once that ends. A changed deadline goes to the frontends as
+// does one the user chose to keep waiting (ask.hold). Each has longer
+// while the session is shared with phones (askwaits). A changed deadline goes to the frontends as
 // an ask.deadline record, unless it moved by under a tenth of the delay
 // (5 s at most), so a stream of touches logs little: the deadline they
 // show is then at most that early.
@@ -6432,11 +6443,12 @@ static void askclock(Session *s, Arena scratch, b32 restart)
     Engine *e     = s->e;
     i64     delay = k->delay;
     b32     armed = s->timers[T_ASK] != 0;
-    if (k->held || shared(s)) {
+    if (k->held) {
         delay = 0;
     } else if (k->tool == TOOL_ASKUSER) {
         delay = planning(s) ? 0 : questiondelay(e);
     }
+    delay = askwaits(s, delay);
     i64 at = k->deadline;
     if (!delay && armed) {
         disarm(s, T_ASK);

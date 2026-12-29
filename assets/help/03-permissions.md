@@ -47,8 +47,9 @@ drops the countdown for that one ask, which then waits until you answer
 it. Set to 0, every ask waits until you answer. Either way that holds
 while a window has the session open; with none, asks are denied at
 once. While a session is [shared with mobile devices](help:mobile), its
-asks wait until they are answered, open in a window or not. The card's
-buttons:
+asks wait whether a window has it open or not, and for longer:
+10 minutes, unless [`[mobile] ask_timeout`](settings:mobile#ask_timeout)
+says otherwise. The card's buttons:
 
 - **Allow** lets this one call go ahead.
 - **Always allow DIR (read)**, or **(write)**, set apart from Allow,

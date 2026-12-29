@@ -631,6 +631,7 @@ through this computer, which keeps its secrets
   this computer (unset by default: nothing listens), and `port`, where
   that finds Prospero here (8731). With a `url`, or a mobile device
   paired, Prospero has that port for as long as it runs, so that no other
-  program can take it. See [Mobile](help:mobile).
+  program can take it. `ask_timeout` is how many seconds an ask in a
+  shared session waits at least (600). See [Mobile](help:mobile).
 - **`[desktop]`**: see [Desktop control](help:desktop).
 - **`[web]`**: see [Web search](help:web).

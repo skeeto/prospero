@@ -91,8 +91,12 @@ other sessions, which act on that as far as they may themselves.
 The session has a phone icon in the sidebar and in its bar, whose
 tooltip says what mobile devices may do and which one is connected.
 
-- What the agent asks waits with no time limit, as you may answer from
-  the device at any time. A notification at the computer tells of it as
+- What the agent asks waits longer for you, 10 minutes unless
+  [`[mobile] ask_timeout`](settings:mobile#ask_timeout) says otherwise,
+  and as you write an answer its time starts over. Then it is denied, or
+  a question skipped, and the agent goes on without it, so that it isn't
+  stuck until morning if you fall asleep. At 0 it waits until you answer.
+  In Plan mode, questions and the plan itself always do. A notification at the computer tells of it as
   well ([`[ui] notify`](settings:ui#notify)), whether the session is open
   there or not.
 - Closing the session at the computer only takes it from the window: it
