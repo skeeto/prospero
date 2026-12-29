@@ -317,20 +317,40 @@
 // newline (or at the call's end), 1 KiB at most. clock_time_get gives
 // the realtime clock (to the millisecond) and the monotonic one (to the
 // microsecond), not the CPU clocks; random_get works; poll_oneoff waits
-// for clocks, as sleep does, and gives descriptors 0-2 ready at once;
+// for clocks, as sleep does, and gives open descriptors ready at once;
 // arguments and the environment are empty; proc_exit fails the call, as
-// a trap does ("it exited, with code N"); and no folder is preopened, as
-// files are fs_*'s. The rest return ENOSYS, or EBADF for a descriptor
-// other than 0-2. Prospero runs no _start: a WASI command (one built
-// as a program, not a reactor) loads, with a log line saying that its
-// runtime and constructors don't start.
+// a trap does ("it exited, with code N"). The rest return ENOSYS, or
+// EBADF for a descriptor that isn't open. Prospero runs no _start: a WASI
+// command (one built as a program, not a reactor) loads, with a log line
+// saying that its runtime and constructors don't start.
+//
+// WASI's files (fopen, std::fs, os) are those fs_* reaches, in the same
+// folders. Open from the start are the plugin's own folder, as "/", so that
+// relative paths are in it, and each folder by its full path, that one
+// too: those of write, then those of read, on Windows as "/C:/...", and for
+// a grant of "/" each folder in it. A path leads nowhere else, by ".." or
+// by a link, and a link itself can be listed, read, renamed and removed
+// wherever it leads, so that clearing a folder removes only the link. What
+// is only granted to read opens only to read, and the folders themselves
+// can't be renamed or removed.
+//
+// An open file is read 64 KiB ahead, so small reads are cheap, never past
+// what the plugin wrote since, nor from one call to the next; a write goes
+// out as it is made, so buffer small ones, as stdio does. What takes a file
+// operation waits as fs_* do, and like them only where a call may wait,
+// else it returns ENOTSUP: open a file in init, a tool or the service, not
+// in fini or a codec. Files stay open from call to call, up to 64 with the
+// folders opened, until the instance ends. A call cancelled gets ECANCELED,
+// and a file whose operation was given up meanwhile gives EBUSY until that
+// is over. Links can't be made, nor times set (ENOTSUP).
 //
 // Emscripten. A module built with emcc -sSTANDALONE_WASM loads too.
 // Its libc imports from "env" the syscalls WASI lacks, __syscall_NAME
 // (removing and renaming files, dup3), which return -ENOSYS, and
 // emscripten_notify_memory_growth, which does nothing. Its other env
 // imports, which Emscripten leaves for JavaScript to provide (such as
-// system()'s _emscripten_system), don't load.
+// system()'s _emscripten_system), don't load. Its libc opens no files on
+// WASI, so there they are fs_*'s alone.
 //
 // A component (WASI 0.2) doesn't load, nor does an import of the older
 // wasi_unstable, or another of env (what a build left undefined).

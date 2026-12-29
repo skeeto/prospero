@@ -297,7 +297,9 @@ folder, and
 the agent's writes in the plugins folder ask, as
 writes to prospero.ini do. The plugin ABI and examples are in the
 source's `plugins` folder. A plugin built with wasi-libc, Rust's std,
-Go or Emscripten (for WASI) works too, what it prints going to its log.
+Go or Emscripten (for WASI) works too, what it prints going to its log,
+and its language's own files, but Emscripten's, being those of its folder
+and of the folders you grant it.
 
 A plugin may work by itself for as long as Prospero runs, as to wait for
 mail, and leave a session's agent a notice when something comes. That

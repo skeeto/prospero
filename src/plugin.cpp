@@ -155,6 +155,10 @@ enum : i64 {
     PLUG_HTTPBUF   = 16 << 20,  // a response's body held unread, at most
     PLUG_CONNECTMS = 15000,     // a request's time to connect
     PLUG_CONNS     = 8,         // connections an instance may have open
+    PLUG_FILES     = 64,        // files and folders it may have open (WASI),
+    PLUG_FOLDERS   = 128,       // besides those it finds open, these at most
+    PLUG_FDS       = 3 + PLUG_FOLDERS + PLUG_FILES,
+    PLUG_AHEAD     = 64 << 10,  // bytes read of one at least, kept for the next read
     PLUG_NETBUF    = 64 << 10,  // what one holds unread, past which its server waits
     PLUG_NETNAME   = 512,       // its room for its host and port, as logged
     PLUG_NETOWED   = 4 << 10,   // bytes read before it is told that they are
@@ -257,6 +261,8 @@ struct PlugResult {
     i64 busy;       // and the µs it ran
 };
 
+struct PlugFile;
+
 // An instance, in a store of its own.
 struct PlugInst {
     Os              *os;
@@ -268,6 +274,12 @@ struct PlugInst {
     i32              nmems;
     Region          *cage;    // the GC heap's (plugcage), or null
     i64              noroom;  // a memory's or the cage's bytes, not to be had
+
+    // WASI's descriptors, by number, null where none is open: 0 to 2 are the
+    // terminal's meanwhile
+    PlugFile        *fds[PLUG_FDS];
+    b32              folders; // those it finds open are there (plugpreopen),
+    b32              roots;   // and also those in "/", or it has no use of them
 };
 
 // What runs in the instance, one at a time.
@@ -324,6 +336,40 @@ struct PlugFs {
     Arena   *perm;    // the pool's
     Mailbox *done;    // its completions', null for none (tests: inline)
     u32      type;    // and their record type
+
+    i64       writes;   // jobs over that changed a file, and the agent's writes
+    PlugFile *closing;  // no one's any more, to be closed by a job (plugfilesclose),
+    b32       closer;   // of which one is out
+};
+
+// A file or folder that an instance has open, by a number of WASI's
+// (PlugInst.fds), in a region of its own, which outlives the instance
+// while a job is out on it. A folder is but its path, looked up again in
+// each call; a file is open on the platform.
+struct PlugFile {
+    Region   *region;
+    PlugFile *next;     // among those closing
+    i32       refs;     // its number, and a job out on it
+    b32       busy;     // one is, a worker using fd meanwhile
+    b32       dir;
+    iz        fd;       // the platform's (os_fileopen), -1 for none
+    Str       path;     // normalized, as it was opened
+    Str       name;     // for one that was open from the start: its name
+    i64       pos;
+    i32       flags;    // WASI_APPEND and the rest of its flags
+    u64       rights;   // what may be done with it, and with what is opened
+    u64       inherit;  // in it (WASI_RIGHT*)
+
+    // A file's bytes read ahead, PLUG_AHEAD at most, as they were with
+    // PlugFs.writes and PlugSlot.epoch at these numbers
+    u8       *ahead;
+    iz        aheadlen;
+    i64       aheadat;
+    b32       aheadend;  // the file ended there
+    i64       writes;
+    i64       epoch;
+
+    Region   *names;     // a folder's list as it was last read (PlugNames)
 };
 
 // The engine's, for plugins' requests and connections: its mailbox, and
@@ -443,6 +489,8 @@ struct PlugSlot {
     b32            cancel;      // cancelled: its imports return ECANCELED
     b32            late;        // cancelled at its deadline
     PlugWait       wait;        // what it waits for, in an import
+    i64            epoch;       // counts its calls, and their waits but for
+                                // files, in which others may change those
     PlugJob       *job;         // PH_JOB: whose call, null once no one waits
     i32            jobkind;     // PH_JOB: the call's kind, PJ_*
     swashm_Val     result;
@@ -1230,6 +1278,7 @@ static i32 plugnowait(PlugSlot *s)
 // it: a stream that never stops would else keep it computing for good.
 static void plugwaitdone(PlugSlot *s, i32 result)
 {
+    s->epoch += s->wait.kind != PW_FILE;
     i64 fuel = s->callbudget;
     if (s->phase==PH_SERVICE && !s->limit) {
         i64 left = fuel*PLUG_SVFUEL - s->callfuel;
@@ -1280,6 +1329,23 @@ enum : i32 {
     PF_MKDIR,
     PF_REMOVE,
     PF_SOURCE,   // no import's: one of its sources, for its breakpoints (plugfollow)
+
+    // WASI's, whose results are its errors (plugwasido)
+    PF_OPEN,
+    PF_FREAD,    // of an open file, as the next five
+    PF_FWRITE,
+    PF_FSTAT,
+    PF_FSIZE,
+    PF_FGROW,
+    PF_FSYNC,
+    PF_NAMES,    // of a folder
+    PF_LSTAT,
+    PF_NEWDIR,
+    PF_RMDIR,
+    PF_UNLINK,
+    PF_RENAME,
+    PF_READLINK,
+    PF_CLOSE,    // no import's: open files that are no one's any more
 };
 
 enum : i32 {
@@ -1378,13 +1444,15 @@ static b32 plugisroot(Plugin *p, Str path, b32 win)
 // A file job, at the start of a region of its own with its strings and
 // room for its answer. The worker writes the answer there, never in an
 // arena of its own. Answered, the region is the plugin's again; given
-// up, it is the pool's, which lets it go once the worker is done.
+// up, it is the pool's, which lets it go once the worker is done. Either
+// way it goes by plugfsfree.
 struct PlugFsJob {
+    PlugFs    *fs;
     PlugSlot  *s;      // waiting for it, unless it was given up
     PlugDebug *dbg;    // PF_SOURCE's
     i32       op;
     i32       mode;    // PF_WRITE's
-    i64       off;     // PF_READ's
+    i64       off;     // PF_READ's, or in an open file: -1 for its end
     iz        cap;     // the room for the answer
     b32       win;     // Windows' paths
     Str       path;    // normalized
@@ -1392,6 +1460,19 @@ struct PlugFsJob {
     Str       data;    // PF_WRITE's
     i32       result;  // the answer: a count, 0, or an error
     Str       out;     // and its bytes, in the room
+
+    // WASI's
+    PlugFile *file;    // it is about, or opens, or the first of those to close
+    i32       how;     // PF_OPEN's OF_*
+    b32       follow;  // a link at the path's end, rather than be about it
+    b32       folder;  // the path has to be one
+    b32       sync;    // PF_FWRITE: flush it then
+    Str       to;      // PF_RENAME's other path, and the folder it may reach
+    Str       toroot;
+    i64       writes;  // PF_FREAD: PlugFs.writes and PlugSlot.epoch as it was put
+    i64       epoch;
+    Stat      stat;    // the answer, for those that ask for one
+    Region   *names;   // PF_NAMES' answer (PlugNames)
 };
 
 static i32 plugreaderr(i32 err)
@@ -1479,7 +1560,7 @@ static void pluglinks(FsCall *c, Str dir, Listing l, Arena scratch)
     for (Dirent *d = l.head; d; d = d->next) {
         if (d->link) {
             Arena t  = scratch;
-            Str   at = join(&t, dir, d->name);
+            Str   at = concat(&t, endswith(dir, "/") ? dir : concat(&t, dir, "/"), d->name);
             Stat  st = os_stat(c->os, t, at);
             d->isdir = st.type == STAT_DIR;
             d->size  = st.type==STAT_FILE ? st.size : -1;
@@ -1618,15 +1699,47 @@ static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
     return PLUG_EINVAL;
 }
 
+static i32 plugwasido(FsCall *c, PlugFsJob *j, Arena a);
+
 static void plugfsrun(FsCall *c)
 {
     PlugFsJob *j = (PlugFsJob *)c->ctx;
-    j->result = plugfsdo(c, j, *c->mem);
+    j->result = j->op<PF_OPEN ? plugfsdo(c, j, *c->mem) : plugwasido(c, j, *c->mem);
 }
 
-static void plugfsdrop(Os *os, void *own)
+static void plugfilefree(PlugFs *fs, PlugFile *f);
+static void plugfilesclose(PlugFs *fs);
+
+// A file job's region let go, on the engine's thread, with what is left in
+// it: no worker has the job any more, or none ever had.
+static void plugfsfree(PlugFs *fs, Region *r)
 {
-    os_release(os, (Region *)own);
+    PlugFsJob *j = (PlugFsJob *)r->base;
+    PlugFile  *f = j->file;
+    fs->writes += j->op==PF_WRITE || j->op==PF_FWRITE || j->op==PF_FSIZE ||
+                  j->op==PF_FGROW || (j->op==PF_OPEN && j->how&OF_TRUNC);
+    if (j->names) {
+        os_release(fs->os, j->names);
+    }
+    if (f && j->op==PF_CLOSE) {
+        for (PlugFile *next = 0; f; f = next) {
+            next = f->next;
+            plugfilefree(fs, f);  // or it is to be closed again
+        }
+    } else {
+        if (f) {
+            f->busy = 0;
+            plugfilefree(fs, f);
+        }
+        plugfilesclose(fs);
+    }
+    os_release(fs->os, r);
+}
+
+static void plugfsdrop(Os *, void *own)
+{
+    Region *r = (Region *)own;
+    plugfsfree(((PlugFsJob *)r->base)->fs, r);
 }
 
 // A source read, or not, for the breakpoints to follow (plugfollow).
@@ -1639,7 +1752,7 @@ static void plugfollowed(PlugFs *fs, FsJob *job, b32 back)
     if (j->result>0 && j->result<DBG_SOURCE) {  // else cut, with lines past that
         dbgfollowed(j->dbg, j->path, {j->out.data, j->result});
     }
-    os_release(fs->os, (Region *)job->put.own);
+    plugfsfree(fs, (Region *)job->put.own);
 }
 
 // A file job ended (FsPool's finish), on the engine's thread: back from
@@ -1656,12 +1769,19 @@ static void plugfsdone(void *owner, FsJob *job, Arena)
         d->reads--;
         plugfollowed(fs, job, back);
         return;
+    } else if (j->op == PF_CLOSE) {
+        fs->closer = 0;
+        if (back) {
+            plugfsfree(fs, (Region *)job->put.own);
+        }
+        plugfilesclose(fs);  // those let go meanwhile
+        return;
     }
     PlugSlot  *s    = j->s;
     PlugWait  *w    = &s->wait;
     if (w->kind!=PW_FILE || w->job!=job->put.id || w->done) {
         if (back) {
-            os_release(fs->os, (Region *)job->put.own);  // nobody waits
+            plugfsfree(fs, (Region *)job->put.own);  // nobody waits
         }
         return;
     } else if (!back) {
@@ -1673,9 +1793,22 @@ static void plugfsdone(void *owner, FsJob *job, Arena)
     w->out = j->out;
 }
 
-// Let go of a wait's region: a file job's, or the agent's request's. A
-// file job still out is abandoned, its region then the pool's when
-// fsabandon says so.
+// Let go of a wait's region, if it has one: a file job's that is back, or
+// the agent's request's.
+static void plugwaitfree(PlugSlot *s)
+{
+    PlugWait *w = &s->wait;
+    if (w->region && w->kind==PW_FILE) {
+        plugfsfree(s->p->fs, w->region);
+    } else if (w->region) {
+        os_release(s->p->os, w->region);
+    }
+    w->region = 0;
+    w->out    = {};
+}
+
+// The wait is given up. A file job still out is abandoned, its region
+// then the pool's when fsabandon says so.
 static void plugwaitgiveup(PlugSlot *s)
 {
     Plugin   *p = s->p;
@@ -1686,20 +1819,19 @@ static void plugwaitgiveup(PlugSlot *s)
                fsabandon(p->fs->pool, w->job)) {
         w->region = 0;
     }
-    if (w->region) {
-        os_release(p->os, w->region);
-    }
-    w->region = 0;
-    w->out    = {};
+    plugwaitfree(s);
 }
 
 // A file job for the pool, in a region of its own with its strings and
 // room for an answer of cap bytes: own is null if there isn't the memory.
-static FsPut plugfsput(PlugFs *fs, i32 op, Str path, Str root, Str data, iz cap)
+// WASI's jobs may have another path and folder (to, toroot), and data
+// that is null, to be written there.
+static FsPut plugfsput(PlugFs *fs, i32 op, Str path, Str root, Str data, iz cap, Str to = {},
+                       Str toroot = {})
 {
     FsPut   put  = {};
     iz      head = ((iz)sizeof(PlugFsJob) + 15) & ~(iz)15;
-    iz      size = head + path.len + root.len + data.len + cap;
+    iz      size = head + path.len + root.len + to.len + toroot.len + data.len + cap;
     Region *r    = os_reserve(fs->os, size + 4096);
     if (!r || !os_commit(r, size)) {
         if (r) os_release(fs->os, r);
@@ -1708,13 +1840,14 @@ static FsPut plugfsput(PlugFs *fs, i32 op, Str path, Str root, Str data, iz cap)
     PlugFsJob *j  = (PlugFsJob *)r->base;
     u8        *at = (u8 *)r->base + head;
     *j = {};
+    j->fs  = fs;
     j->op  = op;
     j->cap = cap;
     j->win = HOST_WINDOWS;
-    Str *parts[] = {&j->path, &j->root, &j->data};
-    Str  from[]  = {path, root, data};
+    Str *parts[] = {&j->path, &j->root, &j->to, &j->toroot, &j->data};
+    Str  from[]  = {path, root, to, toroot, data};
     for (i32 i = 0; i < countof(parts); i++) {
-        copybytes(at, from[i].data, from[i].len);
+        copybytes(at, from[i].data, from[i].data ? from[i].len : 0);
         *parts[i] = {at, from[i].len};
         at += from[i].len;
     }
@@ -1727,11 +1860,73 @@ static FsPut plugfsput(PlugFs *fs, i32 op, Str path, Str root, Str data, iz cap)
     put.kind  = op;
     put.run   = plugfsrun;
     put.ctx   = j;
-    put.paths = {&j->path, 1, 1};
-    put.exact = op == PF_LIST;
+    put.paths = {&j->path, path.len ? 1 : 0, 1};
+    put.exact = op==PF_LIST || op==PF_NAMES;
     put.own   = r;
     put.drop  = plugfsdrop;
     return put;
+}
+
+// Put an import's job to the pool, and wait for it. Returns 0, else an
+// error, the job let go.
+static i32 plugfswait(PlugSlot *s, FsPut *put, Arena scratch)
+{
+    PlugFs *fs = s->p->fs;
+    ((PlugFsJob *)put->ctx)->s = s;
+
+    // The wait first: a job may run inline, answered before fsput returns
+    PlugWait *w = &s->wait;
+    w->kind   = PW_FILE;
+    w->job    = put->id;
+    w->region = (Region *)put->own;
+    Str why = {};
+    if (!fsput(fs->pool, put, &why, scratch)) {
+        *w = {};
+        plugfsfree(fs, (Region *)put->own);
+        return why==fsstuck ? PLUG_ETIMEOUT : PLUG_EIO;
+    }
+    return 0;
+}
+
+// One that held an open file, its number or a job, holds it no more. The
+// last one's is put with those to be closed (plugfilesclose), or is gone if
+// it has nothing open.
+static void plugfilefree(PlugFs *fs, PlugFile *f)
+{
+    if (--f->refs > 0) {
+        return;
+    } else if (f->fd >= 0) {
+        f->refs     = 1;  // the list's
+        f->next     = fs->closing;
+        fs->closing = f;
+        return;
+    }
+    if (f->names) {
+        os_release(fs->os, f->names);
+    }
+    os_release(fs->os, f->region);
+}
+
+// Have the files that are no one's any more closed, by a job, as that may
+// wait for a file system. Those it can't have closed now it keeps until
+// the next file job is over, and at the end leaves them to the system.
+static void plugfilesclose(PlugFs *fs)
+{
+    if (!fs->closing || fs->closer) {
+        return;
+    }
+    FsPut put = plugfsput(fs, PF_CLOSE, {}, {}, {}, 0);
+    if (!put.own) {
+        return;
+    }
+    ((PlugFsJob *)put.ctx)->file = fs->closing;
+    fs->closing = 0;
+    fs->closer  = 1;
+    Str why = {};
+    if (!fsput(fs->pool, &put, &why, *fs->perm)) {
+        fs->closer = 0;
+        plugfsfree(fs, (Region *)put.own);
+    }
 }
 
 // Begin a file job for an import: its path checked, then a region made
@@ -1766,21 +1961,11 @@ static int plugfsbegin(swashm_Call *c, i32 op, Str raw, Str data, iz cap, i64 of
         return SWASHM_OK;
     }
     PlugFsJob *j = (PlugFsJob *)put.ctx;
-    Region    *r = (Region *)put.own;
-    j->s    = s;
     j->mode = mode;
     j->off  = off;
-
-    // The wait first: a job may run inline, answered before fsput returns
-    PlugWait *w = &s->wait;
-    w->kind   = PW_FILE;
-    w->job    = put.id;
-    w->region = r;
-    Str why = {};
-    if (!fsput(fs->pool, &put, &why, a)) {
-        *w = {};
-        os_release(p->os, r);
-        c->slots[0] = (u32)(why==fsstuck ? PLUG_ETIMEOUT : PLUG_EIO);
+    err = plugfswait(s, &put, a);
+    if (err) {
+        c->slots[0] = (u32)err;
         return SWASHM_OK;
     }
     return SWASHM_YIELDED;
@@ -1800,9 +1985,7 @@ static int plugfsend(swashm_Call *c, u8 *dst)
         copybytes(dst, w->out.data, w->out.len);
     }
     c->slots[0] = (u32)w->result;
-    if (w->region) {
-        os_release(s->p->os, w->region);
-    }
+    plugwaitfree(s);
     *w = {};
     return SWASHM_OK;
 }
@@ -3520,6 +3703,9 @@ static void plugagentdone(PlugSlot *s, i32 result, Str out)
         copybytes(q->room, out.data, n);  // GCC: out.data may be null
     }
     s->wait.out = {q->room, n};
+    if (q->op==PA_WRITE && s->p->fs) {
+        s->p->fs->writes++;  // a file of its own, perhaps
+    }
     plugwaitdone(s, result);
 }
 
@@ -3640,26 +3826,44 @@ static void plugunpause(PlugSlot *s, i64 now)
 // a terminal: 0 is at its end, and the lines written to 1 and 2 are the
 // log's, at info and warn. The clocks, random bytes and sleeping (in
 // poll_oneoff) work; the arguments and the environment are empty; and
-// proc_exit ends the call, as failed. No folder is preopened, since
-// files are the fs_* imports', and the rest give ENOSYS, or EBADF for a
-// descriptor that isn't 0-2. A pointer outside memory traps, as in
-// Prospero's own imports.
+// proc_exit ends the call, as failed. Files are WASI's too, in the
+// folders fs_* reaches (see "WASI's files"). The rest give ENOSYS, or
+// EBADF for a descriptor that isn't open. A pointer outside memory traps,
+// as in Prospero's own imports.
 
 enum : i32 {
+    WASI_EACCES    = 2,
     WASI_EBADF     = 8,
+    WASI_EBUSY     = 10,
+    WASI_ECANCELED = 11,
+    WASI_EEXIST    = 20,
+    WASI_EFBIG     = 22,
+    WASI_EILSEQ    = 25,
     WASI_EINVAL    = 28,
+    WASI_EIO       = 29,
+    WASI_EISDIR    = 31,
+    WASI_ELOOP     = 32,
+    WASI_EMFILE    = 33,
+    WASI_ENAMETOOLONG = 37,
+    WASI_ENOENT    = 44,
+    WASI_ENOMEM    = 48,
     WASI_ENOSYS    = 52,
+    WASI_ENOTDIR   = 54,
+    WASI_ENOTEMPTY = 55,
     WASI_ENOTSUP   = 58,
+    WASI_EOVERFLOW = 61,
     WASI_ESPIPE    = 70,
+    WASI_ETIMEDOUT = 73,
+    WASI_ENOTCAPABLE = 76,
 };
 
 enum : i32 {
     WASI_REALTIME  = 0,        // clocks
     WASI_MONOTONIC = 1,
-    WASI_CHARDEV   = 2,        // a descriptor's type
-    WASI_RIGHTREAD = 1 << 1,   // and its rights
-    WASI_RIGHTWRITE = 1 << 6,
-    WASI_RIGHTPOLL = 1 << 27,
+    WASI_CHARDEV   = 2,        // a descriptor's type, or a path's
+    WASI_DIR       = 3,
+    WASI_FILE      = 4,
+    WASI_LINK      = 7,
     WASI_CLOCK     = 0,        // a subscription's type, and its event's
     WASI_FDREAD    = 1,
     WASI_FDWRITE   = 2,
@@ -3669,6 +3873,34 @@ enum : i32 {
     WASI_EVSIZE    = 32,       // an event's
     WASI_FILESTAT  = 64,       // a filestat's
     WASI_FDSTAT    = 24,       // an fdstat's
+    WASI_PRESTAT   = 8,        // a prestat's
+    WASI_DIRENT    = 24,       // a folder's entry's, before its name
+    WASI_FOLLOW    = 1,        // path_open's and path_filestat_get's flag
+    WASI_CREAT     = 1 << 0,   // path_open's
+    WASI_DIRECTORY = 1 << 1,
+    WASI_EXCL      = 1 << 2,
+    WASI_TRUNC     = 1 << 3,
+    WASI_APPEND    = 1 << 0,   // a descriptor's flags
+    WASI_DSYNC     = 1 << 1,
+    WASI_NONBLOCK  = 1 << 2,
+    WASI_RSYNC     = 1 << 3,
+    WASI_SYNC      = 1 << 4,
+    WASI_FLAGS     = (1<<5) - 1,
+};
+
+// A descriptor's rights: what each function needs, by WASI's bits.
+enum : u64 {
+    WASI_RIGHTREAD  = 1 << 1,
+    WASI_RIGHTWRITE = 1 << 6,
+    WASI_RIGHTPOLL  = 1 << 27,
+    WASI_RIGHTSOPEN = 1<<2 | 1<<3 | 1<<4 | 1<<5 | 1<<7 | 1<<21 |  // seek, set_flags, sync,
+                      WASI_RIGHTPOLL,                 // tell, advise, filestat_get, poll
+    WASI_RIGHTSWRITE = 1<<0 | WASI_RIGHTWRITE | 1<<8 | 1<<22,   // datasync, write,
+                                                                // allocate, set_size
+    WASI_RIGHTSDIR  = 1<<3 | 1<<13 | 1<<14 | 1<<15 | 1<<18 | 1<<21,  // set_flags,
+                                    // open, readdir, readlink, path_filestat_get
+    WASI_RIGHTSMAKE = 1<<9 | 1<<10 | 1<<16 | 1<<17 | 1<<25 | 1<<26,  // mkdir, create,
+                                    // rename from and to, rmdir, unlink
 };
 
 static u32 plugget32(u8 *d)
@@ -3721,27 +3953,9 @@ static int emsc_none(swashm_Call *c)
 {
     return swashm_charge(c, 16) ? SWASHM_OUTOFFUEL : SWASHM_OK;
 }
-static int wasi_badf(swashm_Call *c)  { return wasierr(c, WASI_EBADF); }
 
 // Nothing to do: args_get, environ_get, sched_yield.
 static int wasi_none(swashm_Call *c)  { return wasierr(c, 0); }
-
-// A descriptor's function not provided.
-static int wasi_fdnosys(swashm_Call *c)
-{
-    return wasierr(c, wasistdio(PLUGARG(c, 0)) ? WASI_ENOSYS : WASI_EBADF);
-}
-
-// A terminal stays open, and can't seek: fd_close, fd_seek, fd_tell.
-static int wasi_fdclose(swashm_Call *c)
-{
-    return wasierr(c, wasistdio(PLUGARG(c, 0)) ? 0 : WASI_EBADF);
-}
-
-static int wasi_fdseek(swashm_Call *c)
-{
-    return wasierr(c, wasistdio(PLUGARG(c, 0)) ? WASI_ESPIPE : WASI_EBADF);
-}
 
 // No arguments, and no environment: their counts and bytes, 0.
 static int wasi_sizes(swashm_Call *c)
@@ -3799,66 +4013,6 @@ static int wasi_clocktime(swashm_Call *c)
     return SWASHM_OK;
 }
 
-// Descriptors 0-2 are a terminal's, which can't seek or tell, so that
-// wasi-libc's isatty says so, and its printf buffers lines.
-static int wasi_fdstat(swashm_Call *c)
-{
-    i32 t   = 0;
-    u8 *out = plugmem(c, c->slots[1], WASI_FDSTAT, &t);
-    i32 fd  = PLUGARG(c, 0);
-    if (!out) {
-        return t;
-    } else if (!wasistdio(fd)) {
-        return wasierr(c, WASI_EBADF);
-    } else if (swashm_charge(c, 16)) {
-        return SWASHM_OUTOFFUEL;
-    }
-    for (i32 i = 0; i < WASI_FDSTAT; i++) {
-        out[i] = 0;
-    }
-    out[0] = WASI_CHARDEV;
-    plugput64(out+8, (fd ? WASI_RIGHTWRITE : WASI_RIGHTREAD) | WASI_RIGHTPOLL);
-    c->slots[0] = 0;
-    return SWASHM_OK;
-}
-
-static int wasi_filestat(swashm_Call *c)
-{
-    i32 t   = 0;
-    u8 *out = plugmem(c, c->slots[1], WASI_FILESTAT, &t);
-    i32 fd  = PLUGARG(c, 0);
-    if (!out) {
-        return t;
-    } else if (!wasistdio(fd)) {
-        return wasierr(c, WASI_EBADF);
-    } else if (swashm_charge(c, 16)) {
-        return SWASHM_OUTOFFUEL;
-    }
-    for (i32 i = 0; i < WASI_FILESTAT; i++) {
-        out[i] = 0;
-    }
-    out[16] = WASI_CHARDEV;
-    c->slots[0] = 0;
-    return SWASHM_OK;
-}
-
-// Descriptor 0 is at its end.
-static int wasi_fdread(swashm_Call *c)
-{
-    i32 t   = 0;
-    u8 *out = plugmem(c, c->slots[3], 4, &t);
-    if (!out) {
-        return t;
-    } else if (PLUGARG(c, 0) != 0) {
-        return wasierr(c, WASI_EBADF);
-    } else if (swashm_charge(c, 16)) {
-        return SWASHM_OUTOFFUEL;
-    }
-    plugput32(out, 0);
-    c->slots[0] = 0;
-    return SWASHM_OK;
-}
-
 // A line written to descriptor 1 or 2, to the log at info or warn.
 static void plugstdioline(PlugSlot *s, i32 fd)
 {
@@ -3898,52 +4052,1451 @@ static void plugstdioflush(PlugSlot *s)
     }
 }
 
-static int wasi_fdwrite(swashm_Call *c)
+// WASI's files
+//
+// A plugin finds its folders open as it starts, each by a name, and its C
+// library or its runtime looks for the one whose name begins a path
+// (plugpreopen). The names give no rights: a call's folder and path make a
+// full path, which goes through plugpath, and on a worker through the check
+// of where it really is, as those of fs_* do (wasiat, wasireal). Only what
+// acts on a link itself, as removing and renaming do, is checked by the
+// folder that the link is in, not by where it leads.
+//
+// Each function that opens, reads or changes something waits for a job, as
+// the fs_* imports do, so that it gives ENOTSUP in a call that may not wait.
+// Those that only look at a number, with fd_close and fd_seek, but to the
+// end, don't wait.
+//
+// An open file is open on the platform until its number is closed or its
+// instance goes, or the last job on it is over (PlugFile.refs). A job whose
+// call was given up, as when a file system doesn't respond, still has it:
+// until that is back, others on the file give EBUSY.
+//
+// Reading. A read of less than PLUG_AHEAD asks for that much, and what
+// follows it is kept for the next, for as long as nothing is known to have
+// changed any file since: a job of any plugin's or a write for the agent
+// (PlugFs.writes), or anything while the plugin ran no call or waited for
+// something else (PlugSlot.epoch).
+
+// A folder's list, at the start of a region of its own, in its names' order.
+struct PlugName {
+    Str name;
+    u64 ino;
+    i32 type;  // WASI_DIR, WASI_FILE or WASI_LINK
+};
+
+struct PlugNames {
+    iz        len;
+    PlugName *v;
+};
+
+// The platform's error as WASI's, wrong for something of the wrong type.
+static i32 wasifileerr(i32 err, i32 wrong)
 {
-    PlugSlot *s  = (PlugSlot *)c->user;
-    i32       t  = 0;
-    i32       fd = PLUGARG(c, 0);
-    if (fd!=1 && fd!=2) {
-        return wasierr(c, WASI_EBADF);
+    switch (err) {
+    case FILE_OK:        return 0;
+    case FILE_ENOTFOUND: return WASI_ENOENT;
+    case FILE_EEXIST:    return WASI_EEXIST;
+    case FILE_ETYPE:     return wrong;
+    case FILE_EDENIED:   return WASI_EACCES;
+    case FILE_ENOTEMPTY: return WASI_ENOTEMPTY;
     }
-    u8 *out = plugmem(c, c->slots[3], 4, &t);
-    u8 *iov = out ? plugguestn(c, c->slots[1], c->slots[2], 8, &t) : 0;
-    if (t) {
-        return t;
+    return WASI_EIO;
+}
+
+// A wait's result, or an error of the ABI's, as WASI's. A job of WASI's own
+// has one of WASI's already.
+static i32 wasierrno(i32 r)
+{
+    switch (r) {
+    case PLUG_ENOTFOUND: return WASI_ENOENT;
+    case PLUG_EDENIED:   return WASI_EACCES;
+    case PLUG_ETIMEOUT:  return WASI_ETIMEDOUT;
+    case PLUG_ECANCELED: return WASI_ECANCELED;
+    case PLUG_EBADCALL:  return WASI_ENOTSUP;
     }
-    i32 n     = PLUGARG(c, 2);  // under 1<<28, its array in memory
-    i64 total = 0;
-    for (i32 i = 0; i < n; i++) {
-        u32 len = plugget32(iov + 8*i + 4);
-        if (!plugmem(c, plugget32(iov + 8*i), len, &t) && t) {
-            return t;
-        } else if (len > 0x7fffffff-total) {
-            n = i;  // a short write: the buffers before
+    return r<0 ? (i32)WASI_EIO : r;
+}
+
+// An absolute path as a plugin has it, whose names are between '/' and
+// which begins with one: "/x", and on Windows "/C:/x", or "/h/s/x" for a
+// share.
+static Str wasiname(Arena *a, Str path, b32 win)
+{
+    Str r = clone(a, path);
+    for (iz i = 0; win && i<r.len; i++) {
+        r[i] = r[i]=='\\' ? '/' : r[i];
+    }
+    return !win               ? r :
+           startswith(r, "//") ? cuthead(r, 1) :
+           isdrive(r)         ? concat(a, "/", r) :
+                                r;
+}
+
+// Where a job's path really is, within its folder's real path, else null
+// with why: the path a link leads to if it is followed, else its own. A
+// folder of the plugin's may itself be a link, as the user has it.
+static Str wasireal(FsCall *c, Arena *a, PlugFsJob *j, Str path, Str root, i32 *err)
+{
+    *err = WASI_ETIMEDOUT;
+    if (!fsat(c, path, 1)) {
+        return {};
+    }
+    b32 follow = j->follow || plugsame(path, root, j->win);
+    Str real   = follow ? realpathof(c->os, a, path, j->win)
+                        : plugrealname(c->os, a, path, j->win);
+    Str top    = realpathof(c->os, a, root, j->win);
+    if (!real.data || !top.data || !within(top, real, j->win)) {
+        *err = WASI_EACCES;
+        return {};
+    } else if (!fsat(c, real)) {
+        return {};
+    }
+    // What is removed or renamed is never a folder that was granted
+    b32 goes = j->op==PF_RMDIR || j->op==PF_UNLINK || j->op==PF_RENAME;
+    *err = goes && real.len==top.len ? WASI_EACCES : 0;
+    return *err ? Str{} : real;
+}
+
+static i32 wasidoopen(FsCall *c, PlugFsJob *j, Real at, Arena a)
+{
+    PlugFile *f     = j->file;
+    Stat      st    = os_lstat(c->os, a, at);
+    b32       fresh = j->how&OF_CREATE && j->how&OF_NEW;
+    if (st.type && fresh) {
+        return WASI_EEXIST;
+    } else if (st.type == STAT_LINK) {
+        return j->follow ? WASI_ENOENT : WASI_ELOOP;  // one to nothing
+    } else if (st.type == STAT_OTHER) {
+        return WASI_ENOTSUP;
+    } else if (st.type == STAT_DIR) {
+        f->dir = 1;
+        return j->how & (OF_WRITE|OF_CREATE) ? WASI_EISDIR : 0;
+    } else if (st.type==STAT_MISSING && !(j->how & OF_CREATE)) {
+        return WASI_ENOENT;
+    } else if (j->folder) {
+        return st.type ? WASI_ENOTDIR : WASI_EISDIR;
+    } else if (!(j->how & (OF_READ|OF_WRITE))) {
+        return WASI_EACCES;
+    }
+    FileOpen o = os_fileopen(c->os, a, at, j->how);
+    f->fd = o.fd;
+    return wasifileerr(o.err, WASI_ELOOP);  // a link has just come
+}
+
+static i32 wasidonames(FsCall *c, PlugFsJob *j, Real at, Arena a)
+{
+    Listing l = os_listlinks(c->os, &a, at, PLUG_LISTMAX, fsbeat, c);
+    if (!l.ok) {
+        i32 type = os_stat(c->os, a, at).type;
+        return type==STAT_MISSING ? WASI_ENOENT : type==STAT_DIR ? WASI_EACCES : WASI_ENOTDIR;
+    } else if (l.more) {
+        return WASI_EOVERFLOW;
+    }
+    if (j->how) {
+        pluglinks(c, at.path, l, a);
+    }
+    Dirent **ents = alloc<Dirent *>(&a, l.len + 1);
+    iz       n    = 0;
+    iz       size = sizeof(PlugNames) + l.len*(iz)sizeof(PlugName);
+    for (Dirent *d = l.head; d; d = d->next) {
+        ents[n++] = d;
+        size += d->name.len;
+    }
+    sort(ents, n, plugbyname, a);
+
+    Region *r = os_reserve(c->os, size + 4096);
+    if (!r || !os_commit(r, size)) {
+        if (r) os_release(c->os, r);
+        return WASI_ENOMEM;
+    }
+    PlugNames *names = (PlugNames *)r->base;
+    names->len = n;
+    names->v   = (PlugName *)(names + 1);
+    u8 *to     = (u8 *)(names->v + n);
+    u64 folder = hash(at.path);
+    for (iz i = 0; i < n; i++) {
+        Dirent   *d = ents[i];
+        PlugName *v = names->v + i;
+        copybytes(to, d->name.data, d->name.len);
+        v->name = {to, d->name.len};
+        v->ino  = (folder ^ hash(d->name)) | 1;  // 0 has wasi-libc look it up
+        v->type = d->isdir ? WASI_DIR : d->link ? WASI_LINK : WASI_FILE;
+        to += d->name.len;
+    }
+    j->names = r;
+    return 0;
+}
+
+static i32 wasidorename(FsCall *c, PlugFsJob *j, Str real, Arena a)
+{
+    i32 err  = 0;
+    Str to   = wasireal(c, &a, j, j->to, j->toroot, &err);
+    i32 type = os_lstat(c->os, a, Real{real, 0}).type;
+    if (err) {
+        return err;
+    } else if (!type) {
+        return WASI_ENOENT;
+    } else if (type!=STAT_DIR && j->folder) {
+        return WASI_ENOTDIR;
+    } else if (type==STAT_DIR && to.len>real.len && within(real, to, j->win)) {
+        return WASI_EINVAL;  // into itself
+    }
+    return wasifileerr(os_rename(c->os, a, Real{real, 0}, Real{to, 0}),
+                       type==STAT_DIR ? WASI_ENOTDIR : WASI_EISDIR);
+}
+
+// A job of WASI's on its worker. Returns 0, or its error.
+static i32 plugwasido(FsCall *c, PlugFsJob *j, Arena a)
+{
+    Os       *os = c->os;
+    PlugFile *f  = j->file;
+    if (j->op == PF_CLOSE) {
+        for (; f; f = f->next) {
+            if (fsat(c, f->path, 1)) {
+                os_fileclose(os, f->fd);
+                f->fd = -1;
+            }
+        }
+        return 0;
+    } else if (j->op<=PF_FSYNC && j->op!=PF_OPEN && !fsat(c, j->path, 1)) {
+        return WASI_ETIMEDOUT;
+    }
+
+    switch (j->op) {  // an open file, wherever it is by now
+    case PF_FREAD:
+        while (j->out.len < j->cap) {
+            iz want = j->cap - j->out.len;
+            want = want<(iz)FS_PIECE ? want : (iz)FS_PIECE;
+            iz got = os_fileread(os, f->fd, j->off+j->out.len, j->out.data+j->out.len, want);
+            if (got < 0) {
+                return WASI_EIO;
+            }
+            j->out.len += got;
+            if (got<want || fsgone(c)) {
+                break;
+            }
+            fsbeat(c);
+        }
+        return 0;
+    case PF_FWRITE:
+        if (!os_filewrite(os, f->fd, j->off, j->data) || (j->sync && !os_filesync(os, f->fd))) {
+            return WASI_EIO;
+        }
+        j->stat = os_filestat(os, f->fd);
+        return j->off<0 && !j->stat.type ? WASI_EIO : 0;
+    case PF_FSTAT:
+        j->stat = os_filestat(os, f->fd);
+        return j->stat.type ? 0 : WASI_EIO;
+    case PF_FSIZE:
+        return os_filesize(os, f->fd, j->off) ? 0 : WASI_EIO;
+    case PF_FGROW:
+        j->stat = os_filestat(os, f->fd);
+        if (!j->stat.type) {
+            return WASI_EIO;
+        }
+        return j->stat.size>=j->off || os_filesize(os, f->fd, j->off) ? 0 : WASI_EIO;
+    case PF_FSYNC:
+        return os_filesync(os, f->fd) ? 0 : WASI_EIO;
+    }
+
+    i32  err  = 0;
+    Str  real = wasireal(c, &a, j, j->path, j->root, &err);
+    Real at   = {real, 0};
+    if (err) {
+        return err;
+    }
+    switch (j->op) {
+    case PF_OPEN:   return wasidoopen(c, j, at, a);
+    case PF_NAMES:  return wasidonames(c, j, at, a);
+    case PF_RENAME: return wasidorename(c, j, real, a);
+
+    case PF_LSTAT:
+        j->stat = j->follow ? os_stat(os, a, at) : os_lstat(os, a, at);
+        if (!j->stat.id) {
+            j->stat.id = hash(real);
+        }
+        return !j->stat.type                       ? WASI_ENOENT :
+               j->folder && j->stat.type!=STAT_DIR ? WASI_ENOTDIR : 0;
+
+    case PF_NEWDIR:
+        if (os_lstat(os, a, at).type) {
+            return WASI_EEXIST;
+        } else if (os_stat(os, a, Real{plugparent(real, j->win), 0}).type != STAT_DIR) {
+            return WASI_ENOENT;
+        }
+        return os_mkdirs(os, a, at) ? 0 : WASI_EIO;
+
+    case PF_RMDIR:
+        return wasifileerr(os_rmdir(os, a, at), WASI_ENOTDIR);
+
+    case PF_UNLINK:
+        if (j->folder) {
+            i32 type = os_lstat(os, a, at).type;
+            return type==STAT_DIR ? WASI_EISDIR : type ? WASI_ENOTDIR : WASI_ENOENT;
+        }
+        return wasifileerr(os_unlink(os, a, at), WASI_EISDIR);
+
+    case PF_READLINK: {
+        Str to = j->folder ? Str{} : os_readlink(os, &a, at);
+        if (!to.data) {
+            return os_lstat(os, a, at).type ? WASI_EINVAL : WASI_ENOENT;
+        }
+        to = wasiname(&a, to, j->win);
+        j->out.len = to.len<j->cap ? to.len : j->cap;
+        copybytes(j->out.data, to.data, j->out.len);
+        return 0;
+    }
+    }
+    return WASI_EIO;
+}
+
+// One for a path, in a region of its own, or null if there isn't the
+// memory.
+static PlugFile *plugfilenew(Os *os, Str path, Str name)
+{
+    iz      head = (iz)sizeof(PlugFile) + path.len + name.len;
+    Region *r    = os_reserve(os, head + PLUG_AHEAD + 4096);
+    if (!r || !os_commit(r, head)) {
+        if (r) os_release(os, r);
+        return 0;
+    }
+    PlugFile *f = (PlugFile *)r->base;
+    u8       *b = (u8 *)(f + 1);
+    *f = {};
+    f->region = r;
+    f->refs   = 1;
+    f->fd     = -1;
+    copybytes(b, path.data, path.len);
+    f->path = {b, path.len};
+    b += path.len;
+    copybytes(b, name.data, name.len);
+    f->name  = {b, name.len};
+    f->ahead = b + name.len;
+    return f;
+}
+
+// Give one the lowest number free past the terminal's: it, or -1 if there
+// is none.
+static i32 plugfdnew(PlugInst *in, PlugFile *f)
+{
+    for (i32 fd = 3; fd < PLUG_FDS; fd++) {
+        if (!in->fds[fd]) {
+            in->fds[fd] = f;
+            return fd;
+        }
+    }
+    return -1;
+}
+
+// How many it has opened, of PLUG_FILES.
+static i32 plugfdcount(PlugInst *in)
+{
+    i32 n = 0;
+    for (i32 fd = 0; fd < PLUG_FDS; fd++) {
+        n += in->fds[fd] && !in->fds[fd]->name.len;
+    }
+    return n;
+}
+
+// A folder's rights: to write if it, or a folder in it, may be written.
+static void plugfolderrights(Plugin *p, PlugFile *f)
+{
+    b32 win   = HOST_WINDOWS;
+    b32 write = within(p->conf.datadir, f->path, win) || within(f->path, p->conf.datadir, win);
+    for (iz i = 0; i < p->conf.write.len; i++) {
+        Str w = p->conf.write[i];
+        write |= within(w, f->path, win) || within(f->path, w, win);
+    }
+    f->dir     = 1;
+    f->rights  = WASI_RIGHTSDIR | (write ? (u64)WASI_RIGHTSMAKE : 0);
+    f->inherit = f->rights | WASI_RIGHTREAD | WASI_RIGHTSOPEN |
+                 (write ? (u64)WASI_RIGHTSWRITE : 0);
+}
+
+// Have a folder open by a name, unless one by it is.
+static void plugfolderadd(PlugSlot *s, Str path, Str name)
+{
+    PlugInst *in = s->inst;
+    i32       n  = 0;
+    for (i32 fd = 3; fd < PLUG_FDS; fd++) {
+        PlugFile *f = in->fds[fd];
+        if (f && f->name.len) {
+            n++;
+            if (plugsame(f->name, name, HOST_WINDOWS)) {
+                return;
+            }
+        }
+    }
+    if (n == PLUG_FOLDERS) {
+        pluglogf(s->p, PLOG_HOST, "it has more folders than WASI's files reach: not ", path);
+        return;
+    }
+    PlugFile *f = plugfilenew(s->p->os, path, name);
+    if (f) {
+        plugfolderrights(s->p, f);
+        plugfdnew(in, f);
+    }
+}
+
+static b32 plugallgranted(Plugin *p)  // whether "/" itself is
+{
+    b32 r = 0;
+    for (iz i = 0; i < p->conf.read.len; i++) {
+        r |= p->conf.read[i] == "/";
+    }
+    for (iz i = 0; i < p->conf.write.len; i++) {
+        r |= p->conf.write[i] == "/";
+    }
+    return r;
+}
+
+// The folders an instance finds open, from 3 on: its own as "/", so that
+// relative paths are in it, and by its full path, as init has it, and those
+// granted by theirs. "/" granted has its name taken, so that each folder in
+// it is there by its own instead, once they are listed (wasi_prestat).
+static void plugpreopen(PlugSlot *s)
+{
+    Plugin   *p  = s->p;
+    PlugInst *in = s->inst;
+    Arena     a  = s->work;
+    in->folders = 1;
+    in->roots   = !plugallgranted(p);
+    if (p->conf.datadir.len) {
+        plugfolderadd(s, p->conf.datadir, "/");
+        plugfolderadd(s, p->conf.datadir, wasiname(&a, p->conf.datadir, HOST_WINDOWS));
+    }
+    for (iz i = 0; i < p->conf.write.len+p->conf.read.len; i++) {
+        Str path = i<p->conf.write.len ? p->conf.write[i] : p->conf.read[i-p->conf.write.len];
+        plugfolderadd(s, path, wasiname(&a, path, HOST_WINDOWS));
+    }
+}
+
+// What a number has open, or null: nothing, or the terminal.
+static PlugFile *plugfd(PlugSlot *s, i32 fd)
+{
+    PlugInst *in = s->inst;
+    if (!in->folders && s->p->fs) {
+        plugpreopen(s);
+    }
+    return fd>=0 && fd<PLUG_FDS ? in->fds[fd] : 0;
+}
+
+// A number has nothing open any more, or the terminal again.
+static void plugfdclose(PlugSlot *s, i32 fd)
+{
+    PlugFile *f = s->inst->fds[fd];
+    s->inst->fds[fd] = 0;
+    plugfilefree(s->p->fs, f);
+    plugfilesclose(s->p->fs);
+}
+
+// The instance's files go with it.
+static void plugfilesend(PlugSlot *s)
+{
+    PlugInst *in = s->inst;
+    if (!in || !in->folders) {
+        return;
+    }
+    for (i32 fd = 0; fd < PLUG_FDS; fd++) {
+        if (in->fds[fd]) {
+            plugfilefree(s->p->fs, in->fds[fd]);
+            in->fds[fd] = 0;
+        }
+    }
+    plugfilesclose(s->p->fs);
+}
+
+// A path that a function names by a folder's number and one within it, as
+// plugpath takes it, else err.
+struct WasiAt {
+    Str path;
+    Str root;
+    b32 folder;  // its end says that it is one: "x/", "x/." or "x/.."
+    i32 err;
+};
+
+static WasiAt wasiat(PlugSlot *s, Arena *a, i32 fd, Str rel, b32 write)
+{
+    b32       win = HOST_WINDOWS;
+    WasiAt    r   = {};
+    PlugFile *f   = plugfd(s, fd);
+    r.err = !f && !wasistdio(fd)                             ? WASI_EBADF :
+            !f || !f->dir                                    ? WASI_ENOTDIR :
+            !rel.len                                         ? WASI_ENOENT :
+            rel.len+f->path.len>=FS_PATHMAX                  ? WASI_ENAMETOOLONG :
+            issep(rel[0], win) || (win && isdrive(rel))      ? WASI_ENOTCAPABLE :
+            cut(rel, 0).ok                                   ? WASI_EINVAL :
+            plugpathbytes(rel)                               ? WASI_EILSEQ :
+            !fits(a, 8*(rel.len+f->path.len) + 4096)         ? WASI_ENOMEM : 0;
+    if (r.err) {
+        return r;
+    }
+    iz last = rel.len;
+    for (; last && !issep(rel[last-1], win); last--) {}
+    Str name = cuthead(rel, last);
+    r.folder = !name.len || name=="." || name=="..";
+
+    Str      full = join(a, f->path, rel);
+    PlugPath pp   = plugpath(s->p, a, full, write, win);
+    if (pp.err==PLUG_EDENIED && write && !plugpath(s->p, a, full, 0, win).err) {
+        r.err = WASI_EACCES;  // it may be read
+    } else if (pp.err) {
+        r.err = pp.err==PLUG_EDENIED ? WASI_ENOTCAPABLE :
+                pp.err==PLUG_ELIMIT  ? WASI_ENAMETOOLONG : WASI_EINVAL;
+    }
+    r.path = pp.path;
+    r.root = pp.root;
+    return r;
+}
+
+// Buffers in the guest's memory: the first n of an array, whose bytes add
+// up to len.
+struct WasiBufs {
+    u8 *v;
+    i32 n;
+    i64 len;
+};
+
+// Those of an array of n at ptr that add up to less than 2 GiB, each in
+// memory, else a trap.
+static WasiBufs wasibufs(swashm_Call *c, u64 ptr, u64 n, i32 *trap)
+{
+    WasiBufs r = {};
+    r.v = plugguestn(c, ptr, n, 8, trap);
+    r.n = *trap ? 0 : (i32)(u32)n;  // under 1<<28, its array in memory
+    for (i32 i = 0; i < r.n; i++) {
+        u32 len = plugget32(r.v + 8*i + 4);
+        plugmem(c, plugget32(r.v + 8*i), len, trap);
+        if (*trap || len>0x7fffffff-r.len) {
+            r.n = i;  // short: the buffers before
             break;
         }
-        total += len;
+        r.len += len;
     }
-    if (swashm_charge(c, 16 + total)) {
+    return r;
+}
+
+// Copy len bytes, as many as they hold at most, from data to the buffers,
+// or, out set, from them to data.
+static void wasicopy(swashm_Call *c, WasiBufs b, u8 *data, iz len, b32 out)
+{
+    i32 t = 0;
+    for (i32 i = 0; i<b.n && len; i++) {
+        iz  n   = plugget32(b.v + 8*i + 4);
+        u8 *mem = plugmem(c, plugget32(b.v + 8*i), (u64)n, &t);
+        n = n<len ? n : len;
+        copybytes(out ? data : mem, out ? mem : data, n);
+        data += n;
+        len  -= n;
+    }
+}
+
+// What a function asks of a worker.
+struct WasiAsk {
+    i32       op;
+    PlugFile *file;    // an open one, or a folder,
+    WasiAt    at;      // or a path: a folder's own without an error
+    WasiAt    to;
+    b32       follow;
+    WasiBufs  bufs;    // to be written, their first len bytes
+    iz        len;
+    iz        cap;     // the room for its answer
+    i64       off;
+    i32       how;
+    b32       sync;
+};
+
+// Ask it, and wait. Returns what the import returns: SWASHM_YIELDED, or
+// SWASHM_OK with an error for its result.
+static int wasiask(swashm_Call *c, WasiAsk *q)
+{
+    PlugSlot *s   = (PlugSlot *)c->user;
+    PlugFs   *fs  = s->p->fs;
+    i32       err = wasierrno(plugnowait(s));
+    PlugFile *f   = q->file;
+    err = err          ? err :
+          !fs          ? WASI_EIO :
+          f && f->busy ? WASI_EBUSY :  // with a job that was given up
+                         0;
+    if (!err && q->op==PF_OPEN) {
+        f   = plugfilenew(s->p->os, q->at.path, {});
+        err = f ? 0 : WASI_ENOMEM;
+    }
+    FsPut put = {};
+    if (!err) {
+        put = plugfsput(fs, q->op, q->at.path.len ? q->at.path : f->path, q->at.root,
+                        {0, q->len}, q->cap, q->to.path, q->to.root);
+        err = put.own ? 0 : WASI_ENOMEM;
+        if (err && q->op==PF_OPEN) {
+            plugfilefree(fs, f);
+        }
+    }
+    if (err) {
+        c->slots[0] = (u32)err;
+        return SWASHM_OK;
+    }
+    PlugFsJob *j = (PlugFsJob *)put.ctx;
+    wasicopy(c, q->bufs, j->data.data, q->len, 1);
+    j->off    = q->off;
+    j->how    = q->how;
+    j->sync   = q->sync;
+    j->folder = q->at.folder;
+    j->follow = q->follow;
+    j->writes = fs->writes;
+    j->epoch  = s->epoch;
+    j->file   = f;
+    if (f) {
+        f->busy  = 1;
+        f->refs += q->op != PF_OPEN;
+    }
+    err = wasierrno(plugfswait(s, &put, {}));
+    if (err) {
+        c->slots[0] = (u32)err;
+        return SWASHM_OK;
+    }
+    return SWASHM_YIELDED;  // its arguments stay, to be called with again
+}
+
+// An import called again: its error, and its job, null where that was given
+// up. wasiend ends its wait.
+static i32 wasiback(PlugSlot *s, PlugFsJob **j)
+{
+    Region *r = s->wait.region;
+    *j = r ? (PlugFsJob *)r->base : 0;
+    return wasierrno(s->wait.result);
+}
+
+static int wasiend(swashm_Call *c, i32 err)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    plugwaitfree(s);
+    s->wait     = {};
+    c->slots[0] = (u32)err;
+    return SWASHM_OK;
+}
+
+// The same, of one whose job has nothing for it but that.
+static int wasiover(swashm_Call *c)
+{
+    PlugFsJob *j = 0;
+    if (swashm_charge(c, 16)) {
         return SWASHM_OUTOFFUEL;
     }
-    for (i32 i = 0; i < n; i++) {
-        u32 len = plugget32(iov + 8*i + 4);
-        plugstdio(s, fd, plugmem(c, plugget32(iov + 8*i), len, &t), len);
+    return wasiend(c, wasiback((PlugSlot *)c->user, &j));
+}
+
+// A function on a number that has no file: the terminal's lack it.
+static int wasinofile(swashm_Call *c, i32 fd)
+{
+    return wasierr(c, wasistdio(fd) ? WASI_ENOSYS : WASI_EBADF);
+}
+
+// The folders found open: a number's name's length, and its name. Those of
+// "/" are listed once the others have been asked for. A C library asks for
+// each from 3 on, until one gives EBADF, and gives up at any other error: so
+// that is what one gives where it can't be told.
+static int wasi_prestat(swashm_Call *c)
+{
+    PlugSlot *s   = (PlugSlot *)c->user;
+    PlugInst *in  = s->inst;
+    i32       t   = 0;
+    i32       fd  = PLUGARG(c, 0);
+    u8       *out = plugmem(c, c->slots[1], WASI_PRESTAT, &t);
+    if (!out) {
+        return t;
+    } else if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
     }
-    plugput32(out, (u32)total);
+    PlugFile *f = plugfd(s, fd);
+    if (s->wait.kind) {
+        PlugFsJob *j   = 0;
+        i32        err = wasiback(s, &j);
+        PlugNames *l   = !err && j ? (PlugNames *)j->names->base : 0;
+        for (iz i = 0; l && i<l->len; i++) {
+            Arena a = s->work;
+            if (l->v[i].type == WASI_DIR) {
+                Str path = concat(&a, "/", l->v[i].name);
+                plugfolderadd(s, path, path);
+            }
+        }
+        in->roots = 1;
+        wasiend(c, 0);
+        f = plugfd(s, fd);
+    } else if (!f && fd>=3 && in->folders && !in->roots) {
+        WasiAsk q = {};
+        q.op      = PF_NAMES;
+        q.at.path = "/";
+        q.at.root = "/";
+        q.how     = 1;  // links to folders are folders
+        if (wasiask(c, &q) == SWASHM_YIELDED) {
+            return SWASHM_YIELDED;
+        }
+    }
+    if (!f || !f->name.len) {
+        c->slots[0] = WASI_EBADF;
+        return SWASHM_OK;
+    }
+    plugput64(out, 0);  // a folder
+    plugput32(out+4, (u32)f->name.len);
     c->slots[0] = 0;
     return SWASHM_OK;
 }
 
+static int wasi_prestatname(swashm_Call *c)
+{
+    PlugSlot *s   = (PlugSlot *)c->user;
+    i32       t   = 0;
+    u8       *out = plugmem(c, c->slots[1], c->slots[2], &t);
+    if (!out) {
+        return t;
+    }
+    PlugFile *f = plugfd(s, PLUGARG(c, 0));
+    if (!f || !f->name.len) {
+        return wasierr(c, WASI_EBADF);
+    } else if (PLUGARG(c, 2) < f->name.len) {
+        return wasierr(c, WASI_ENAMETOOLONG);
+    } else if (swashm_charge(c, 16 + f->name.len/16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    copybytes(out, f->name.data, f->name.len);
+    c->slots[0] = 0;
+    return SWASHM_OK;
+}
+
+// Rights to write are as good as a promise here: asked for where nothing may
+// be written, the file isn't opened. Nor is one there that is to be neither
+// read nor written, which is what wasi-libc makes of O_WRONLY in a folder
+// without those rights.
+static int wasi_pathopen(swashm_Call *c)
+{
+    PlugSlot *s    = (PlugSlot *)c->user;
+    i32       t    = 0;
+    u8       *path = plugmem(c, c->slots[2], c->slots[3], &t);
+    u8       *out  = path ? plugmem(c, c->slots[8], 4, &t) : 0;
+    if (!out) {
+        return t;
+    } else if (swashm_charge(c, 64 + PLUGARG(c, 3)/16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    i32 oflags = PLUGARG(c, 4);
+    u64 rights = c->slots[5];
+    i32 flags  = PLUGARG(c, 7);
+    if (s->wait.kind) {
+        PlugFsJob *j   = 0;
+        i32        err = wasiback(s, &j);
+        i32        fd  = err ? -1 : plugfdnew(s->inst, j->file);
+        if (fd >= 0) {
+            PlugFile *f = j->file;
+            f->refs++;
+            f->flags  = flags;
+            f->rights = rights & (WASI_RIGHTREAD | WASI_RIGHTSOPEN |
+                                  (j->how&OF_WRITE ? (u64)WASI_RIGHTSWRITE : 0));
+            if (f->dir) {
+                plugfolderrights(s->p, f);
+            }
+            plugput32(out, (u32)fd);
+        }
+        return wasiend(c, err);
+    }
+
+    Arena   a      = s->work;
+    WasiAsk q      = {};
+    b32     folder = oflags & WASI_DIRECTORY;
+    b32     makes  = oflags & (WASI_CREAT|WASI_TRUNC);
+    b32     writes = !folder && rights & (WASI_RIGHTSWRITE & ~(u64)1);  // not to sync alone
+    Str     rel    = {path, PLUGARG(c, 3)};
+    q.op     = PF_OPEN;
+    q.at     = wasiat(s, &a, PLUGARG(c, 0), rel, writes||makes);
+    q.follow = PLUGARG(c, 1)&WASI_FOLLOW || q.at.folder;
+    i32 err  = q.at.err;
+    if (!err && (oflags&~15 || flags&~WASI_FLAGS || (folder && makes))) {
+        err = WASI_EINVAL;
+    } else if (!err && plugfdcount(s->inst)>=PLUG_FILES) {
+        err = WASI_EMFILE;
+    }
+    if (err) {
+        c->slots[0] = (u32)err;
+        return SWASHM_OK;
+    }
+    b32 other = !(rights & WASI_RIGHTREAD) && !writes && !makes;
+    b32 reads = !other || !plugpath(s->p, &a, q.at.path, 1, HOST_WINDOWS).err;
+    q.at.folder |= folder;
+    q.how |= reads                 ? OF_READ : 0;
+    q.how |= writes || makes       ? OF_WRITE : 0;
+    q.how |= oflags&WASI_CREAT     ? OF_CREATE : 0;
+    q.how |= oflags&WASI_EXCL      ? OF_NEW : 0;
+    q.how |= oflags&WASI_TRUNC     ? OF_TRUNC : 0;
+    return wasiask(c, &q);
+}
+
+// Functions that change what a path names, all alike.
+static int wasipathop(swashm_Call *c, i32 op)
+{
+    PlugSlot *s    = (PlugSlot *)c->user;
+    i32       t    = 0;
+    u8       *path = plugmem(c, c->slots[1], c->slots[2], &t);
+    if (t) {
+        return t;
+    } else if (s->wait.kind) {
+        return wasiover(c);
+    } else if (swashm_charge(c, 64 + PLUGARG(c, 2)/16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    Arena   a = s->work;
+    WasiAsk q = {};
+    q.op = op;
+    q.at = wasiat(s, &a, PLUGARG(c, 0), {path, PLUGARG(c, 2)}, 1);
+    if (!q.at.err && op!=PF_NEWDIR && plugisroot(s->p, q.at.path, HOST_WINDOWS)) {
+        q.at.err = WASI_EACCES;
+    }
+    if (q.at.err) {
+        c->slots[0] = (u32)q.at.err;
+        return SWASHM_OK;
+    }
+    return wasiask(c, &q);
+}
+
+static int wasi_mkdir(swashm_Call *c)  { return wasipathop(c, PF_NEWDIR); }
+static int wasi_rmdir(swashm_Call *c)  { return wasipathop(c, PF_RMDIR); }
+static int wasi_unlink(swashm_Call *c) { return wasipathop(c, PF_UNLINK); }
+
+static int wasi_rename(swashm_Call *c)
+{
+    PlugSlot *s    = (PlugSlot *)c->user;
+    i32       t    = 0;
+    u8       *from = plugmem(c, c->slots[1], c->slots[2], &t);
+    u8       *to   = t ? 0 : plugmem(c, c->slots[4], c->slots[5], &t);
+    if (t) {
+        return t;
+    } else if (s->wait.kind) {
+        return wasiover(c);
+    } else if (swashm_charge(c, 64 + ((i64)PLUGARG(c, 2) + PLUGARG(c, 5))/16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    b32     win = HOST_WINDOWS;
+    Arena   a   = s->work;
+    WasiAsk q   = {};
+    q.op = PF_RENAME;
+    q.at = wasiat(s, &a, PLUGARG(c, 0), {from, PLUGARG(c, 2)}, 1);
+    q.to = wasiat(s, &a, PLUGARG(c, 3), {to, PLUGARG(c, 5)}, 1);
+    i32 err = q.at.err ? q.at.err : q.to.err;
+    if (!err && (plugisroot(s->p, q.at.path, win) || plugisroot(s->p, q.to.path, win))) {
+        err = WASI_EACCES;
+    }
+    if (err) {
+        c->slots[0] = (u32)err;
+        return SWASHM_OK;
+    }
+    q.at.folder |= q.to.folder;
+    return wasiask(c, &q);
+}
+
+static int wasi_readlink(swashm_Call *c)
+{
+    PlugSlot *s    = (PlugSlot *)c->user;
+    i32       t    = 0;
+    u8       *path = plugmem(c, c->slots[1], c->slots[2], &t);
+    u8       *buf  = t ? 0 : plugmem(c, c->slots[3], c->slots[4], &t);
+    u8       *used = t ? 0 : plugmem(c, c->slots[5], 4, &t);
+    if (t) {
+        return t;
+    } else if (swashm_charge(c, 64 + PLUGARG(c, 2)/16 + s->wait.out.len/16)) {
+        return SWASHM_OUTOFFUEL;
+    } else if (s->wait.kind) {
+        PlugFsJob *j   = 0;
+        i32        err = wasiback(s, &j);
+        if (!err) {
+            copybytes(buf, j->out.data, j->out.len);
+            plugput32(used, (u32)j->out.len);
+        }
+        return wasiend(c, err);
+    }
+    Arena   a = s->work;
+    WasiAsk q = {};
+    q.op  = PF_READLINK;
+    q.at  = wasiat(s, &a, PLUGARG(c, 0), {path, PLUGARG(c, 2)}, 0);
+    q.cap = PLUGARG(c, 4)<FS_PATHMAX ? PLUGARG(c, 4) : (i32)FS_PATHMAX;
+    if (q.at.err) {
+        c->slots[0] = (u32)q.at.err;
+        return SWASHM_OK;
+    }
+    return wasiask(c, &q);
+}
+
+// What isn't provided, once its number is known to be open: links, and
+// times set. A folder's number is at argument 0, but for path_symlink.
+static int wasinotsup(swashm_Call *c, i32 fd)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    return wasierr(c, plugfd(s, fd) || wasistdio(fd) ? WASI_ENOTSUP : WASI_EBADF);
+}
+
+static int wasi_notsup(swashm_Call *c)  { return wasinotsup(c, PLUGARG(c, 0)); }
+static int wasi_symlink(swashm_Call *c) { return wasinotsup(c, PLUGARG(c, 2)); }
+
+static int wasi_fdnotsup(swashm_Call *c)
+{
+    i32 fd = PLUGARG(c, 0);
+    return plugfd((PlugSlot *)c->user, fd) ? wasierr(c, WASI_ENOTSUP) : wasinofile(c, fd);
+}
+
+// What a file or a path is, as a filestat. A link counts as one name, and
+// it was last read when it was last written, as far as is known.
+static void wasiputstat(u8 *d, Stat st)
+{
+    for (i32 i = 0; i < WASI_FILESTAT; i++) {
+        d[i] = 0;
+    }
+    plugput64(d+8, (i64)st.id);
+    d[16] = (u8)(st.type==STAT_DIR  ? WASI_DIR :
+                 st.type==STAT_FILE ? WASI_FILE :
+                 st.type==STAT_LINK ? WASI_LINK : 0);
+    plugput64(d+24, 1);
+    plugput64(d+32, st.type==STAT_DIR ? 0 : st.size);
+    plugput64(d+40, st.mtime * 1000000);
+    plugput64(d+48, st.mtime * 1000000);
+    plugput64(d+56, (st.ctime ? st.ctime : st.mtime) * 1000000);
+}
+
+// A folder that is open, as a path to be looked up.
+static WasiAt wasifolder(PlugSlot *s, Arena *a, PlugFile *f)
+{
+    WasiAt   r  = {};
+    PlugPath pp = plugpath(s->p, a, f->path, 0, HOST_WINDOWS);
+    r.path   = pp.path;
+    r.root   = pp.root;
+    r.err    = pp.err ? WASI_EACCES : 0;
+    r.folder = 1;
+    return r;
+}
+
+static int wasiputstats(swashm_Call *c, u8 *out)
+{
+    PlugFsJob *j   = 0;
+    i32        err = wasiback((PlugSlot *)c->user, &j);
+    if (!err) {
+        wasiputstat(out, j->stat);
+    }
+    return wasiend(c, err);
+}
+
+static int wasi_filestat(swashm_Call *c)
+{
+    PlugSlot *s   = (PlugSlot *)c->user;
+    i32       t   = 0;
+    u8       *out = plugmem(c, c->slots[1], WASI_FILESTAT, &t);
+    i32       fd  = PLUGARG(c, 0);
+    if (!out) {
+        return t;
+    }
+    PlugFile *f = plugfd(s, fd);
+    if (!f && !wasistdio(fd)) {
+        return wasierr(c, WASI_EBADF);
+    } else if (swashm_charge(c, f ? 64 : 16)) {
+        return SWASHM_OUTOFFUEL;
+    } else if (!f) {
+        for (i32 i = 0; i < WASI_FILESTAT; i++) {
+            out[i] = 0;
+        }
+        out[16] = WASI_CHARDEV;
+        c->slots[0] = 0;
+        return SWASHM_OK;
+    } else if (s->wait.kind) {
+        return wasiputstats(c, out);
+    }
+    Arena   a = s->work;
+    WasiAsk q = {};
+    q.op     = f->dir ? PF_LSTAT : PF_FSTAT;
+    q.at     = f->dir ? wasifolder(s, &a, f) : WasiAt{};
+    q.file   = f;
+    q.follow = 1;
+    if (q.at.err) {
+        c->slots[0] = (u32)q.at.err;
+        return SWASHM_OK;
+    }
+    return wasiask(c, &q);
+}
+
+static int wasi_pathstat(swashm_Call *c)
+{
+    PlugSlot *s    = (PlugSlot *)c->user;
+    i32       t    = 0;
+    u8       *path = plugmem(c, c->slots[2], c->slots[3], &t);
+    u8       *out  = t ? 0 : plugmem(c, c->slots[4], WASI_FILESTAT, &t);
+    if (t) {
+        return t;
+    } else if (swashm_charge(c, 64 + PLUGARG(c, 3)/16)) {
+        return SWASHM_OUTOFFUEL;
+    } else if (s->wait.kind) {
+        return wasiputstats(c, out);
+    }
+    Arena   a = s->work;
+    WasiAsk q = {};
+    q.op     = PF_LSTAT;
+    q.at     = wasiat(s, &a, PLUGARG(c, 0), {path, PLUGARG(c, 3)}, 0);
+    q.follow = PLUGARG(c, 1)&WASI_FOLLOW || q.at.folder;
+    if (q.at.err) {
+        c->slots[0] = (u32)q.at.err;
+        return SWASHM_OK;
+    }
+    return wasiask(c, &q);
+}
+
+// Descriptors 0-2 are a terminal's, which can't seek or tell, so that
+// wasi-libc's isatty says so, and its printf buffers lines.
+static int wasi_fdstat(swashm_Call *c)
+{
+    i32 t   = 0;
+    u8 *out = plugmem(c, c->slots[1], WASI_FDSTAT, &t);
+    i32 fd  = PLUGARG(c, 0);
+    if (!out) {
+        return t;
+    }
+    PlugFile *f = plugfd((PlugSlot *)c->user, fd);
+    if (!f && !wasistdio(fd)) {
+        return wasierr(c, WASI_EBADF);
+    } else if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    for (i32 i = 0; i < WASI_FDSTAT; i++) {
+        out[i] = 0;
+    }
+    if (f) {
+        out[0] = f->dir ? WASI_DIR : WASI_FILE;
+        out[2] = (u8)f->flags;
+        plugput64(out+8, (i64)f->rights);
+        plugput64(out+16, (i64)f->inherit);
+    } else {
+        out[0] = WASI_CHARDEV;
+        plugput64(out+8, (fd ? WASI_RIGHTWRITE : WASI_RIGHTREAD) | WASI_RIGHTPOLL);
+    }
+    c->slots[0] = 0;
+    return SWASHM_OK;
+}
+
+static int wasi_setflags(swashm_Call *c)
+{
+    i32       fd    = PLUGARG(c, 0);
+    i32       flags = PLUGARG(c, 1);
+    PlugFile *f     = plugfd((PlugSlot *)c->user, fd);
+    if (!f) {
+        return wasinofile(c, fd);
+    } else if (flags & ~WASI_FLAGS) {
+        return wasierr(c, WASI_EINVAL);
+    }
+    int r = wasierr(c, 0);
+    f->flags = r==SWASHM_OK ? flags : f->flags;
+    return r;
+}
+
+// The terminal stays open, and what was opened in its place gives it back.
+static int wasi_fdclose(swashm_Call *c)
+{
+    PlugSlot *s  = (PlugSlot *)c->user;
+    i32       fd = PLUGARG(c, 0);
+    PlugFile *f  = plugfd(s, fd);
+    int       r  = wasierr(c, f || wasistdio(fd) ? 0 : WASI_EBADF);
+    if (f && r==SWASHM_OK) {
+        plugfdclose(s, fd);
+    }
+    return r;
+}
+
+// One number's file for another, whose own is closed: as wasi-libc's
+// freopen and dup2 have it. The terminal's can't be had by another number.
+static int wasi_renumber(swashm_Call *c)
+{
+    PlugSlot *s    = (PlugSlot *)c->user;
+    i32       from = PLUGARG(c, 0);
+    i32       to   = PLUGARG(c, 1);
+    PlugFile *f    = plugfd(s, from);
+    PlugFile *old  = plugfd(s, to);
+    i32       err  = (!f && !wasistdio(from)) || (!old && !wasistdio(to)) ? WASI_EBADF :
+                     !f                                                  ? WASI_ENOTSUP : 0;
+    int       r    = wasierr(c, err);
+    if (!err && from!=to && r==SWASHM_OK) {
+        if (old) {
+            plugfdclose(s, to);
+        }
+        s->inst->fds[to]   = f;
+        s->inst->fds[from] = 0;
+    }
+    return r;
+}
+
+// To the end waits, as the file may have grown.
+static int wasi_fdseek(swashm_Call *c)
+{
+    enum { SET, CUR, END };
+    PlugSlot *s   = (PlugSlot *)c->user;
+    i32       t   = 0;
+    i32       fd  = PLUGARG(c, 0);
+    i64       off = (i64)c->slots[1];
+    i32       how = PLUGARG(c, 2);
+    PlugFile *f   = plugfd(s, fd);
+    if (!f) {
+        return wasierr(c, wasistdio(fd) ? WASI_ESPIPE : WASI_EBADF);
+    }
+    u8 *out = plugmem(c, c->slots[3], 8, &t);
+    if (!out) {
+        return t;
+    } else if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    i64 base = how==CUR ? f->pos : 0;
+    i32 err  = f->dir ? WASI_EBADF : how<SET || how>END ? WASI_EINVAL : 0;
+    if (s->wait.kind) {
+        PlugFsJob *j = 0;
+        err  = wasiback(s, &j);
+        base = err ? 0 : j->stat.size;
+        wasiend(c, err);
+    } else if (!err && how==END) {
+        WasiAsk q = {};
+        q.op   = PF_FSTAT;
+        q.file = f;
+        return wasiask(c, &q);
+    }
+    i64 most = (i64)((u64)-1 >> 1) - base;  // neither is negative
+    err = err          ? err :
+          off > most   ? WASI_EOVERFLOW :
+          base+off < 0 ? WASI_EINVAL : 0;
+    if (!err) {
+        f->pos = base + off;
+        plugput64(out, f->pos);
+    }
+    c->slots[0] = (u32)err;
+    return SWASHM_OK;
+}
+
+static int wasi_fdtell(swashm_Call *c)
+{
+    i32       t  = 0;
+    i32       fd = PLUGARG(c, 0);
+    PlugFile *f  = plugfd((PlugSlot *)c->user, fd);
+    if (!f || f->dir) {
+        return wasierr(c, !f && wasistdio(fd) ? WASI_ESPIPE : WASI_EBADF);
+    }
+    u8 *out = plugmem(c, c->slots[1], 8, &t);
+    if (!out) {
+        return t;
+    } else if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    plugput64(out, f->pos);
+    c->slots[0] = 0;
+    return SWASHM_OK;
+}
+
+// What is kept of a file for want bytes at off: all of them, or those left
+// to its end, else null. At its end it is asked again, as it may grow.
+static Str wasiahead(PlugSlot *s, PlugFile *f, i64 off, iz want)
+{
+    i64 at = off - f->aheadat;
+    if (f->writes!=s->p->fs->writes || f->epoch!=s->epoch || at<0 || at>=f->aheadlen) {
+        return {};
+    }
+    Str r = {f->ahead + at, f->aheadlen - (iz)at};
+    return r.len>=want ? takehead(r, want) : f->aheadend ? r : Str{};
+}
+
+// fd_read, and fd_pread, which has its offset, and leaves the file's alone.
+static int wasiread(swashm_Call *c, b32 at)
+{
+    PlugSlot *s    = (PlugSlot *)c->user;
+    i32       t    = 0;
+    i32       fd   = PLUGARG(c, 0);
+    PlugFile *f    = plugfd(s, fd);
+    u8       *got  = plugmem(c, c->slots[at ? 4 : 3], 4, &t);
+    if (!got) {
+        return t;
+    } else if (!f && at) {
+        return wasinofile(c, fd);
+    } else if (!f && fd) {
+        return wasierr(c, WASI_EBADF);
+    } else if (!f) {  // the terminal, which is at its end
+        if (swashm_charge(c, 16)) {
+            return SWASHM_OUTOFFUEL;
+        }
+        plugput32(got, 0);
+        c->slots[0] = 0;
+        return SWASHM_OK;
+    }
+    WasiBufs b = wasibufs(c, c->slots[1], c->slots[2], &t);
+    if (t) {
+        return t;
+    }
+    i64 off  = at ? (i64)c->slots[3] : f->pos;
+    iz  want = (iz)(b.len<PLUG_FSMAX ? b.len : (i64)PLUG_FSMAX);
+    Str data = {};
+    i32 err  = 0;
+    if (s->wait.kind) {
+        if (swashm_charge(c, 16 + s->wait.out.len/16)) {
+            return SWASHM_OUTOFFUEL;
+        }
+        PlugFsJob *j = 0;
+        err = wasiback(s, &j);
+        if (!err) {
+            data = j->out;
+            iz end = (byte *)f->ahead - f->region->base + PLUG_AHEAD;
+            if (j->cap<=PLUG_AHEAD && os_commit(f->region, end)) {
+                copybytes(f->ahead, data.data, data.len);
+                f->aheadlen = data.len;
+                f->aheadat  = j->off;
+                f->aheadend = data.len < j->cap;
+                f->writes   = j->writes;
+                f->epoch    = j->epoch;
+            }
+            data = data.len>want ? takehead(data, want) : data;
+            wasicopy(c, b, data.data, data.len, 0);
+        }
+        wasiend(c, err);
+    } else {
+        if (swashm_charge(c, 16 + b.n + want/16)) {
+            return SWASHM_OUTOFFUEL;
+        }
+        err  = f->dir                        ? WASI_EISDIR :
+               !(f->rights & WASI_RIGHTREAD) ? WASI_EBADF :
+               off < 0                       ? WASI_EINVAL : 0;
+        data = !err && want ? wasiahead(s, f, off, want) : Str{};
+        if (!err && want && !data.len) {
+            WasiAsk q = {};
+            q.op   = PF_FREAD;
+            q.file = f;
+            q.off  = off;
+            q.cap  = want<PLUG_AHEAD ? (iz)PLUG_AHEAD : want;
+            return wasiask(c, &q);
+        }
+        wasicopy(c, b, data.data, data.len, 0);
+    }
+    if (!err) {
+        f->pos = at ? f->pos : off+data.len;
+        plugput32(got, (u32)data.len);
+    }
+    c->slots[0] = (u32)err;
+    return SWASHM_OK;
+}
+
+static int wasi_fdread(swashm_Call *c)  { return wasiread(c, 0); }
+static int wasi_fdpread(swashm_Call *c) { return wasiread(c, 1); }
+
+// To the terminal: descriptor 1 or 2.
+static int wasiwritelog(swashm_Call *c, i32 fd, WasiBufs b, u8 *put)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    i32       t = 0;
+    if (swashm_charge(c, 16 + b.len)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    for (i32 i = 0; i < b.n; i++) {
+        u32 len = plugget32(b.v + 8*i + 4);
+        plugstdio(s, fd, plugmem(c, plugget32(b.v + 8*i), len, &t), len);
+    }
+    plugput32(put, (u32)b.len);
+    c->slots[0] = 0;
+    return SWASHM_OK;
+}
+
+// fd_write, and fd_pwrite, which has its offset, and leaves the file's
+// alone. A write is all done or fails, but past PLUG_FSMAX it is short.
+static int wasiwrite(swashm_Call *c, b32 at)
+{
+    PlugSlot *s   = (PlugSlot *)c->user;
+    i32       t   = 0;
+    i32       fd  = PLUGARG(c, 0);
+    PlugFile *f   = plugfd(s, fd);
+    if (!f && (at || (fd!=1 && fd!=2))) {
+        return at ? wasinofile(c, fd) : wasierr(c, WASI_EBADF);
+    }
+    u8      *put = plugmem(c, c->slots[at ? 4 : 3], 4, &t);
+    WasiBufs b   = put ? wasibufs(c, c->slots[1], c->slots[2], &t) : WasiBufs{};
+    if (!put || t) {
+        return t;
+    } else if (!f) {
+        return wasiwritelog(c, fd, b, put);
+    }
+    b32 append = !at && f->flags&WASI_APPEND;
+    i64 off    = at ? (i64)c->slots[3] : f->pos;
+    iz  len    = (iz)(b.len<PLUG_FSMAX ? b.len : (i64)PLUG_FSMAX);
+    if (s->wait.kind) {
+        if (swashm_charge(c, 16)) {
+            return SWASHM_OUTOFFUEL;
+        }
+        PlugFsJob *j   = 0;
+        i32        err = wasiback(s, &j);
+        if (!err) {
+            f->pos = at ? f->pos : append ? j->stat.size : off+len;
+            plugput32(put, (u32)len);
+        }
+        return wasiend(c, err);
+    } else if (swashm_charge(c, 16 + b.n + len/16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    i32 err = f->dir || !(f->rights & WASI_RIGHTWRITE)   ? WASI_EBADF :
+              off < 0                                    ? WASI_EINVAL :
+              off > (i64)((u64)-1 >> 1) - len && !append ? WASI_EFBIG : 0;
+    if (err || !len) {
+        if (!err) {
+            plugput32(put, 0);
+        }
+        c->slots[0] = (u32)err;
+        return SWASHM_OK;
+    }
+    WasiAsk q = {};
+    q.op   = PF_FWRITE;
+    q.file = f;
+    q.off  = append ? -1 : off;
+    q.bufs = b;
+    q.len  = len;
+    q.sync = !!(f->flags & (WASI_DSYNC|WASI_SYNC));
+    return wasiask(c, &q);
+}
+
+static int wasi_fdwrite(swashm_Call *c)  { return wasiwrite(c, 0); }
+static int wasi_fdpwrite(swashm_Call *c) { return wasiwrite(c, 1); }
+
+// A folder's entries, as they were when it was asked for the first: each
+// says where the next is, the last one that fits cut at the buffer's end,
+// so that a full buffer says that there are more. "." and ".." aren't
+// among them.
+static int wasi_readdir(swashm_Call *c)
+{
+    PlugSlot *s    = (PlugSlot *)c->user;
+    i32       t    = 0;
+    i32       fd   = PLUGARG(c, 0);
+    PlugFile *f    = plugfd(s, fd);
+    u8       *buf  = plugmem(c, c->slots[1], c->slots[2], &t);
+    u8       *used = t ? 0 : plugmem(c, c->slots[4], 4, &t);
+    iz        cap  = PLUGARG(c, 2);
+    u64       from = c->slots[3];
+    if (t) {
+        return t;
+    } else if (!f) {
+        return wasinofile(c, fd);
+    } else if (!f->dir) {
+        return wasierr(c, WASI_ENOTDIR);
+    } else if (swashm_charge(c, 64 + cap/16)) {
+        return SWASHM_OUTOFFUEL;
+    } else if (s->wait.kind) {
+        PlugFsJob *j   = 0;
+        i32        err = wasiback(s, &j);
+        if (!err) {
+            if (f->names) {
+                os_release(s->p->os, f->names);
+            }
+            f->names = j->names;
+            j->names = 0;
+        }
+        wasiend(c, err);
+        if (err) {
+            return SWASHM_OK;
+        }
+    } else if (!from || !f->names) {
+        Arena   a = s->work;
+        WasiAsk q = {};
+        q.op     = PF_NAMES;
+        q.at     = wasifolder(s, &a, f);
+        q.file   = f;
+        q.follow = 1;
+        if (q.at.err) {
+            c->slots[0] = (u32)q.at.err;
+            return SWASHM_OK;
+        }
+        return wasiask(c, &q);
+    }
+
+    PlugNames *l = (PlugNames *)f->names->base;
+    iz         n = 0;
+    for (iz i = from<(u64)l->len ? (iz)from : l->len; i<l->len && n<cap; i++) {
+        PlugName *v = l->v + i;
+        u8        head[WASI_DIRENT] = {};
+        plugput64(head, i + 1);
+        plugput64(head+8, (i64)v->ino);
+        plugput32(head+16, (u32)v->name.len);
+        head[20] = (u8)v->type;
+        Str parts[] = {{head, WASI_DIRENT}, v->name};
+        for (i32 k = 0; k < 2; k++) {
+            iz len = parts[k].len<cap-n ? parts[k].len : cap-n;
+            copybytes(buf+n, parts[k].data, len);
+            n += len;
+        }
+    }
+    plugput32(used, (u32)n);
+    c->slots[0] = 0;
+    return SWASHM_OK;
+}
+
+static int wasi_fdsync(swashm_Call *c)
+{
+    PlugSlot *s  = (PlugSlot *)c->user;
+    i32       fd = PLUGARG(c, 0);
+    PlugFile *f  = plugfd(s, fd);
+    if (!f) {
+        return wasinofile(c, fd);
+    } else if (f->dir) {
+        return wasierr(c, 0);  // there is nothing to wait for
+    } else if (s->wait.kind) {
+        return wasiover(c);
+    } else if (swashm_charge(c, 64)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    WasiAsk q = {};
+    q.op   = PF_FSYNC;
+    q.file = f;
+    return wasiask(c, &q);
+}
+
+// Cut or grow a file (fd_filestat_set_size), or only grow it, with zeros
+// (fd_allocate).
+static int wasiresize(swashm_Call *c, b32 grow)
+{
+    PlugSlot *s   = (PlugSlot *)c->user;
+    i32       fd  = PLUGARG(c, 0);
+    PlugFile *f   = plugfd(s, fd);
+    u64       off = c->slots[1];
+    u64       len = grow ? c->slots[2] : 0;
+    u64       max = (u64)-1 >> 1;
+    if (!f) {
+        return wasinofile(c, fd);
+    } else if (s->wait.kind) {
+        return wasiover(c);
+    } else if (f->dir || !(f->rights & WASI_RIGHTWRITE)) {
+        return wasierr(c, WASI_EBADF);
+    } else if (grow && !len) {
+        return wasierr(c, WASI_EINVAL);
+    } else if (off>max || len>max-off) {
+        return wasierr(c, WASI_EFBIG);
+    } else if (swashm_charge(c, 64)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    WasiAsk q = {};
+    q.op   = grow ? PF_FGROW : PF_FSIZE;
+    q.file = f;
+    q.off  = (i64)(off + len);
+    return wasiask(c, &q);
+}
+
+static int wasi_setsize(swashm_Call *c)  { return wasiresize(c, 0); }
+static int wasi_allocate(swashm_Call *c) { return wasiresize(c, 1); }
+
+static int wasi_advise(swashm_Call *c)  // which nothing heeds
+{
+    i32       fd = PLUGARG(c, 0);
+    PlugFile *f  = plugfd((PlugSlot *)c->user, fd);
+    return !f ? wasinofile(c, fd) : wasierr(c, (u32)PLUGARG(c, 3)>5 ? WASI_EINVAL : 0);
+}
+
 // When a subscription is ready, in os_ticks: a clock's time, or -1 for
 // at once, as a descriptor is, with its event's error.
-static i64 wasiready(u8 *sub, Os *os, i64 now, i32 *err)
+static i64 wasiready(PlugSlot *s, u8 *sub, i64 now, i32 *err)
 {
+    Os *os = s->p->os;
     u32 fd = plugget32(sub+16);  // or the clock
+    b32 is = sub[8]!=WASI_CLOCK && plugfd(s, (i32)fd);
     *err = 0;
     switch (sub[8]) {
-    case WASI_FDREAD:  *err = fd==0 ? 0 : WASI_EBADF;           return -1;
-    case WASI_FDWRITE: *err = fd==1 || fd==2 ? 0 : WASI_EBADF;  return -1;
+    case WASI_FDREAD:  *err = is || fd==0 ? 0 : WASI_EBADF;           return -1;
+    case WASI_FDWRITE: *err = is || fd==1 || fd==2 ? 0 : WASI_EBADF;  return -1;
     case WASI_CLOCK:   break;
     default:           *err = WASI_EINVAL;                      return -1;
     }
@@ -3962,7 +5515,8 @@ static i64 wasiready(u8 *sub, Os *os, i64 now, i32 *err)
 }
 
 // The clocks are waited for, as the sleep import waits, the soonest's
-// time; descriptors 0-2 are ready at once, others give EBADF events.
+// time; descriptors that are open are ready at once, others give EBADF
+// events.
 // The events are written as it begins: those ready at once, else those
 // due when its wait ends. A call cancelled has them at once, its wait
 // cut short, and one that may not wait gets ENOTSUP.
@@ -3993,7 +5547,7 @@ static int wasi_poll(swashm_Call *c)
     i64 soon = -1;
     for (i32 i = 0; i < n; i++) {
         i32 err = 0;
-        i64 at  = wasiready(in + i*WASI_SUBSIZE, os, now, &err);
+        i64 at  = wasiready(s, in + i*WASI_SUBSIZE, now, &err);
         at   = at<now ? now : at;
         soon = soon<0 || at<soon ? at : soon;
     }
@@ -4007,7 +5561,7 @@ static int wasi_poll(swashm_Call *c)
     for (i32 i = 0; i < n; i++) {
         u8 *sub = in + i*WASI_SUBSIZE;
         i32 err = 0;
-        i64 at  = wasiready(sub, os, now, &err);
+        i64 at  = wasiready(s, sub, now, &err);
         if (at <= soon) {
             u8 *ev = out + count*WASI_EVSIZE;
             count++;
@@ -4018,7 +5572,8 @@ static int wasi_poll(swashm_Call *c)
             ev[8]  = (u8)err;
             ev[9]  = (u8)(err >> 8);
             ev[10] = sub[8];
-            ev[24] = (u8)(sub[8]==WASI_FDREAD && !err ? WASI_HANGUP : 0);
+            ev[24] = (u8)(sub[8]==WASI_FDREAD && !err && !plugfd(s, (i32)plugget32(sub+16))
+                           ? WASI_HANGUP : 0);
         }
     }
     plugput32(nev, (u32)count);
@@ -4112,37 +5667,37 @@ static PlugAbi plugwasi[] = {
     {"environ_sizes_get",       {PI,PI},                      2, PI, wasi_sizes},
     {"clock_res_get",           {PI,PI},                      2, PI, wasi_clockres},
     {"clock_time_get",          {PI,PL,PI},                   3, PI, wasi_clocktime},
-    {"fd_advise",               {PI,PL,PL,PI},                4, PI, wasi_fdnosys},
-    {"fd_allocate",             {PI,PL,PL},                   3, PI, wasi_fdnosys},
+    {"fd_advise",               {PI,PL,PL,PI},                4, PI, wasi_advise},
+    {"fd_allocate",             {PI,PL,PL},                   3, PI, wasi_allocate},
     {"fd_close",                {PI},                         1, PI, wasi_fdclose},
-    {"fd_datasync",             {PI},                         1, PI, wasi_fdnosys},
+    {"fd_datasync",             {PI},                         1, PI, wasi_fdsync},
     {"fd_fdstat_get",           {PI,PI},                      2, PI, wasi_fdstat},
-    {"fd_fdstat_set_flags",     {PI,PI},                      2, PI, wasi_fdnosys},
-    {"fd_fdstat_set_rights",    {PI,PL,PL},                   3, PI, wasi_fdnosys},
+    {"fd_fdstat_set_flags",     {PI,PI},                      2, PI, wasi_setflags},
+    {"fd_fdstat_set_rights",    {PI,PL,PL},                   3, PI, wasi_fdnotsup},
     {"fd_filestat_get",         {PI,PI},                      2, PI, wasi_filestat},
-    {"fd_filestat_set_size",    {PI,PL},                      2, PI, wasi_fdnosys},
-    {"fd_filestat_set_times",   {PI,PL,PL,PI},                4, PI, wasi_fdnosys},
-    {"fd_pread",                {PI,PI,PI,PL,PI},             5, PI, wasi_fdnosys},
-    {"fd_prestat_get",          {PI,PI},                      2, PI, wasi_badf},
-    {"fd_prestat_dir_name",     {PI,PI,PI},                   3, PI, wasi_badf},
-    {"fd_pwrite",               {PI,PI,PI,PL,PI},             5, PI, wasi_fdnosys},
+    {"fd_filestat_set_size",    {PI,PL},                      2, PI, wasi_setsize},
+    {"fd_filestat_set_times",   {PI,PL,PL,PI},                4, PI, wasi_fdnotsup},
+    {"fd_pread",                {PI,PI,PI,PL,PI},             5, PI, wasi_fdpread},
+    {"fd_prestat_get",          {PI,PI},                      2, PI, wasi_prestat},
+    {"fd_prestat_dir_name",     {PI,PI,PI},                   3, PI, wasi_prestatname},
+    {"fd_pwrite",               {PI,PI,PI,PL,PI},             5, PI, wasi_fdpwrite},
     {"fd_read",                 {PI,PI,PI,PI},                4, PI, wasi_fdread},
-    {"fd_readdir",              {PI,PI,PI,PL,PI},             5, PI, wasi_fdnosys},
-    {"fd_renumber",             {PI,PI},                      2, PI, wasi_fdnosys},
+    {"fd_readdir",              {PI,PI,PI,PL,PI},             5, PI, wasi_readdir},
+    {"fd_renumber",             {PI,PI},                      2, PI, wasi_renumber},
     {"fd_seek",                 {PI,PL,PI,PI},                4, PI, wasi_fdseek},
-    {"fd_sync",                 {PI},                         1, PI, wasi_fdnosys},
-    {"fd_tell",                 {PI,PI},                      2, PI, wasi_fdseek},
+    {"fd_sync",                 {PI},                         1, PI, wasi_fdsync},
+    {"fd_tell",                 {PI,PI},                      2, PI, wasi_fdtell},
     {"fd_write",                {PI,PI,PI,PI},                4, PI, wasi_fdwrite},
-    {"path_create_directory",   {PI,PI,PI},                   3, PI, wasi_nosys},
-    {"path_filestat_get",       {PI,PI,PI,PI,PI},             5, PI, wasi_nosys},
-    {"path_filestat_set_times", {PI,PI,PI,PI,PL,PL,PI},       7, PI, wasi_nosys},
-    {"path_link",               {PI,PI,PI,PI,PI,PI,PI},       7, PI, wasi_nosys},
-    {"path_open",               {PI,PI,PI,PI,PI,PL,PL,PI,PI}, 9, PI, wasi_nosys},
-    {"path_readlink",           {PI,PI,PI,PI,PI,PI},          6, PI, wasi_nosys},
-    {"path_remove_directory",   {PI,PI,PI},                   3, PI, wasi_nosys},
-    {"path_rename",             {PI,PI,PI,PI,PI,PI},          6, PI, wasi_nosys},
-    {"path_symlink",            {PI,PI,PI,PI,PI},             5, PI, wasi_nosys},
-    {"path_unlink_file",        {PI,PI,PI},                   3, PI, wasi_nosys},
+    {"path_create_directory",   {PI,PI,PI},                   3, PI, wasi_mkdir},
+    {"path_filestat_get",       {PI,PI,PI,PI,PI},             5, PI, wasi_pathstat},
+    {"path_filestat_set_times", {PI,PI,PI,PI,PL,PL,PI},       7, PI, wasi_notsup},
+    {"path_link",               {PI,PI,PI,PI,PI,PI,PI},       7, PI, wasi_notsup},
+    {"path_open",               {PI,PI,PI,PI,PI,PL,PL,PI,PI}, 9, PI, wasi_pathopen},
+    {"path_readlink",           {PI,PI,PI,PI,PI,PI},          6, PI, wasi_readlink},
+    {"path_remove_directory",   {PI,PI,PI},                   3, PI, wasi_rmdir},
+    {"path_rename",             {PI,PI,PI,PI,PI,PI},          6, PI, wasi_rename},
+    {"path_symlink",            {PI,PI,PI,PI,PI},             5, PI, wasi_symlink},
+    {"path_unlink_file",        {PI,PI,PI},                   3, PI, wasi_unlink},
     {"poll_oneoff",             {PI,PI,PI,PI},                4, PI, wasi_poll},
     {"proc_exit",               {PI},                         1, 0,  wasi_exit},
     {"proc_raise",              {PI},                         1, PI, wasi_nosys},
@@ -4613,7 +6168,7 @@ static b32 plugload(Plugin *p, Arena scratch)
         p->typed |= !plugplain(p->module, port);
         p->abi[i] = a;
         p->useswasi     |= mod == "wasi_snapshot_preview1";
-        p->usesfiles    |= startswith(name, "fs_");
+        p->usesfiles    |= startswith(name, "fs_") || name=="path_open";
         p->usessleep    |= name == "sleep";
         p->usesnet      |= name == "http_open";
         p->usesconns    |= startswith(name, "net_");
@@ -4858,6 +6413,7 @@ static void plugdiscard(PlugSlot *s)
     plugwaitgiveup(s);
     plughttpend(s);
     plugconnsend(s);  // its connections end with it, and not before
+    plugfilesend(s);  // as its files do
     s->wait     = {};
     s->paused   = 0;
     s->deadline = 0;
@@ -5318,7 +6874,7 @@ static void plugfollow(Plugin *p, Arena scratch)
         Str why = {};
         if (!fsput(p->fs->pool, &put, &why, scratch)) {
             d->reads--;
-            os_release(p->os, (Region *)put.own);
+            plugfsfree(p->fs, (Region *)put.own);
         }
     }
 }
@@ -6197,6 +7753,7 @@ static b32 plughas(PlugSlot *s, Str name)
 // its instance goes.
 static void plugbegin(PlugSlot *s, i64 budget, i64 deadline)
 {
+    s->epoch++;
     plughttpend(s);  // a call's handles end with it
     plugstepend(s);  // and its step
     s->limit     = 0;

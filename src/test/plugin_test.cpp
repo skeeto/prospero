@@ -38,6 +38,9 @@ static u8 pt_memory[] = {
 static u8 pt_testwasi[] = {
     #embed "../../tests/plugins/testwasi.wasm"
 };
+static u8 pt_testfiles[] = {
+    #embed "../../tests/plugins/testfiles.wasm"
+};
 static u8 pt_libc[] = {
     #embed "../../tests/plugins/libc.wasm"
 };
@@ -971,7 +974,11 @@ static void testplugagent(Test *t)
             expect(t, "allow.again", istr(a, plugagentnext(p)==s), "1");
             expect(t, "allow.path", plugagentreq(s)->gp.path, "/w/y.txt");
             expect(t, "allow.allowed", istr(a, plugagentreq(s)->allowed), "1");
+            PlugFs fs = {};
+            p->fs = &fs;
             plugagentdone(s, 0, {});
+            p->fs = 0;
+            expect(t, "agent.write.counts", istr(a, fs.writes), "1");
             ptrunnet(p, x, &seen, &net);
             expect(t, "allow.reply", seen.reply, "wrote");
         }
@@ -1216,6 +1223,15 @@ static Str ptlines(Arena *a, Plugin *p, i64 since)
         }
     }
     return finish(&b);
+}
+
+static i64 ptregions()  // reserved now
+{
+    i64 n = 0;
+    for (Region *e = regions.head; e; e = e->next) {
+        n++;
+    }
+    return n;
 }
 
 // The seq of the log's latest line containing text: 0 for none.
@@ -2592,7 +2608,7 @@ static void testplugwasi(Test *t)
         Plugin *p = pttool(os, a, x, &net, "", "", Str{pt_testwasi, countof(pt_testwasi)});
         expect(t, "wasi.on", istr(a, p->state), istr(a, PLUGIN_ON));
         expect(t, "wasi.imports", istr(a, p->nimports), "49");
-        expect(t, "wasi.uses", ptstatus(a, p, "/uses"), "[\"wasi\"]");
+        expect(t, "wasi.uses", ptstatus(a, p, "/uses"), "[\"files\",\"wasi\"]");
 
         i64 since = p->seq;
         expect(t, "wasi.print", ptcall(p, a, x, &net, "wasi", "{\"mode\":\"print\"}"),
@@ -2618,8 +2634,8 @@ static void testplugwasi(Test *t)
         expect(t, "wasi.nosys", ptcall(p, a, x, &net, "wasi", "{\"mode\":\"nosys\"}"),
                "advise=52 advise8=8 allocate=52 datasync=52 setflags=52 setrights=52 "
                "setsize=52 settimes=52 pread=52 pread7=8 pwrite=52 readdir=8 "
-               "renumber=52 sync=52 mkdir=52 pathstat=52 pathtimes=52 link=52 "
-               "open=52 readlink=52 rmdir=52 rename=52 symlink=52 unlink=52 "
+               "renumber=58 sync=52 mkdir=8 pathstat=8 pathtimes=8 link=8 "
+               "open=8 readlink=8 rmdir=8 rename=8 symlink=8 unlink=8 "
                "raise=52 yield=0 accept=52 recv=52 send=52 shutdown=52 ");
         expect(t, "wasi.poll", ptcall(p, a, x, &net, "wasi", "{\"mode\":\"poll\"}"),
                "3 events, result 0: 2 0 2 0, 3 0 1 1, 4 8 1 0; none: 28; a past "
@@ -2733,6 +2749,916 @@ static void testplugwasi(Test *t)
     }
 }
 
+// An absolute path as the plugin has it (wasiname).
+static Str ptguest(Arena *a, Str path)
+{
+    return HOST_WINDOWS ? concat(a, "/C:", path) : path;
+}
+
+static Str ptrepeat(Arena *a, Str s, iz n)
+{
+    Buf b(a, s.len*n + 1);
+    for (iz i = 0; i < n; i++) {
+        print(&b, s);
+    }
+    return finish(&b);
+}
+
+// The log's latest line containing text.
+static Str ptlinewith(Plugin *p, Str text)
+{
+    PlugLine *l = &p->lines[ptlineseq(p, text) % PLUG_LINES];
+    return {l->text, l->len};
+}
+
+// WASI's files: testfiles loaded, its folders /p/x, its own, /w, which it
+// may write, and /r, which it may read, or those given, and what is in them:
+//
+//     /w/a.txt "hello", /w/sub/b.txt "bb", /w/empty, /r/r.txt "read me",
+//     /out/o.txt "secret", which is no folder of its
+struct PtFiles {
+    Arena  *a;
+    Arena   x;     // scratch
+    Os     *os;
+    Plugin *p;
+    PlugFs *fs;
+    PlugNet net;
+    PtSeen  seen;
+    i64     serial;
+};
+
+static void ptmade(PtFiles *r, Str path, Str data)
+{
+    os_write(r->os, r->x, ptpath(r->a, path), data);
+}
+
+static Str ptdata(PtFiles *r, Str path)
+{
+    VFile *f = vfind(r->os, ptpath(r->a, path), 0);
+    return !f || !f->exists ? Str("(none)") : f->isdir ? Str("(folder)") : f->data;
+}
+
+static void ptlinked(PtFiles *r, Str from, Str to)
+{
+    vlink(r->os, ptpath(r->a, from), ptpath(r->a, to));
+}
+
+static PtFiles *ptfiles(Arena *a, Slice<Str> read, Slice<Str> write, Str key = {},
+                        Str script = {})
+{
+    PtFiles *r = alloc<PtFiles>(a);
+    r->a    = a;
+    r->x    = carve(a, 4<<20);
+    r->os   = newos(a, 40<<20);
+    r->seen = {a};
+    r->fs   = alloc<PlugFs>(a);
+    r->fs->os   = r->os;
+    r->fs->perm = a;
+    Str dirs[] = {"/p", "/p/x", "/w", "/w/sub", "/w/empty", "/r", "/out"};
+    for (i32 i = 0; i < countof(dirs); i++) {
+        os_mkdirs(r->os, r->x, ptpath(a, dirs[i]));
+    }
+    ptmade(r, "/w/a.txt", "hello");
+    ptmade(r, "/w/sub/b.txt", "bb");
+    ptmade(r, "/r/r.txt", "read me");
+    ptmade(r, "/out/o.txt", "secret");
+    os_write(r->os, r->x, "/p/x.wasm", {pt_testfiles, countof(pt_testfiles)});
+
+    Buf      b(a, 256);
+    JsonOut  w = {&b};
+    putobject(&w);
+    if (key.len) {
+        putstrkey(&w, key, script);
+    }
+    putend(&w);
+    PlugConf c = {};
+    c.debug       = ptdebug;
+    c.path        = "/p/x.wasm";
+    c.config      = finish(&b);
+    c.datadir     = ptpath(a, "/p/x");
+    c.logpath     = "/p/x.log";
+    c.fuel        = 50000000;
+    c.timeout     = 10*PLUG_TICKS;
+    c.tooltimeout = 120*PLUG_TICKS;
+    c.memory      = PLUG_MEMORY;
+    c.enabled     = 1;
+    c.read        = read;
+    c.write       = write;
+    r->p = plugnew(r->os, "x");
+    r->p->fs = r->fs;
+    plugconfigure(r->p, r->x, &c);
+    plugload(r->p, r->x);
+    r->net.mbox = newmailbox(a, 1<<20, 0, 0);
+    r->p->net   = &r->net;
+    return r;
+}
+
+// With /w and /r.
+static PtFiles *ptfiles(Arena *a, Str key = {}, Str script = {})
+{
+    Str *dirs = alloc<Str>(a, 2);
+    dirs[0] = ptpath(a, "/w");
+    dirs[1] = ptpath(a, "/r");
+    return ptfiles(a, {dirs+1, 1, 1}, {dirs, 1, 1}, key, script);
+}
+
+static Str ptfilesrun(PtFiles *r)
+{
+    i32 n = r->seen.n;
+    ptrunnet(r->p, r->x, &r->seen, &r->net);
+    if (r->seen.n > n) {
+        return r->seen.why.len ? concat(r->a, "failed: ", r->seen.why) : r->seen.reply;
+    }
+    for (i32 i = 0; i < PLUG_SLOTS; i++) {
+        Str what = plugwaits(&r->p->slots[i]);
+        if (what.len) {
+            return concat(r->a, concat(r->a, "(waits for ", what), ")");
+        }
+    }
+    return "(nothing)";
+}
+
+static Str ptfilesdo(PtFiles *r, Str script)
+{
+    Arena   x = r->x;
+    Buf     b(&x, 256 + 2*script.len);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "text", script);
+    putend(&w);
+    Str args = finish(&b);
+    plugsubmit(r->p, PJ_TOOL, pttoolin(&x, "tf_do", args), 0, "s1", ++r->serial);
+    return ptfilesrun(r);
+}
+
+// A worker's job run, and delivered, as by its thread.
+static void ptfilesend(PtFiles *r, i32 worker)
+{
+    fsrun(r->fs->pool, worker);
+    Record done = {};
+    done.id = (u64)worker;
+    fsdone(r->fs->pool, done, r->x);
+}
+
+// The same for every job that may go.
+static void ptfilespool(PtFiles *r)
+{
+    for (i32 w; (w = fsbegin(r->fs->pool)) >= 0;) {
+        ptfilesend(r, w);
+    }
+}
+
+// A call that workers do the jobs of, to its end.
+static Str ptfilesall(PtFiles *r, Str script)
+{
+    Str s = ptfilesdo(r, script);
+    for (i32 i = 0; i<100 && s=="(waits for file)"; i++) {
+        ptfilespool(r);
+        s = ptfilesrun(r);
+    }
+    return s;
+}
+
+static i32 ptopens(Os *os)  // files open on the platform
+{
+    i32 n = 0;
+    for (i32 i = 0; i < countof(os->opens); i++) {
+        n += !!os->opens[i].f;
+    }
+    return n;
+}
+
+static void testplugfiles(Test *t)
+{
+    Arena  perm = t->perm;  // none of it kept past these tests
+
+    // Links first. Removing, renaming, reading and asking about one act on
+    // it, never on what it leads to, wherever that is; a path through one
+    // goes only where the plugin's folders are; and a folder lists them
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        Str      s = "/w/tree";
+        os_mkdirs(r->os, r->x, ptpath(&a, s));
+        ptlinked(r, "/w/tree/dir", "/w/sub");
+        ptlinked(r, "/w/tree/file", "/w/a.txt");
+        ptlinked(r, "/w/tree/gone", "/w/nothing");
+        ptlinked(r, "/w/tree/out", "/out");
+        ptlinked(r, "/w/tree/outfile", "/out/o.txt");
+        expect(t, "links.list", ptfilesdo(r, "open 5 tree 0 2 r 0;walk 7 400"),
+               "open 0 7\nwalk 0  dir/7 file/7 gone/7 out/7 outfile/7");
+        expect(t, "links.lstat", ptfilesdo(r,
+                   "pstat 5 tree/dir 0;pstat 5 tree/gone 0;pstat 5 tree/out 0"),
+               HOST_WINDOWS ? Str("pstat 0 7 8 0\npstat 0 7 12 0\npstat 0 7 6 0")
+                            : Str("pstat 0 7 6 0\npstat 0 7 10 0\npstat 0 7 4 0"));
+        expect(t, "links.stat", ptfilesdo(r,
+                   "pstat 5 tree/dir 1;pstat 5 tree/file 1;pstat 5 tree/gone 1;"
+                   "pstat 5 tree/out 1;pstat 5 tree/outfile 1;pstat 5 tree/dir/ 0;"
+                   "pstat 5 tree/file/ 0"),
+               "pstat 0 3 0 0\npstat 0 4 5 0\npstat 44\npstat 2\npstat 2\npstat 0 3 0 0\n"
+               "pstat 54");
+        expect(t, "links.readlink", ptfilesdo(r,
+                   "readlink 5 tree/dir 100;readlink 5 tree/out 100;readlink 5 tree/dir 3;"
+                   "readlink 5 a.txt 9;readlink 5 none 9;readlink 5 tree/dir/ 9"),
+               concat(&a, concat(&a, "readlink 0 ", ptguest(&a, "/w/sub")),
+               concat(&a, concat(&a, "\nreadlink 0 ", ptguest(&a, "/out")),
+               HOST_WINDOWS ? Str("\nreadlink 0 /C:\nreadlink 28\nreadlink 44\nreadlink 28")
+                            : Str("\nreadlink 0 /w/\nreadlink 28\nreadlink 44\nreadlink 28"))));
+        expect(t, "links.open", ptfilesdo(r,
+                   "open 5 tree/file 0 0 r 0;open 5 tree/file 1 0 r 0;read 8 9;"
+                   "open 5 tree/gone 1 0 r 0;open 5 tree/gone 0 5 w 0;open 5 tree/out 1 2 r 0;"
+                   "open 5 tree/outfile 1 0 r 0;open 5 tree/out/o.txt 0 0 r 0;"
+                   "open 5 tree/out/new 0 1 w 0;open 5 tree/dir 0 2 r 0;"
+                   "open 5 tree/dir 1 2 r 0;open 5 tree/dir/b.txt 0 0 r 0;read 10 9"),
+               "open 32\nopen 0 8\nread 0 hello\n"
+               "open 44\nopen 20\nopen 2\n"
+               "open 2\nopen 2\n"
+               "open 2\nopen 32\n"
+               "open 0 9\nopen 0 10\nread 0 bb");
+        expect(t, "links.outkept", ptdata(r, "/out/new"), "(none)");
+
+        // One renamed is the same link, and its target is where it was
+        expect(t, "links.rename", ptfilesdo(r,
+                   "rename 5 tree/out 5 out2;readlink 5 out2 100;pstat 5 tree/out 0;"
+                   "rename 5 out2 5 tree/out;rename 5 tree/out/o.txt 5 mine;"
+                   "rename 5 a.txt 5 tree/out/a.txt;rename 5 tree/file/ 5 x"),
+               concat(&a, concat(&a, "rename 0\nreadlink 0 ", ptguest(&a, "/out")),
+                      "\npstat 44\nrename 0\nrename 2\nrename 2\nrename 54"));
+
+        // Clearing the folder: all five links go, and nothing else does
+        expect(t, "links.clear", ptfilesdo(r,
+                   "rmdir 5 tree/dir;unlink 5 tree/dir/;unlink 5 tree/dir;unlink 5 tree/file;"
+                   "unlink 5 tree/gone;unlink 5 tree/outfile;unlink 5 tree/out/o.txt;"
+                   "unlink 5 tree/out;rmdir 5 tree"),
+               "rmdir 54\nunlink 54\nunlink 0\nunlink 0\n"
+               "unlink 0\nunlink 0\nunlink 2\n"
+               "unlink 0\nrmdir 0");
+        expect(t, "links.kept", concat(&a, ptdata(r, "/w/sub/b.txt"),
+                                       concat(&a, ptdata(r, "/w/a.txt"),
+                                              ptdata(r, "/out/o.txt"))), "bbhellosecret");
+        plugfree(r->p);
+        expect(t, "links.closed", istr(&a, ptopens(r->os)), "0");
+    }
+
+    // A folder of the plugin's that is itself a link, as the user has it
+    {
+        Arena    a      = perm;
+        Str      dirs[] = {ptpath(&a, "/l")};
+        PtFiles *r      = ptfiles(&a, {}, {dirs, 1, 1});
+        ptlinked(r, "/l", "/w");
+        expect(t, "rootlink", ptfilesdo(r,
+                   "open 5 . 0 2 r 0;walk 6 400;stat 5;pstat 5 . 0;pstat 3 ../../l 0;"
+                   "open 5 a.txt 0 0 r 0;read 7 9;"
+                   "unlink 5 .;rename 5 . 5 x;rename 5 a.txt 5 ../l;unlink 5 a.txt"),
+               "open 0 6\nwalk 0  a.txt/4 empty/3 sub/3\nstat 0 3 0 0\npstat 0 3 0 0\npstat 0 3 0 0\n"
+               "open 0 7\nread 0 hello\nunlink 2\nrename 2\nrename 2\nunlink 0");
+        expect(t, "rootlink.gone", ptdata(r, "/w/a.txt"), "(none)");
+        plugfree(r->p);
+    }
+
+    // The folders it finds open, by their names; and paths, which reach no
+    // others, and are only ever within the folder they are given with
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        Str      own = ptguest(&a, "/p/x");
+        Str      w   = ptguest(&a, "/w");
+        Str      rd  = ptguest(&a, "/r");
+        auto name = [&](Str s) {
+            return concat(&a, concat(&a, concat(&a, "\nprestat 0 ", istr(&a, s.len)), " "), s);
+        };
+        expect(t, "folders.names", ptfilesdo(r,
+                   "prestat 3;prestat 4;prestat 5;prestat 6;prestat 7;prestat 2;prestat -1;"
+                   "prestat 100000"),
+               concat(&a, concat(&a, concat(&a, concat(&a, "prestat 0 1 /", name(own)), name(w)),
+                                 name(rd)), "\nprestat 8\nprestat 8\nprestat 8\nprestat 8"));
+        expect(t, "folders.uses", ptstatus(&a, r->p, "/uses"), "[\"files\",\"sleep\",\"wasi\"]");
+        expect(t, "folders.paths", ptfilesdo(r,
+                   "open 3 new.txt 0 1 w 0;write 7 mine;close 7;"
+                   "open 4 new.txt 0 0 r 0;read 7 9;"
+                   "pstat 5 sub/../a.txt 0;pstat 5 ../w/./sub//b.txt 0;pstat 3 ../../w/a.txt 0;"
+                   "pstat 3 ../../r/r.txt 0;pstat 3 .. 0;pstat 3 ../../out/o.txt 0;"
+                   "pstat 5 ../../../../../out/o.txt 0;pstat 3 ../x.wasm 0;pstat 3 . 0;"
+                   "pstat 5 /w/a.txt 0;pstat 5 % 0;pstat 5 a%00b 0;pstat 5 a%ff 0;"
+                   "pstat 7 a.txt 0;pstat 1 a.txt 0;pstat 50 a.txt 0;"
+                   "pstat 5 a.txt/x 0;pstat 5 none/x 0;pstat 5 a.txt/. 0"),
+               "open 0 7\nwrite 0 4\nclose 0\n"
+               "open 0 7\nread 0 mine\n"
+               "pstat 0 4 5 0\npstat 0 4 2 0\npstat 0 4 5 0\n"
+               "pstat 0 4 7 0\npstat 76\npstat 76\n"
+               "pstat 76\npstat 76\npstat 0 3 0 0\n"
+               "pstat 76\npstat 44\npstat 28\npstat 25\n"
+               "pstat 54\npstat 54\npstat 8\n"
+               "pstat 44\npstat 44\npstat 54");
+        expect(t, "folders.long", ptfilesdo(r, concat(&a, concat(&a, "pstat 5 ",
+                   ptrepeat(&a, "x/", 70000)), " 0")), "pstat 37");
+        expect(t, "folders.wrote", ptdata(r, "/p/x/new.txt"), "mine");
+        if (HOST_WINDOWS) {
+            expect(t, "folders.windows", ptfilesdo(r,
+                       "pstat 5 C:/w/a.txt 0;pstat 5 \\w\\a.txt 0;pstat 5 a.txt:s 0;"
+                       "pstat 5 sub\\b.txt 0;pstat 5 nul 0;"
+                       "pstat 5 ..\\out\\o.txt 0"),
+                   "pstat 76\npstat 76\npstat 28\npstat 0 4 2 0\npstat 28\npstat 76");
+        }
+
+        // What it may only read, or are its folders themselves, stay
+        expect(t, "folders.readonly", ptfilesdo(r,
+                   "open 6 r.txt 0 0 r 0;read 8 9;write 8 x;pwrite 8 x 0;size 8 0;alloc 8 0 9;"
+                   "open 6 r.txt 0 0 w 0;open 6 r.txt 0 0 - 0;open 6 r.txt 0 8 r 0;"
+                   "open 6 n 0 1 w 0;mkdir 6 d;unlink 6 r.txt;rmdir 6 d;rename 6 r.txt 6 q;"
+                   "rename 6 r.txt 5 q;rename 5 a.txt 6 q"),
+               "open 0 8\nread 0 read me\nwrite 8\npwrite 8\nsize 8\nalloc 8\n"
+               "open 2\nopen 2\nopen 2\n"
+               "open 2\nmkdir 2\nunlink 2\nrmdir 2\nrename 2\n"
+               "rename 2\nrename 2");
+        expect(t, "folders.roots", ptfilesdo(r,
+                   "rmdir 5 .;rmdir 3 ../x;rmdir 5 ../w;unlink 5 sub/..;rename 5 . 5 q;"
+                   "rename 5 sub 5 ../w;rename 5 sub 3 ."),
+               "rmdir 2\nrmdir 2\nrmdir 2\nunlink 2\nrename 2\nrename 2\nrename 2");
+        expect(t, "folders.kept", concat(&a, ptdata(r, "/r/r.txt"), ptdata(r, "/w/sub/b.txt")),
+               "read mebb");
+        plugfree(r->p);
+        expect(t, "folders.closed", istr(&a, ptopens(r->os)), "0");
+    }
+
+    // One within another, and both to be read too: each once, and neither
+    // to be removed or renamed, by any path
+    {
+        Arena    a      = perm;
+        Str      dirs[] = {ptpath(&a, "/w"), ptpath(&a, "/w/sub"), ptpath(&a, "/r")};
+        PtFiles *r      = ptfiles(&a, {dirs, 3, 3}, {dirs, 2, 2});
+        expect(t, "nested", ptfilesdo(r,
+                   "prestat 7 0;prestat 8;prestat 7 1;rmdir 5 sub;rename 5 sub 5 q;"
+                   "rename 5 empty 5 sub;unlink 5 sub;unlink 6 b.txt;rmdir 5 sub"),
+               concat(&a, concat(&a, HOST_WINDOWS ? Str("prestat 0 5 ") : Str("prestat 0 2 "),
+                                 ptguest(&a, "/r")),
+                      "\nprestat 8\nprestat 37\nrmdir 2\nrename 2\nrename 2\nunlink 2\n"
+                      "unlink 0\nrmdir 2"));
+        plugfree(r->p);
+
+        // Also where a link in it leads around to it
+        r = ptfiles(&a, {}, {dirs+1, 1, 1});
+        ptlinked(r, "/w/sub/up", "/w");
+        ptmade(r, "/w/sub/b.txt", "bb");
+        expect(t, "around", ptfilesdo(r,
+                   "pstat 5 up/sub/b.txt 0;pstat 5 up/sub 0;rmdir 5 up/sub;rename 5 up/sub 5 q;"
+                   "rename 5 b.txt 5 up/sub;pstat 5 up/empty 0"),
+               "pstat 0 4 2 0\npstat 0 3 0 0\nrmdir 2\nrename 2\nrename 2\npstat 2");
+        plugfree(r->p);
+    }
+
+    // More than there are numbers for
+    {
+        Arena a    = perm;
+        Str  *dirs = alloc<Str>(&a, 140);
+        for (i32 i = 0; i < 140; i++) {
+            dirs[i] = concat(&a, ptpath(&a, "/many/"), istr(&a, i));
+        }
+        PtFiles *r = ptfiles(&a, {dirs, 140, 140}, {});
+        Str      s = ptfilesdo(r, "prestat 130;prestat 131;open 3 f 0 1 w 0;pstat 131 . 0");
+        expect(t, "many", cuthead(s, find(s, "\nprestat 8")), "\nprestat 8\nopen 0 131\npstat 54");
+        expect(t, "many.log", cuthead(ptlinewith(r->p, "more folders"), 0),
+               concat(&a, "it has more folders than WASI's files reach: not ", dirs[139]));
+        plugfree(r->p);
+    }
+
+    // "/" granted: each folder in it by its own name, links to folders too,
+    // once they are asked for
+    if (!HOST_WINDOWS) {
+        Arena    a      = perm;
+        Str      dirs[] = {"/", "/w/sub"};
+        PtFiles *r      = ptfiles(&a, {dirs, 1, 1}, {dirs+1, 1, 1});
+        os_mkdirs(r->os, r->x, "/");
+        ptlinked(r, "/lw", "/w");
+        ptlinked(r, "/lf", "/w/a.txt");
+        ptlinked(r, "/lg", "/gone");
+        expect(t, "all.names", ptfilesdo(r,
+                   "prestat 5;prestat 6;prestat 7;prestat 8;prestat 9;prestat 10;prestat 11;"
+                   "prestat 12"),
+               "prestat 0 6 /w/sub\nprestat 0 3 /lw\nprestat 0 4 /out\nprestat 0 2 /p\n"
+               "prestat 0 2 /r\nprestat 0 2 /w\nprestat 8\nprestat 8");
+        expect(t, "all.use", ptfilesdo(r,
+                   "open 7 o.txt 0 0 r 0;read 11 9;open 6 a.txt 0 0 r 0;open 10 a.txt 0 0 w 0;"
+                   "open 10 sub/b.txt 0 0 rw 0"),
+               "open 0 11\nread 0 secret\nopen 0 12\nopen 2\nopen 0 13");
+        plugfree(r->p);
+
+        // Where it can't wait for them, those known are all
+        r = ptfiles(&a, {dirs, 1, 1}, {}, "fini", "prestat 3;prestat 5;pstat 3 . 0");
+        ptfilesrun(r);
+        plugunload(r->p, r->x, ptdone, &r->seen);
+        expect(t, "all.fini", ptlogged(&a, r->p, "fini: prestat 0 1 / prestat 8 pstat 58"),
+               "1");
+        plugfree(r->p);
+    }
+
+    // Opening: each of its flags, what is there, and the rights that come of
+    // it, which are what holds
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        expect(t, "open.flags", ptfilesdo(r,
+                   "open 5 none 0 0 r 0;open 5 none 0 8 w 0;open 5 a.txt 0 5 rw 0;"
+                   "open 5 new 0 5 rw 0;write 7 abc;open 5 new 0 1 r 0;read 8 9;"
+                   "open 5 new 0 8 w 0;stat 9;read 9 1;write 8 x;"
+                   "open 5 none/new 0 1 w 0;open 5 new2/ 0 1 w 0;open 5 a.txt/ 0 0 r 0;"
+                   "open 5 a.txt 0 2 r 0;open 5 a.txt 0 16 r 0;open 5 a.txt 0 0 r 32;"
+                   "open 5 d 0 3 r 0"),
+               "open 44\nopen 44\nopen 20\n"
+               "open 0 7\nwrite 0 3\nopen 0 8\nread 0 abc\n"
+               "open 0 9\nstat 0 4 0 0\nread 8\nwrite 8\n"
+               "open 44\nopen 31\nopen 54\n"
+               "open 54\nopen 28\nopen 28\n"
+               "open 28");
+        expect(t, "open.folder", ptfilesdo(r,
+                   "open 5 sub 0 2 rw 0;read 10 1;write 10 x;seek 10 0 0;tell 10;pread 10 1 0;"
+                   "size 10 1;open 5 sub 0 0 r 0;open 5 sub 0 0 w 0;open 5 sub 0 1 r 0;"
+                   "open 5 sub 0 8 r 0;open 5 sub 0 5 r 0;pstat 10 b.txt 0;pstat 10 ../a.txt 0;"
+                   "close 10;pstat 10 b.txt 0;sync 11;advise 11 0;dir 7 100 0"),
+               "open 0 10\nread 31\nwrite 8\nseek 8\ntell 8\npread 31\n"
+               "size 8\nopen 0 11\nopen 31\nopen 31\n"
+               "open 31\nopen 20\npstat 0 4 2 0\npstat 0 4 5 0\n"
+               "close 0\npstat 8\nsync 0\nadvise 0\ndir 54");
+        // Seek, set_flags, sync, tell, advise, filestat_get, poll: 136314044,
+        // and to read 2, to write 4194625. A folder's are its own
+        expect(t, "open.rights", ptfilesdo(r,
+                   "open 5 a.txt 0 0 r 4;fdstat 10;open 5 a.txt 0 0 w 1;fdstat 12;"
+                   "fdstat 5;fdstat 6;fdstat 1;fdstat 99;rights 10;rights 1;rights 99"),
+               "open 0 10\nfdstat 0 4 4 2097190 0\nopen 0 12\nfdstat 0 4 1 6291813 0\n"
+               "fdstat 0 3 0 103278088 241690623\nfdstat 0 3 0 2416648 136634558\n"
+               "fdstat 0 2 0 134217792 0\nfdstat 8\nrights 58\nrights 52\nrights 8");
+        plugfree(r->p);
+        expect(t, "open.closed", istr(&a, ptopens(r->os)), "0");
+    }
+
+    // An open file is really open: removed, renamed or replaced, it reads
+    // on. fs_write replaces one, and bytes read ahead don't outlive it
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        expect(t, "open.stays", ptfilesdo(r,
+                   "open 5 a.txt 0 0 rw 0;read 7 2;rename 5 a.txt 5 sub/c.txt;read 7 2;"
+                   "unlink 5 sub/c.txt;read 7 2;pwrite 7 J 0;pread 7 9 0;stat 7;pstat 5 a.txt 0"),
+               "open 0 7\nread 0 he\nrename 0\nread 0 ll\n"
+               "unlink 0\nread 0 o\npwrite 0 1\npread 0 Jello\nstat 0 4 5 0\npstat 44");
+        plugfree(r->p);
+        expect(t, "open.stays.closed", istr(&a, ptopens(r->os)), "0");
+    }
+
+    // Reading and writing: positions, two buffers, appending, seeking
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        ptmade(r, "/w/n.txt", "0123456789");
+        expect(t, "rw.read", ptfilesdo(r,
+                   "open 5 n.txt 0 0 r 0;read 7 3;readv 7 2 3;tell 7;pread 7 4 1;tell 7;"
+                   "readv 7 1 9;read 7 5;read 7 0;pread 7 5 10;pread 7 5 99;pread 7 5 -1"),
+               "open 0 7\nread 0 012\nreadv 0 34|567\ntell 0 8\npread 0 1234\ntell 0 8\n"
+               "readv 0 8|9\nread 0 \nread 0 \npread 0 \npread 0 \npread 28");
+        expect(t, "rw.seek", ptfilesdo(r,
+                   "seek 7 2 0;read 7 2;seek 7 3 1;read 7 1;seek 7 -4 2;read 7 2;seek 7 5 2;"
+                   "read 7 2;seek 7 -11 2;seek 7 -1 0;seek 7 0 3;tell 7;seek 7 -15 1;"
+                   "seek 7 9223372036854775807 0;seek 7 1 1;seek 7 9223372036854775807 2;"
+                   "seek 1 0 0;seek 50 0 0;seek 0 0 2;tell 0;tell 50"),
+               "seek 0 2\nread 0 23\nseek 0 7\nread 0 7\nseek 0 6\nread 0 67\nseek 0 15\n"
+               "read 0 \nseek 28\nseek 28\nseek 28\ntell 0 15\nseek 0 0\n"
+               "seek 0 9223372036854775807\nseek 61\nseek 61\n"
+               "seek 70\nseek 8\nseek 70\ntell 70\ntell 8");
+        expect(t, "rw.write", ptfilesdo(r,
+                   "open 5 w.txt 0 1 rw 0;writev 8 ab cde;tell 8;pwrite 8 X 1;tell 8;seek 8 7 0;"
+                   "write 8 z;write 8 %;pread 8 20 0;pwrite 8 x -1;pwrite 8 x 9223372036854775807;"
+                   "write 0 x;write 50 x;pwrite 1 x 0;pwrite 50 x 0;pread 0 1 0;pread 50 1 0"),
+               "open 0 8\nwritev 0 5\ntell 0 5\npwrite 0 1\ntell 0 5\nseek 0 7\n"
+               "write 0 1\nwrite 0 0\npread 0 aXcde\\0\\0z\npwrite 28\npwrite 22\n"
+               "write 8\nwrite 8\npwrite 52\npwrite 8\npread 52\npread 8");
+        // Appended wherever it was, and wherever it ends by then
+        expect(t, "rw.append", ptfilesdo(r,
+                   "open 5 w.txt 0 0 rw 1;write 9 1;tell 9;write 8 2;seek 9 0 0;write 9 3;tell 9;"
+                   "pwrite 9 Y 0;pread 9 20 0;flags 9 0;seek 9 1 0;write 9 b;pread 9 3 0;"
+                   "flags 9 1;write 9 4;flags 9 31;flags 9 32;fdstat 9;write 9 5;flags 1 0;"
+                   "flags 50 0;pread 9 20 0"),
+               "open 0 9\nwrite 0 1\ntell 0 9\nwrite 0 1\nseek 0 0\nwrite 0 1\ntell 0 10\n"
+               "pwrite 0 1\npread 0 YXcde\\0\\0z23\nflags 0\nseek 0 1\nwrite 0 1\npread 0 Ybc\n"
+               "flags 0\nwrite 0 1\nflags 0\nflags 28\nfdstat 0 4 31 6291815 0\nwrite 0 1\n"
+               "flags 52\nflags 8\npread 0 Ybcde\\0\\0z2345");
+        expect(t, "rw.size", ptfilesdo(r,
+                   "size 9 3;pread 9 9 0;size 9 5;pread 9 9 0;alloc 9 0 3;stat 9;alloc 9 4 3;"
+                   "stat 9;alloc 9 0 0;alloc 9 9223372036854775807 1;size 9 -1;size 50 1;size 1 1;"
+                   "alloc 50 0 1;advise 9 5;advise 9 6;advise 50 0;dsync 9;sync 50;sync 1;times 9;"
+                   "times 50;times 1"),
+               "size 0\npread 0 Ybc\nsize 0\npread 0 Ybc\\0\\0\nalloc 0\nstat 0 4 5 0\nalloc 0\n"
+               "stat 0 4 7 0\nalloc 28\nalloc 22\nsize 22\nsize 8\nsize 52\n"
+               "alloc 8\nadvise 0\nadvise 28\nadvise 8\ndsync 0\nsync 8\nsync 52\ntimes 58\n"
+               "times 8\ntimes 52");
+        // Flushed when asked, or after each write by its flags
+        i32 syncs = r->os->syncs;
+        ptfilesdo(r, "flags 9 0;write 9 x");
+        expect(t, "rw.sync.none", istr(&a, r->os->syncs-syncs), "0");
+        ptfilesdo(r, "sync 9;dsync 9;flags 9 2;write 9 x;flags 9 16;write 9 x");
+        expect(t, "rw.sync", istr(&a, r->os->syncs-syncs), "4");
+        r->os->failsync = 1;
+        expect(t, "rw.sync.fails", ptfilesdo(r, "sync 9;write 9 x"), "sync 29\nwrite 29");
+        r->os->failsync = 0;
+        r->os->failwrites = 1;
+        r->os->writes     = 0;
+        expect(t, "rw.fails", ptfilesdo(r, "flags 9 0;tell 9;write 9 abc;tell 9"),
+               "flags 0\ntell 0 15\nwrite 29\ntell 0 15");
+        r->os->failwrites = 0;
+        r->os->failreads  = 1;
+        expect(t, "rw.readfails", ptfilesdo(r, "seek 9 0 0;read 9 3;tell 9"),
+               "seek 0 0\nread 29\ntell 0 0");
+        r->os->failreads = 0;
+
+        // Past 16 MiB, a write is short, and so is a read
+        expect(t, "rw.big", ptfilesdo(r,
+                   "open 5 big 0 1 rw 0;big 10 17000000;tell 10;seek 10 0 0;read 10 17000000"),
+               "open 0 10\nbig 0 16777216\ntell 0 16777216\nseek 0 0\nread 0 16777216...x");
+        plugfree(r->p);
+        expect(t, "rw.closed", istr(&a, ptopens(r->os)), "0");
+    }
+
+    // Reading ahead: many reads by few jobs, and never what was there before
+    // the plugin wrote, by any of its ways, or before anything it did not
+    // see: another call, a sleep
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        ptmade(r, "/w/n.txt", "0123456789");
+        auto jobs = [&](Str script) {
+            i64 was = r->fs->serial;
+            Str s   = ptfilesdo(r, script);
+            return concat(&a, concat(&a, s, "\njobs "), istr(&a, r->fs->serial-was));
+        };
+        expect(t, "ahead.jobs", jobs("open 5 n.txt 0 0 rw 0;read 7 1;read 7 1;read 7 1;"
+                                     "pread 7 4 6;read 7 2;seek 7 0 0;read 7 9"),
+               "open 0 7\nread 0 0\nread 0 1\nread 0 2\npread 0 6789\nread 0 34\nseek 0 0\n"
+               "read 0 012345678\njobs 2");
+        // What is left before the end is a read of its own, and the end is
+        // asked for again
+        expect(t, "ahead.end", jobs("seek 7 7 0;read 7 1;read 7 99;read 7 9;read 7 9"),
+               "seek 0 7\nread 0 7\nread 0 89\nread 0 \nread 0 \njobs 3");
+        expect(t, "ahead.write", jobs("seek 7 0 0;read 7 1;pwrite 7 A 1;read 7 2;write 7 B;"
+                                      "read 7 2;size 7 6;read 7 9"),
+               "seek 0 0\nread 0 0\npwrite 0 1\nread 0 A2\nwrite 0 1\nread 0 45\nsize 0\n"
+               "read 0 \njobs 7");
+        ptmade(r, "/w/n.txt", "0123456789");
+        expect(t, "ahead.other", jobs("open 5 n.txt 0 0 rw 0;open 5 n.txt 0 0 rw 0;read 8 1;"
+                                      "pwrite 9 A 1;read 8 1;read 9 1;alloc 9 0 12;pread 8 9 9;"
+                                      "open 5 n.txt 0 8 w 0;pread 8 1 9"),
+               "open 0 8\nopen 0 9\nread 0 0\npwrite 0 1\nread 0 A\nread 0 0\nalloc 0\n"
+               "pread 0 9\\0\\0\nopen 0 10\npread 0 \njobs 10");
+        ptmade(r, "/w/n.txt", "0123456789");
+        expect(t, "ahead.first", ptfilesdo(r, "open 5 n.txt 0 0 r 0;pread 11 1 0"),
+               "open 0 11\npread 0 0");
+        vresize(r->os, vfind(r->os, ptpath(&a, "/w/n.txt"), 0), 3);
+        expect(t, "ahead.nextcall", ptfilesdo(r, "pread 11 9 0"), "pread 0 012");
+        expect(t, "ahead.sleep", ptfilesdo(r, "pread 11 1 0;sleep 5;pread 11 9 0"),
+               "(waits for sleep)");
+        vresize(r->os, vfind(r->os, ptpath(&a, "/w/n.txt"), 0), 2);
+        r->os->now += 5000;
+        expect(t, "ahead.slept", ptfilesrun(r), "pread 0 0\nsleep 0\npread 0 01");
+        // fs_write puts another file there: this one stays the old, asked
+        // for again all the same, and the next opened is the new
+        expect(t, "ahead.fswrite", jobs(concat(&a, concat(&a, "pread 11 1 0;fswrite ",
+                                               ptpath(&a, "/w/n.txt")),
+                                               " zz;pread 11 1 0;open 5 n.txt 0 0 r 0;read 12 9")),
+               "pread 0 0\nfswrite 0\npread 0 0\nopen 0 12\nread 0 zz\njobs 5");
+        // Another plugin's write, and the agent's, count as the plugin's
+        i64 epoch = r->p->slots[1].epoch;
+        ptfilesdo(r, "pread 11 1 0");
+        expect(t, "ahead.call", istr(&a, r->p->slots[1].epoch > epoch), "1");
+
+        // Past 64 KiB, a read has what it asks for, and keeps none of it
+        ptmade(r, "/w/big", ptrepeat(&a, "0123456789", 20000));
+        expect(t, "ahead.big", jobs("open 5 big 0 0 r 0;read 13 70000;read 13 10;read 13 50000;"
+                                    "read 13 90000"),
+               "open 0 13\nread 0 70000...9\nread 0 0123456789\nread 0 50000...9\n"
+               "read 0 79990...9\njobs 4");
+        plugfree(r->p);
+        expect(t, "ahead.closed", istr(&a, ptopens(r->os)), "0");
+    }
+
+    // A folder's entries: buffers that cut one, cookies, a folder changed
+    // meanwhile, and too many
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        // An entry is 24 bytes and its name: a.txt 29, empty 29, sub 27
+        expect(t, "dir.whole", ptfilesdo(r, "open 5 . 0 2 r 0;dir 7 200 0;dir 7 85 0;dir 7 84 0"),
+               "open 0 7\ndir 0 85 a.txt/4/1 empty/3/2 sub/3/3\n"
+               "dir 0 85 a.txt/4/1 empty/3/2 sub/3/3\ndir 0 84 a.txt/4/1 empty/3/2 ...");
+        expect(t, "dir.cut", ptfilesdo(r, "dir 7 30 0;dir 7 30 1;dir 7 30 2;dir 7 30 3;dir 7 30 4;"
+                                          "dir 7 10 1;dir 7 24 1;dir 7 0 0;dir 7 30 -1"),
+               "dir 0 30 a.txt/4/1 ...\ndir 0 30 empty/3/2 ...\ndir 0 27 sub/3/3\ndir 0 0\n"
+               "dir 0 0\ndir 0 10 ...\ndir 0 24 ...\ndir 0 0\ndir 0 0");
+        expect(t, "dir.walk", ptfilesdo(r, "walk 7 29;walk 7 40;walk 7 400"),
+               "walk 0  a.txt/4 empty/3 sub/3\nwalk 0  a.txt/4 empty/3 sub/3\n"
+               "walk 0  a.txt/4 empty/3 sub/3");
+        // As it was at the first, while it is walked: none is missed or twice
+        expect(t, "dir.changed", ptfilesdo(r,
+                   "dir 7 40 0;unlink 5 a.txt;mkdir 5 zz;dir 7 40 1;dir 7 40 2;walk 7 400"),
+               "dir 0 40 a.txt/4/1 ...\nunlink 0\nmkdir 0\ndir 0 40 empty/3/2 ...\n"
+               "dir 0 27 sub/3/3\nwalk 0  empty/3 sub/3 zz/3");
+        // A cookie without a list, as after dup: from where it says
+        expect(t, "dir.cookie", ptfilesdo(r, "open 5 . 0 2 r 0;dir 8 27 1;dir 5 27 1;dir 50 9 0;"
+                                             "dir 1 9 0;open 5 empty 0 2 r 0;dir 9 99 0"),
+               "open 0 8\ndir 0 27 sub/3/2\ndir 0 27 sub/3/2\ndir 8\ndir 52\nopen 0 9\ndir 0 0");
+        // Its lists go as the next is made, and with it
+        i64 regioncount = ptregions();
+        ptfilesdo(r, "open 5 sub 0 2 r 0;walk 10 99;walk 10 99;close 10");
+        expect(t, "dir.regions", istr(&a, ptregions() - regioncount), "0");
+        expect(t, "dir.gone", ptfilesdo(r, "rmdir 5 empty;dir 9 99 0;stat 9;pstat 9 . 0;"
+                                           "pstat 9 x 0"),
+               "rmdir 0\ndir 44\nstat 44\npstat 44\npstat 44");
+        plugfree(r->p);
+    }
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        os_mkdirs(r->os, r->x, ptpath(&a, "/w/many"));
+        for (i32 i = 0; i <= 300; i++) {
+            ptmade(r, concat(&a, "/w/many/", istr(&a, i)), "");
+        }
+        Str s = ptfilesdo(r, "open 5 many 0 2 r 0;walk 7 100");
+        i32 n = 0;
+        for (Cut c = cut(s, ' '); c.ok; c = cut(c.tail, ' ')) {
+            n += endswith(c.head, "/4");
+        }
+        expect(t, "dir.many", istr(&a, n + endswith(s, "/4")), "301");
+        plugfree(r->p);
+    }
+
+    // Making, removing and renaming
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        expect(t, "make", ptfilesdo(r,
+                   "mkdir 5 d;mkdir 5 d;mkdir 5 a.txt;mkdir 5 no/d;mkdir 5 d/e/;mkdir 5 a.txt/x;"
+                   "rmdir 5 d;rmdir 5 none;rmdir 5 a.txt;rmdir 5 d/e;rmdir 5 d/;"
+                   "unlink 5 sub;unlink 5 sub/;unlink 5 none;unlink 5 a.txt/;unlink 5 a.txt"),
+               "mkdir 0\nmkdir 20\nmkdir 20\nmkdir 44\nmkdir 0\nmkdir 44\n"
+               "rmdir 55\nrmdir 44\nrmdir 54\nrmdir 0\nrmdir 0\n"
+               "unlink 31\nunlink 31\nunlink 44\nunlink 54\nunlink 0");
+        ptmade(r, "/w/a.txt", "hello");
+        ptmade(r, "/w/c.txt", "cc");
+        expect(t, "rename", ptfilesdo(r,
+                   "rename 5 a.txt 5 c.txt;rename 5 none 5 q;rename 5 c.txt 5 empty;"
+                   "rename 5 empty 5 c.txt;rename 5 empty 5 sub;rename 5 sub 5 sub/in;"
+                   "rename 5 sub 5 empty;rename 5 empty 5 empty;rename 5 c.txt 3 own.txt;"
+                   "rename 5 c.txt/ 5 q;rename 3 own.txt 5 none/q;rename 3 own.txt 5 q/;"
+                   "rename 50 a 5 b;rename 5 a 50 b;rename 5 a 1 b"),
+               "rename 0\nrename 44\nrename 31\n"
+               "rename 54\nrename 55\nrename 28\n"
+               "rename 0\nrename 0\nrename 0\n"
+               "rename 44\nrename 44\nrename 54\n"
+               "rename 8\nrename 8\nrename 54");
+        expect(t, "renamed", concat(&a, ptdata(r, "/p/x/own.txt"), ptdata(r, "/w/empty/b.txt")),
+               "hellobb");
+        // Making links and setting times aren't provided
+        expect(t, "notsup", ptfilesdo(r,
+                   "link 5 l;symlink 5 l;ptimes 5 a.txt;link 50 l;symlink 50 l;ptimes 50 l"),
+               "link 58\nsymlink 58\nptimes 58\nlink 8\nsymlink 8\nptimes 8");
+        // A file's number is its path's, and no other's
+        expect(t, "same", ptfilesdo(r,
+                   "open 3 own.txt 0 0 r 0;same 7 own.txt 0;same 7 . 0;same 3 . 0"),
+               "open 0 7\nsame 0 1\nsame 0 0\nsame 0 1");
+        plugfree(r->p);
+    }
+
+    // Numbers: the lowest free, 64 at most, one for another's, and the
+    // terminal's, which a file may have
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        expect(t, "fds.lowest", ptfilesdo(r,
+                   "open 5 a.txt 0 0 r 0;open 5 a.txt 0 0 r 0;close 7;close 7;open 5 sub 0 2 r 0;"
+                   "close 4;prestat 4;open 5 a.txt 0 0 r 0;close 4;close 50;close -1"),
+               "open 0 7\nopen 0 8\nclose 0\nclose 8\nopen 0 7\n"
+               "close 0\nprestat 8\nopen 0 4\nclose 0\nclose 8\nclose 8");
+        expect(t, "fds.renumber", ptfilesdo(r,
+                   "read 8 2;renumber 8 7;read 7 2;read 8 1;renumber 7 7;read 7 1;renumber 7 50;"
+                   "renumber 50 7;renumber 1 7;poll 7 1;poll 7 2;poll 0 1;poll 50 1"),
+               "read 0 he\nrenumber 0\nread 0 ll\nread 8\nrenumber 0\nread 0 o\nrenumber 8\n"
+               "renumber 8\nrenumber 58\npoll 0 0 1 0\npoll 0 0 2 0\npoll 0 0 1 1\npoll 0 8 1 0");
+        expect(t, "fds.renumber.closes", ptfilesdo(r,
+                   "open 5 a.txt 0 0 r 0;renumber 4 7;read 7 9"),
+               "open 0 4\nrenumber 0\nread 0 hello");
+        expect(t, "fds.renumber.closed", istr(&a, ptopens(r->os)), "1");
+        // Over the terminal's: written to the file until it is closed
+        expect(t, "fds.stdout", ptfilesdo(r,
+                   "open 5 out.txt 0 1 w 0;renumber 4 1;write 1 filed%0a;fdstat 1;close 1;"
+                   "write 1 logged%0a;fdstat 1;close 1;write 1 logged2%0a"),
+               "open 0 4\nrenumber 0\nwrite 0 6\nfdstat 0 4 0 6291813 0\nclose 0\n"
+               "write 0 7\nfdstat 0 2 0 134217792 0\nclose 0\nwrite 0 8");
+        expect(t, "fds.stdout.file", ptdata(r, "/w/out.txt"), "filed\n");
+        expect(t, "fds.stdout.logged", concat(&a, ptlogged(&a, r->p, "logged"),
+                                              ptlogged(&a, r->p, "filed")), "10");
+        Buf b(&a, 4096);
+        for (i32 i = 0; i < 65; i++) {
+            print(&b, "open 5 a.txt 0 0 r 0;");
+        }
+        Str s = ptfilesdo(r, concat(&a, finish(&b), "close 9;open 5 a.txt 0 0 r 0;"
+                                                    "open 5 sub 0 2 r 0"));
+        expect(t, "fds.most", cuthead(s, find(s, "open 0 69")),
+               "open 0 69\nopen 33\nopen 33\nclose 0\nopen 0 9\nopen 33");
+        expect(t, "fds.open", istr(&a, ptopens(r->os)), "64");
+        plugunload(r->p, r->x, ptdone, &r->seen);
+        expect(t, "fds.closed", istr(&a, ptopens(r->os)), "0");
+        expect(t, "fds.closing", istr(&a, r->fs->closing || r->fs->closer), "0");
+        plugfree(r->p);
+    }
+
+    // They last from call to call, and go with the instance
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a, "init", "open 5 a.txt 0 0 r 0;read 7 1");
+        expect(t, "lasts", ptfilesdo(r, "read 7 1"), "read 0 e");
+        expect(t, "lasts.init", ptlogged(&a, r->p, "init: open 0 7 read 0 h"), "1");
+        expect(t, "lasts.next", ptfilesdo(r, "read 7 9"), "read 0 llo");
+        expect(t, "lasts.open", istr(&a, ptopens(r->os)), "2");  // the main instance's too
+        r->os->now += 2*PLUG_IDLE;  // the worker's
+        ptfilesrun(r);
+        expect(t, "lasts.worker", istr(&a, ptopens(r->os)), "1");
+        plugfree(r->p);
+        expect(t, "lasts.gone", istr(&a, ptopens(r->os)), "0");
+    }
+
+    // Where a call may not wait: what only looks at a number does, and the
+    // rest is ENOTSUP
+    {
+        Str      script = "read 7 1;pread 7 1 0;write 7 x;pwrite 7 x 0;stat 7;stat 5;dir 5 99 0;"
+                          "sync 7;size 7 1;alloc 7 0 9;seek 7 0 2;open 5 a.txt 0 0 r 0;"
+                          "pstat 5 a.txt 0;mkdir 5 q;rmdir 5 q;unlink 5 a.txt;rename 5 a.txt 5 b;"
+                          "readlink 5 a.txt 9;seek 7 1 0;tell 7;fdstat 7;prestat 3;read 7 0;"
+                          "flags 7 0;advise 7 0;dir 7 99 0;renumber 7 8;close 7";
+        Str      want   = "read 58 pread 58 write 58 pwrite 58 stat 58 stat 58 dir 58 "
+                          "sync 58 size 58 alloc 58 seek 58 open 58 "
+                          "pstat 58 mkdir 58 rmdir 58 unlink 58 rename 58 "
+                          "readlink 58 seek 0 1 tell 0 1 fdstat 0 4 0 6291815 0 prestat 0 1 / "
+                          "read 0  flags 0 advise 0 dir 54 renumber 8 close 0";
+        Arena    a      = perm;
+        PtFiles *r      = ptfiles(&a, "init", "open 5 a.txt 0 0 rw 0");
+        Buf      b(&a, 2048);
+        JsonOut  w      = {&b};
+        putobject(&w);
+        putstrkey(&w, "query", script);
+        putend(&w);
+        plugsubmit(r->p, PJ_SEARCHENC, finish(&b), 0, "s1", 1);
+        ptfilesrun(r);
+        expect(t, "nowait.codec", ptlinewith(r->p, "encode: "), concat(&a, "encode: ", want));
+        plugfree(r->p);
+
+        // The same in fini, of what a call before it opened
+        r = ptfiles(&a, "fini", script);
+        ptfilesdo(r, "open 5 a.txt 0 0 rw 0");
+        plugunload(r->p, r->x, ptdone, &r->seen);
+        expect(t, "nowait.fini", ptlinewith(r->p, "fini: "), concat(&a, "fini: ", want));
+        expect(t, "nowait.kept", ptdata(r, "/w/a.txt"), "hello");
+        expect(t, "nowait.closed", istr(&a, ptopens(r->os)), "0");
+        plugfree(r->p);
+    }
+
+    // Jobs that workers are at, when a call is cancelled or a file system
+    // doesn't respond: a file stays open until its worker is done with it,
+    // is no other's meanwhile, and one opened for nobody is closed
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        ptfilesdo(r, "open 5 a.txt 0 0 rw 0;read 7 1");
+        FsPool *q = r->fs->pool;
+        q->manual = 1;
+
+        expect(t, "jobs.waits", ptfilesdo(r, "read 7 100000"), "(waits for file)");
+        i32 at = fsbegin(q);
+        plugcancel(&r->p->slots[1], {});
+        expect(t, "jobs.cancelled", ptfilesrun(r), "read 11");
+        PlugFile *f = r->p->slots[1].inst->fds[7];
+        expect(t, "jobs.held", concat(&a, istr(&a, f->refs), istr(&a, f->busy)), "21");
+        expect(t, "jobs.busy", ptfilesdo(r, "read 7 100000;pread 7 1 0;write 7 x;stat 7;sync 7;"
+                                            "seek 7 0 2;tell 7;close 7;read 7 1"),
+               "read 10\npread 10\nwrite 10\nstat 10\nsync 10\nseek 10\ntell 0 1\nclose 0\nread 8");
+        expect(t, "jobs.notclosed", istr(&a, ptopens(r->os)), "1");
+        ptfilesend(r, at);  // the worker's read, of a file still open
+        expect(t, "jobs.closing", istr(&a, r->fs->closer), "1");
+        ptfilespool(r);
+        expect(t, "jobs.closed", istr(&a, ptopens(r->os)), "0");
+
+        // Queued yet, it is taken back at once
+        ptfilesall(r, "open 5 a.txt 0 0 rw 0;read 7 1");
+        ptfilesdo(r, "write 7 late");
+        plugcancel(&r->p->slots[1], {});
+        expect(t, "jobs.unqueued", ptfilesrun(r), "write 11");
+        expect(t, "jobs.unqueued.file", istr(&a, r->p->slots[1].inst->fds[7]->refs), "1");
+        ptfilespool(r);
+        expect(t, "jobs.unwritten", ptdata(r, "/w/a.txt"), "hello");
+
+        // Opened for a call that is gone
+        ptfilesdo(r, "open 5 made 0 1 w 0");
+        at = fsbegin(q);
+        plugcancel(&r->p->slots[1], {});
+        expect(t, "jobs.open.cancelled", ptfilesrun(r), "open 11");
+        ptfilesend(r, at);
+        expect(t, "jobs.open.made", concat(&a, ptdata(r, "/w/made"), istr(&a, ptopens(r->os))),
+               "2");
+        ptfilespool(r);
+        expect(t, "jobs.open.closed", istr(&a, ptopens(r->os)), "1");
+
+        // Listed for a call that is gone, in a region that goes too
+        i64 regioncount = ptregions();
+        ptfilesdo(r, "dir 5 99 0");
+        at = fsbegin(q);
+        plugcancel(&r->p->slots[1], {});
+        expect(t, "jobs.dir.cancelled", ptfilesrun(r), "dir 11");
+        ptfilesend(r, at);
+        expect(t, "jobs.dir.regions", istr(&a, ptregions() - regioncount), "0");
+
+        // A file system that doesn't respond: the call goes on, others on
+        // the file don't, and what the worker did counts once it is back
+        ptfilesdo(r, "write 7 JJ;pread 7 9 0");
+        at = fsbegin(q);
+        r->os->now += FS_STUCK;
+        fstick(q, r->x, r->os->now);
+        expect(t, "jobs.stuck", ptfilesrun(r), "write 73\npread 10");
+        i64 writes = r->fs->writes;
+        ptfilesend(r, at);
+        expect(t, "jobs.stuck.counts", istr(&a, r->fs->writes-writes), "1");
+        ptfilesdo(r, "pread 7 9 0");
+        ptfilespool(r);
+        expect(t, "jobs.stuck.after", ptfilesrun(r), "pread 0 hJJlo");
+
+        // The plugin unloaded while a worker has its file
+        ptfilesdo(r, "read 7 100000");
+        at = fsbegin(q);
+        plugunload(r->p, r->x, ptdone, &r->seen);
+        expect(t, "jobs.unloaded", istr(&a, ptopens(r->os)), "1");
+        plugfree(r->p);
+        ptfilesend(r, at);
+        ptfilespool(r);
+        expect(t, "jobs.unloaded.closed", istr(&a, ptopens(r->os)), "0");
+    }
+
+    // Closing by jobs: many at once by one, those let go meanwhile by the
+    // next, again if the pool gave one up, and left to the end once it quit
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        Buf      b(&a, 4096);
+        for (i32 i = 0; i < 64; i++) {
+            print(&b, "open 5 a.txt 0 0 r 0;");
+        }
+        ptfilesdo(r, finish(&b));
+        FsPool *q = r->fs->pool;
+        q->manual = 1;
+        i64 was = r->fs->serial;
+        expect(t, "close.calls", ptfilesdo(r, "close 7;close 8;close 9"),
+               "close 0\nclose 0\nclose 0");
+        plugunload(r->p, r->x, ptdone, &r->seen);
+        expect(t, "close.one", concat(&a, istr(&a, r->fs->serial-was), istr(&a, ptopens(r->os))),
+               "164");
+        ptfilespool(r);
+        expect(t, "close.all", concat(&a, istr(&a, r->fs->serial-was), istr(&a, ptopens(r->os))),
+               "20");
+        plugfree(r->p);
+
+        r = ptfiles(&a);
+        ptfilesdo(r, "open 5 a.txt 0 0 r 0;open 5 a.txt 0 0 r 0");
+        q = r->fs->pool;
+        q->manual = 1;
+        ptfilesdo(r, "close 7");
+        r->os->now += FS_STUCK;
+        fstick(q, r->x, r->os->now);  // too long in the queue
+        expect(t, "close.again", concat(&a, istr(&a, r->fs->closer), istr(&a, !!r->fs->closing)),
+               "01");
+        ptfilesdo(r, "read 8 1");
+        ptfilespool(r);
+        ptfilesrun(r);
+        ptfilespool(r);
+        expect(t, "close.again.done", istr(&a, ptopens(r->os)), "1");
+        plugunload(r->p, r->x, ptdone, &r->seen);
+        fsquit(q, "it stops", r->x);
+        expect(t, "close.quit", concat(&a, istr(&a, r->fs->closer), istr(&a, !!r->fs->closing)),
+               "01");
+        plugfree(r->p);
+
+        r = ptfiles(&a);
+        ptfilesdo(r, "open 5 a.txt 0 0 r 0");
+        fsquit(r->fs->pool, "it stops", r->x);
+        plugunload(r->p, r->x, ptdone, &r->seen);  // no job can be had now
+        expect(t, "close.none", concat(&a, istr(&a, r->fs->closer), istr(&a, !!r->fs->closing)),
+               "01");
+        plugfree(r->p);
+    }
+
+    // The names of paths, for each system
+    {
+        Arena a = perm;
+        expect(t, "name.posix", wasiname(&a, "/a/b\\c", 0), "/a/b\\c");
+        expect(t, "name.drive", wasiname(&a, "C:/Users/me", 1), "/C:/Users/me");
+        expect(t, "name.back", wasiname(&a, "C:\\Users", 1), "/C:/Users");
+        expect(t, "name.share", wasiname(&a, "//h/s/x", 1), "/h/s/x");
+        expect(t, "name.relative", wasiname(&a, "..\\x", 1), "../x");
+    }
+}
 static void testplugpass(Test *t)
 {
     testplugunits(t);
@@ -2742,6 +3668,7 @@ static void testplugpass(Test *t)
     testplugservice(t);
     testplugnet(t);
     testplugwasi(t);
+    testplugfiles(t);
     testplugfetching(t);
     testplugrelay(t);
     Arena  perm = t->perm;  // none of it kept past these tests
@@ -4025,15 +4952,6 @@ static Str ptrename(Arena *a, Str wasm, iz func, Str name)
     ptleb(&r, sect.len);
     print(&r, finish(&sect));
     return finish(&r);
-}
-
-static i64 ptregions()  // reserved now
-{
-    i64 n = 0;
-    for (Region *e = regions.head; e; e = e->next) {
-        n++;
-    }
-    return n;
 }
 
 // A judgment's failure in a module with line info, and what its trace

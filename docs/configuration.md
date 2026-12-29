@@ -1268,8 +1268,9 @@ context at a task boundary it chooses, with a summary it writes,
 the agent that waits for them, and `mail` does so with new mail in your
 own inbox, which it lets the agent read). A
 plugin may also be built with wasi-libc, Rust's std, Go or Emscripten,
-for WASI preview 1, whose output goes to its log: `plugins/README.md`
-says how, with a recipe for embedding an interpreter such as Lua.
+for WASI preview 1, whose output goes to its log, and whose files, but
+Emscripten's, are those of the folders below: `plugins/README.md` says
+how, with a recipe for embedding an interpreter such as Lua.
 
     [plugin nogrep]
     setting.root = /src/mono

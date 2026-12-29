@@ -215,7 +215,9 @@ module, and stops with a hint if not. To name them:
 
 A plugin may also be built with a language's runtime, on WASI preview
 1 (prospero.h, "WASI"): its stdout and stderr go to the plugin's log,
-and its clocks, sleeps and allocator work. `prospero_add_plugin` builds
+its clocks, sleeps and allocator work, and so do its files, but
+Emscripten's: `fopen`, `std::fs` and `os` reach the folders `fs_*` do,
+relative paths being in the plugin's own. `prospero_add_plugin` builds
 freestanding C only; build these with their own tools, and put the
 module in the plugins folder.
 
@@ -227,8 +229,11 @@ module in the plugins folder.
   With Homebrew (`brew install llvm lld wasi-libc`), the sysroot is
   `$(brew --prefix)/share/wasi-sysroot`. That LLVM has no compiler-rt
   builtins for wasm32, which a few functions need (nanosleep, and so
-  sleep): link with `-nodefaultlibs -lc` and do without them (poll
-  waits too), or `brew install wasi-runtimes`, which adds them.
+  sleep, and `fclose`, whose lock brings that in): link with
+  `-nodefaultlibs -lc` and do without them (poll waits too; for
+  `fclose`, define a `__muloti4` that traps, as
+  [libc.c](../tests/plugins/libc.c) does), or
+  `brew install wasi-runtimes`, which adds them.
   wasi-sdk has all of this in one.
 - Rust, as a cdylib, its handlers `#[no_mangle] pub extern "C"`, its
   imports in an `extern "C"` block with
@@ -275,10 +280,11 @@ module in the plugins folder.
   Its libc always imports from `env` the syscalls WASI lacks
   (removing and renaming files, for instance): no flag removes them,
   and Prospero links them, failing with ENOSYS, as the plugin's log
-  says when it loads. What else it leaves for JavaScript doesn't load,
-  and the log names it, such as `_emscripten_system` for `system()`:
-  don't call it, or define it in C. For setjmp, or C++'s exceptions,
-  add `-fwasm-exceptions -sSUPPORT_LONGJMP=wasm
+  says when it loads. It opens no files either: use `fs_*`. What else
+  it leaves for JavaScript doesn't load, and the log names it, such as
+  `_emscripten_system` for `system()`: don't call it, or define it in
+  C. For setjmp, or C++'s exceptions, add
+  `-fwasm-exceptions -sSUPPORT_LONGJMP=wasm
   -sWASM_LEGACY_EXCEPTIONS=0`: Prospero runs only the standard
   exception instructions, and these are emcc's whole way to them (no
   `-mllvm` flags, no `-lsetjmp`, which are for clang with wasi-libc).

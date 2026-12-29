@@ -159,6 +159,7 @@ for name in ["returns", "zeroed"]:
 build(here / "imports.c", here / "imports.wasm", "-Wl,--export=imports")
 build(here / "imports.c", here / "imports64.wasm", "-Wl,--export=imports", target="wasm64")
 build(here / "testwasi.c", here / "testwasi.wasm")
+build(here / "testfiles.c", here / "testfiles.wasm")
 build(here / "testemsc.c", here / "testemsc.wasm")
 build(examples / "nogrep.c", here / "nogrep.wasm")
 build(examples / "audit.c", here / "audit.wasm")

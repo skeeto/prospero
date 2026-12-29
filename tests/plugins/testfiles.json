@@ -1,0 +1,25 @@
+{
+  "name": "testfiles",
+  "version": "1",
+  "description": "A plugin for Prospero's tests, which has files open through WASI.",
+  "settings": {
+    "init": {
+      "type": "string",
+      "description": "What prospero_init does, as tf_do's text says it."
+    },
+    "fini": {
+      "type": "string",
+      "description": "What prospero_fini does."
+    }
+  },
+  "tools": [
+    {"name": "tf_do",
+     "description": "Does what text says, replying what came of it.",
+     "parameters": {"type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"]}}
+  ],
+  "searches": [
+    {"kind": "testfiles", "label": "Test", "url": "https://plugin.test.example/"}
+  ]
+}
