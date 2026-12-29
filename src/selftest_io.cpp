@@ -2750,7 +2750,7 @@ static void testports(Selftest *t, Arena *perm, Arena scratch, Str dir)
 
 // Connections (os_net), to a port of this computer's own: what NET_*
 // records say, in their order. Such a port ends its connections by a
-// reset, and has no TLS. Servers that end them as others do, and TLS,
+// reset, but on Windows in order, and has no TLS. Servers that end them as others do, and TLS,
 // are for tests/sectrust.py.
 
 struct NetWatch {
@@ -2883,8 +2883,9 @@ static void testnet(Selftest *t, Arena *perm, Arena scratch)
         check(t, netwatch(t, n.mb, w, 5000, 1, 1, mega.len, 0, &a), "the rest once there is");
         check(t, finish(&w->got)==mega, "in order and whole");
         os_connclose(os, s->c);
-        check(t, netwatch(t, n.mb, w, 5000, 1, 1, 0, 1, &a) && w->err==HTTP_EIO && w->why.len,
-              "a server that breaks it off is an error");
+        check(t, netwatch(t, n.mb, w, 5000, 1, 1, 0, 1, &a) &&
+                 (HOST_WINDOWS ? w->err==HTTP_OK : w->err==HTTP_EIO && w->why.len),
+              "a server that breaks it off is an error, where a port's does");
         os_netclose(os, c);
         mailwait(n.mb, 100);
         Mail m = mailtake(n.mb);
@@ -3307,6 +3308,7 @@ static b32 nwtls(NetSeen *w)    { return w->ups > 1; }
 static b32 nwsent(NetSeen *w)   { return w->sents > 0; }
 static b32 nw100k(NetSeen *w)   { return w->got.len >= 100000; }
 static b32 nw1000(NetSeen *w)   { return w->got.len >= 1000; }
+static b32 nwlast(NetSeen *w)   { return w->got.len >= 100004; }
 static b32 nw4(NetSeen *w)      { return w->got.len >= 4; }
 static b32 nwover(NetSeen *w)   { return w->ends > 0; }
 static b32 nwnever(NetSeen *)   { return 0; }
@@ -3417,12 +3419,18 @@ static void testnets(Selftest *t, Arena *perm, Arena scratch)
         check(t, connwatch(os, sm, s, 5000, haseof), "os_netshut ends what the server reads");
         os_connwrite(os, s->c, "last");
         os_connwrite(os, s->c, {});
-        check(t, netsee(os, cm, &w, 5000, nwover) && w.err==HTTP_OK &&
+        if (!HOST_WINDOWS) {
+            netsee(os, cm, &w, 5000, nwlast);
+            os_connclose(os, s->c);  // where a null string doesn't end a port's
+        }
+        check(t, netsee(os, cm, &w, 5000, nwover) && w.err==(HOST_WINDOWS ? HTTP_OK : HTTP_EIO) &&
                  w.got.len==100004 && w.ups==1, "but not what it sends, up to its own end");
         os_netclose(os, n);
         netsee(os, cm, &w, 100, nwnever);
         check(t, w.ends==1 && !w.after, "which is told once, and last");
-        os_connclose(os, s->c);
+        if (HOST_WINDOWS) {
+            os_connclose(os, s->c);
+        }
     }
 
     // Closed by its owner, by name this time
