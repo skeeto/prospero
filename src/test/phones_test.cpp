@@ -417,6 +417,27 @@ static void test_linksto(Test *t)
     expect(t, "webp", imagetype("RIFF1234WEBPVP8 "), "image/webp");
     expect(t, "wave", imagetype("RIFF1234WAVEfmt "), "");
     expect(t, "riff", imagetype("RIFF1"), "");
+    static u8 const bmp[26] = {'B', 'M', 70, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40};
+    expect(t, "bmp", imagetype({(u8 *)bmp, countof(bmp)}),
+           "image/bmp");
+    expect(t, "bmi", imagetype("BMI,age,name,and,more,of,a,table"), "");
+    static struct {
+        Str line;
+        Str want;
+    } const recs[] = {
+        {R"x({"seq":3,"ev":"user","text":"![A](a.png)"})x", "yes"},
+        {R"x({"seq":3,"ev":"assistant","blocks":[{"t":"think","text":"![A](a.png)"},{"t":"text","text":"No"}]})x", "no"},
+        {R"x({"seq":3,"ev":"assistant","blocks":[{"t":"text","text":"No"},{"t":"text","text":"![A](a.png)"}]})x", "yes"},
+        {R"x({"seq":3,"ev":"ask","kind":"plan","detail":"![A](a.png)"})x", "yes"},
+        {R"x({"seq":3,"ev":"ask","kind":"command","detail":"![A](a.png)"})x", "no"},
+        {R"x({"seq":3,"ev":"compact","summary":"![A](a.png)"})x", "yes"},
+        {R"x({"seq":3,"ev":"tool_result","text":"![A](a.png)"})x", "no"},
+    };
+    for (i32 i = 0; i < countof(recs); i++) {
+        Arena a   = t->perm;
+        EvRec rec = evparse(&a, recs[i].line);
+        expect(t, recs[i].line, reclinks(&rec, "a.png") ? Str("yes") : Str("no"), recs[i].want);
+    }
     expect(t, "html", imagetype("<html>"), "");
     expect(t, "nothing", imagetype({}), "");
 }

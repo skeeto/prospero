@@ -1177,7 +1177,7 @@ function newcore(bytes) {
   canvas.setAttribute('role', 'img');
   canvas.setAttribute('aria-label', 'Transcript');
   const c = cur.core = {
-    sid: cur.sid, seq: 0, got: 0, bytes, all: false, canvas, wants: {},
+    sid: cur.sid, seq: 0, got: 0, bytes, all: false, canvas, wants: {}, sides: [],
     started: false, waited: 0, ended: false,
   };
   cur.state = null;
@@ -1301,7 +1301,7 @@ function heard(c, m) {
       picture(c, k);
     }
     if (j.zoom) viewimage(j.zoom);
-    if (j.side) c.side = j.side.id;
+    if (j.side) c.sides = j.side.rows;
     if (j.link) linksheet(j.link.url);
     if (j.hint) toast(sentence(j.hint.text));
     if (j.press) presssheet(c, j.press);
@@ -1393,7 +1393,7 @@ if (seen) {
 
 // Fingers on it. Down and up go on as they are, but for one that moves
 // to the right, which pulls out the list of sessions, but where it moves
-// code back that is scrolled sideways (side).
+// code back that is scrolled sideways (sides).
 
 function listen(c) {
   const canvas = c.canvas;
@@ -1412,7 +1412,8 @@ function listen(c) {
       first = {id: e.pointerId, x: e.clientX, y: e.clientY};
       pull = null;
       moved = false;
-      c.side = null;
+      const y = c.size[1] - (canvas.getBoundingClientRect().bottom - e.clientY)*(devicePixelRatio || 1);
+      first.side = c.sides.some((y0, i) => i%2 === 0 && y >= y0 && y < c.sides[i+1]);
     }
     try {
       canvas.setPointerCapture(e.pointerId);
@@ -1422,8 +1423,7 @@ function listen(c) {
   const move = e => {
     if (first && e.pointerId === first.id) {
       const dx = e.clientX - first.x, dy = e.clientY - first.y;
-      if (!moved && dx > 12 && dx > 2*Math.abs(dy) && e.pointerType !== 'mouse' &&
-          c.side !== (first.id & 0x7fffffff)) {
+      if (!moved && dx > 12 && dx > 2*Math.abs(dy) && e.pointerType !== 'mouse' && !first.side) {
         tell(CANCEL, e);
         pull = puller(0);
       }

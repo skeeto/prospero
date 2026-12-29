@@ -496,8 +496,9 @@ static Str capnames[] = {
     "share",           // share {sid, on}: phones may see a session and its
                        // subagents, and steer them as far as its sandbox
                        // reaches, until on 0, or once none had it open for
-                       // a day; its asks then wait with no deadline, and
-                       // close leaves it running. A phone's commands name
+                       // a day; its asks then wait for [mobile]
+                       // ask_timeout at least, and close leaves it
+                       // running. A phone's commands name
                        // it (phone), as do the user and answer records and
                        // the queue's items they make, and are held to what
                        // phonegate allows. A message has a name of its own

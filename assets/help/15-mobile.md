@@ -107,7 +107,8 @@ tooltip says what mobile devices may do and which one is connected.
   [`[mobile] ask_timeout`](settings:mobile#ask_timeout) says otherwise,
   and as you write an answer its time starts over. Then it is denied, or
   a question skipped, and the agent goes on without it, so that it isn't
-  stuck until morning if you fall asleep. At 0 it waits until you answer.
+  stuck until morning if you fall asleep. At 0 it waits until you answer,
+  as it does where its own timeout in `[guard]` or `[desktop]` is 0.
   In Plan mode, questions and the plan itself always do.
 - A notification at the computer tells of what waits as well
   ([`[ui] notify`](settings:ui#notify)), whether the session is open

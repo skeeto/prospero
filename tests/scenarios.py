@@ -41229,7 +41229,7 @@ def phone_picture(t):
     try:
         t.host.mkdir(at("sub"))
         for name, data in (("a.png", PNG), (("sub", "b c.webp"), webp), ("big.png", big),
-                           ("my_e.gif", gif), ("other.png", PNG), ("text.png", "no image"),
+                           ("my_e.gif", gif), ("other.png", PNG), ("text.png", "BMI,age,of,many,people,as,text\n"),
                            ("empty.png", ""), (("..", "out.png"), PNG)):
             t.host.write(at(*(name if isinstance(name, tuple) else (name,))), data)
         sid, other = sharesess(t, h), sharesess(t, h)

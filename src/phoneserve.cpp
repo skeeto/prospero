@@ -861,12 +861,18 @@ static void srvpage(PhoneServer *sv, PhoneConn *p, Arena scratch, HttpAsk *r)
 // An image's type, by how it begins, if it's one that browsers show.
 static Str imagetype(Str head)
 {
+    // Text may begin with BM too: two fields that are 0, and its header's
+    // size, one of a few
+    b32 bmp = startswith(head, "BM") && head.len>=26 && !(head[6] | head[7] | head[8] | head[9]) &&
+              !(head[15] | head[16] | head[17]) &&
+              (head[14]==12 || head[14]==40 || head[14]==52 || head[14]==56 || head[14]==64 ||
+               head[14]==108 || head[14]==124);
     return startswith(head, "\x89PNG\r\n\x1a\n") ? Str("image/png") :
            startswith(head, "\xff\xd8\xff")      ? Str("image/jpeg") :
            startswith(head, "GIF8")              ? Str("image/gif") :
            startswith(head, "RIFF") && startswith(cuthead(head, head.len<8 ? head.len : 8), "WEBP")
                                                  ? Str("image/webp") :
-           startswith(head, "BM")                ? Str("image/bmp") : Str{};
+           bmp                                   ? Str("image/bmp") : Str{};
 }
 
 // Whether a message's Markdown has src as a link's destination, or an
@@ -908,6 +914,11 @@ static b32 reclinks(EvRec *rec, Str src)
 {
     if (rec->ev==EV_USER || rec->ev==EV_NOTICE) {
         return linksto(jsonstr(jsonget(rec->root, "text")), src);
+    } else if (rec->ev == EV_ASK) {
+        return jsonstr(jsonget(rec->root, "kind"))=="plan" &&
+               linksto(jsonstr(jsonget(rec->root, "detail")), src);
+    } else if (rec->ev == EV_COMPACT) {
+        return linksto(jsonstr(jsonget(rec->root, "summary")), src);
     } else if (rec->ev != EV_ASSISTANT) {
         return 0;
     }
@@ -983,9 +994,11 @@ static void srvread(PhoneServer *sv, PhoneConn *p, Arena scratch)
     putintkey(&w.json, "off", p->off);
     putintkey(&w.json, "max", FILES_PART);
     p->cmd    = srvcommand(sv, id, evend(&w)) ? id : 0;
+    p->by     = p->by ? p->by : os_ticks(sv->os) + 30*sv->sec;  // for this part
     sv->slow |= !p->cmd;  // the engine is busy: again in a moment (srvtick)
 }
 
+static Str const srvcloses = "Prospero is closing";
 static Str const srvnopic = "no message of the session shows such a picture";
 
 static void srvpicture(PhoneServer *sv, PhoneConn *p, Arena scratch)
@@ -1008,13 +1021,15 @@ static void srvpicture(PhoneServer *sv, PhoneConn *p, Arena scratch)
 static void srvpart(PhoneServer *sv, PhoneConn *p, Arena scratch, b32 ok, Str err, Json *j)
 {
     b32      first = p->step == SRV_WAITS;
+    p->by = 0;
     Unbase64 u     = unbase64(&scratch, jsonstr(jsonget(j, "data")));
     i64      size  = jsonint(jsonget(j, "size"), -1);
     i64      mtime = jsonint(jsonget(j, "mtime"), 0);
     if (first) {
         Str type = ok && u.ok ? imagetype(u.data) : Str{};
         if (!ok || !type.len || size>SRV_PICTURE) {
-            srverror(sv, p, scratch, ok ? 415 : 404,
+            b32 now = err==srvcloses || err==fsstuck || err==fsbusy;  // but not later
+            srverror(sv, p, scratch, ok ? 415 : now ? 503 : 404,
                      !ok ? err : type.len ? Str("over 32 MiB, it is too big to show")
                                           : Str("not an image that browsers show"));
             return;
@@ -1022,7 +1037,6 @@ static void srvpart(PhoneServer *sv, PhoneConn *p, Arena scratch, b32 ok, Str er
         p->size   = size;
         p->mtime  = mtime;
         p->step   = SRV_FILE;
-        p->by     = 0;
         p->tookat = os_ticks(sv->os);
         Buf b(&scratch, 512);
         httpreplyhead(&b, 200, type, size);
@@ -1071,7 +1085,6 @@ static void srvfile(PhoneServer *sv, PhoneConn *p, Arena scratch)
     srvimage(sv, p, scratch);
 }
 
-static Str const srvcloses = "Prospero is closing";
 static Str const srvoff    = "mobile access is switched off at the computer";
 
 // The engine's reply to one of the server's commands. As it stops it
@@ -1468,6 +1481,8 @@ static void srvlost(PhoneServer *sv, Arena scratch)
         b32 asks = p->step==SRV_WAITS || (p->step==SRV_STREAM && p->state!=ST_FEED);
         if (asks && p->what==REQ_STREAM && p->sid.len) {
             srvask(sv, p, scratch);
+        } else if (p->src.len && p->path.len && (p->step==SRV_WAITS || p->step==SRV_FILE)) {
+            p->cmd = 0;  // the part again (srvtick)
         }
     }
 }
@@ -2004,8 +2019,7 @@ static void phonesopen(Session *s, Arena scratch, i64 id)
     mailpost(ph->sv->in, PHONES_STATE, (u64)id, {}, 0);
 }
 
-// What came of a read for the server, which waits no longer than a while
-// if its mailbox has no room for it.
+// What came of a read for the server.
 static void phonesfiled(Engine *e, Arena scratch, i64 id, Str line, Str err)
 {
     PhoneServer *sv = e->phones ? e->phones->sv : 0;
@@ -2013,7 +2027,7 @@ static void phonesfiled(Engine *e, Arena scratch, i64 id, Str line, Str err)
         line = replyline(&scratch, {}, os_time(e->os), id, 0,
                          err.len ? err : Str("cannot read the file"));
     }
-    if (sv) {
+    if (sv) {  // or it is lost, and asked for again (srvlost)
         mailpost(sv->in, PHONES_REPLY, (u64)id, line, 0);
     }
 }
@@ -2029,7 +2043,7 @@ static void phonesfile(Engine *e, Arena scratch, i64 id, Json *j, Str line)
     put.run   = fsengine;
     put.arg   = line;
     put.paths = {&mark, 1, 1};
-    Str why = "Prospero is closing";
+    Str why = srvcloses;
     if (!e->quitting) {
         FsPool *fs = enginefs(e);
         put.ctx = &e->fsenv;

@@ -370,13 +370,16 @@ static InlineShow inlineshow(Gui *g, Arena *a, ImgWhere *at, Str src, f32 width)
         iz rootlen = inlineallowed(g, r.at.key) ? -1 : r.at.rootlen;
         e = PHONEPAGE && !at->seq ? 0 : inlinemake(g, r.at.key, at->host, r.at.path, rootlen);
         if (e && PHONEPAGE) {
-            e->spec = os_reserve(g->os, INLINE_PATHMAX + 4096);
+            e->spec = os_reserve(g->os, 4096 + src.len + at->base.len);
             Arena k = e->spec ? newarena(e->spec) : Arena{};
             e->code = e->spec ? clone(&k, src) : Str{};
+            e->base = e->spec ? clone(&k, at->base) : Str{};
             e->seq  = at->seq;
         }
         if (!e) {
-            g->inl.missed = 1;  // laid out again once one is made
+            // Laid out again once one is made, as a message is anyway
+            // once it's in the log
+            g->inl.missed |= !PHONEPAGE || at->seq;
             return r;  // no room: its alt text
         }
     }

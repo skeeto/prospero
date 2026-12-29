@@ -1925,7 +1925,8 @@ struct InlineImg {
     i32         lang;    // chartlang's
     Region     *spec;
     Str         code;    // in spec. An image's source, on the page for phones,
-    i64         seq;     //   which asks for it by its message's record
+    i64         seq;     //   which asks for it by its message's record,
+    Str         base;    //   and the folder as that has it, likewise
     ChartTable *table;   // in raw, once read
     u32         ver;     // its table's, new with each (Charts.vers)
 };

@@ -30,8 +30,8 @@
 //   {"link":{"url"}}                a link was tapped
 //   {"hint":{"text"}}               why nothing came of a tap
 //   {"press":{...}}                 a long press: what is there to copy
-//   {"side":{"id"}}                 that finger went down on code which
-//                                   scrolls back to the left
+//   {"side":{"rows":[y0,y1,...]}}   where on the canvas, from the top, code
+//                                   lies that scrolls back to the left
 //   {"field":{"key","hint","text","max"}} text to be typed in the page's
 //                                   box, for the question that key names
 //   {"note":{"req","plan"}}         likewise, to deny an ask with it
@@ -162,6 +162,7 @@ struct Page {
 
     u64      statesum; // what was told last, so that only a change is
     u64      placesum;
+    u64      sidesum;
 };
 
 
@@ -264,14 +265,14 @@ static void pagelinked(Gui *g, JsonOut *w, InlineImg *e)
     putkey(w, "src");
     putstr(w, e->code);
     putkey(w, "root");
-    putstr(w, takehead(inlinepath(e), e->rootlen));
+    putstr(w, e->base);
 }
 
 // A picture that a message links, for its box, likewise (inline.cpp).
 static void pagepicture(Gui *g, InlineImg *e)
 {
     Arena   a = newarena(g->cmdr);
-    Buf     b(&a, 512 + 6*(e->code.len + e->pathlen));
+    Buf     b(&a, 512 + 6*(e->code.len + e->base.len));
     JsonOut w = {&b};
     pagemsg(&w, "picture");
     putintkey(&w, "id", e->id);
@@ -284,7 +285,7 @@ static void pagepicture(Gui *g, InlineImg *e)
 static void pagepicturewhole(Gui *g, InlineImg *e)
 {
     Arena   a = newarena(g->cmdr);
-    Buf     b(&a, 512 + 6*(e->code.len + e->pathlen));
+    Buf     b(&a, 512 + 6*(e->code.len + e->base.len));
     JsonOut w = {&b};
     pagemsg(&w, "zoom");
     pagelinked(g, &w, e);
@@ -754,6 +755,32 @@ static i32 pagewideat(Gui *g, f64 x, f64 y)
     return -1;
 }
 
+// Where those lie that a finger moving right scrolls back, as drawn just
+// now: the script has to know before one goes down, as it pulls out the
+// sessions by itself.
+static void pagesides(Gui *g)
+{
+    Arena   a = g->frame;
+    Buf     b(&a, 128 + 32*countof(g->page->wide));
+    JsonOut w = {&b};
+    pagemsg(&w, "side");
+    putkey(&w, "rows");
+    putarray(&w);
+    for (i32 i = 0; i < countof(g->page->wide); i++) {
+        PageWide *e = &g->page->wide[i];
+        if (e->v==g->view && e->seen==g->total.frames-1 && e->x>0) {
+            putint(&w, (i64)e->a.y);
+            putint(&w, (i64)e->z.y);
+        }
+    }
+    putend(&w);
+    u64 sum = hash(finish(&b));
+    if (sum != g->page->sidesum) {
+        g->page->sidesum = sum;
+        pagesend(g, &w);
+    }
+}
+
 // Scroll the one under the finger. Whether it went all the way.
 static b32 panside(Gui *g, f64 d)
 {
@@ -884,14 +911,6 @@ static void pandown(Gui *g, i32 id, f64 x, f64 y, f64 t)
     p->vel    = 0;
     p->hist[p->nhist++] = {t, y};
     p->wide = moving ? -1 : pagewideat(g, x, y);
-    if (p->wide>=0 && page->wide[p->wide].x>0) {
-        Arena   a = newarena(g->cmdr);
-        Buf     b(&a, 128);
-        JsonOut w = {&b};
-        pagemsg(&w, "side");
-        putintkey(&w, "id", id);
-        pagesend(g, &w);
-    }
     if (moving) {
         p->raw   = p->over!=0 ? panunband(p->over, page->size.h) : 0;
         p->state = PAN_DRAG;  // it stops what moves, and is no tap
@@ -1407,6 +1426,7 @@ static void pageframe(Gui *g)
     g->total.frames++;
     pagestate(g);
     pageplace(g);
+    pagesides(g);
 }
 
 // One turn of the page's loop, at each of the display's frames that it

@@ -2746,7 +2746,11 @@ static ImgWhere *msgimages(View *v, i32 i, ImgWhere *w)
     w->host = v->imghost;
     w->win  = v->imgwin;
     w->base = v->imgbaselen<0 ? msgcwd(v, i) : Str{v->imgbase, v->imgbaselen};
-    w->seq  = v->msgs[i].prov ? 0 : v->msgs[i].seq;
+    // Phones get those of these alone (reclinks)
+    i32 role = v->msgs[i].role;
+    b32 has  = role==VIEW_USER || role==VIEW_ASSISTANT || role==VIEW_NOTE || role==VIEW_ASK ||
+               role==VIEW_COMPACT;
+    w->seq   = has && !v->msgs[i].prov ? v->msgs[i].seq : 0;
     // No folder, or none on its host, as a container's /work on Windows
     return w->base.len && pathroot(w->base, w->win)>0 ? w : 0;
 }
