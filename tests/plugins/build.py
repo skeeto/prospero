@@ -169,6 +169,7 @@ build(examples / "ntfy.c", here / "ntfy.wasm")
 build(examples / "watch.c", here / "watch.wasm")
 build(examples / "checkpoint.c", here / "checkpoint.wasm")
 build(examples / "inbox.c", here / "inbox.wasm")
+build(examples / "mail.c", here / "mail.wasm")
 for macro in ["UNSTABLE", "WASINAME", "ENV", "EMSCJS", "EMSCJMP", "MEMORY", "WRONGSIG", "UNKNOWN"]:
     build(here / "refused.c", here / f"refused-{macro.lower()}.wasm",
           f"-D{macro}=1", "-Wl,--export=prospero_on_tool_call",

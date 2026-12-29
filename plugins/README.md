@@ -3,8 +3,8 @@
 A plugin is a WebAssembly module that Prospero runs in a sandbox:
 [prospero.h](prospero.h) is its ABI, [prospero_util.h](prospero_util.h)
 a small standard library to build a plugin in C on (below), and
-[examples](examples) has nine that use it (`nogrep`, `audit`, `brave`,
-`github`, `outline`, `ntfy`, `watch`, `checkpoint`, `inbox`). This
+[examples](examples) has ten that use it (`nogrep`, `audit`, `brave`,
+`github`, `outline`, `ntfy`, `watch`, `checkpoint`, `inbox`, `mail`). This
 directory is also a small CMake project for building plugins, which
 configures nothing of Prospero itself, so a plugin's own project can
 fetch it rather than copy the headers.
@@ -71,7 +71,8 @@ in, which it does only once there is TLS:
     i32 r = prospero_net_write(h, auth, (i32)sizeof(auth)-1,
                                PROSPERO_FILL|PROSPERO_BASE64);
 
-A plugin delivered to a remote or a container has none there.
+A plugin delivered to a remote or a container has none there. `mail`,
+[below](#building-the-examples), is an example of all this.
 
 ## Use from a plugin's project
 
@@ -501,16 +502,16 @@ What to know:
 
 ## Building the examples
 
-As a project of its own, this directory builds the nine examples:
+As a project of its own, this directory builds the ten examples:
 
     $ cmake -S plugins -B build
     $ cmake --build build
 
 `-DPROSPERO_PLUGIN_EXAMPLES=OFF` leaves them out. Fetched by another
 project, it builds them only if that option is on. Installing them puts
-all nine into the plugins folder, each to be set up in Settings.
+all ten into the plugins folder, each to be set up in Settings.
 
-All nine work in this version of Prospero: `nogrep`; `audit`, which
+All ten work in this version of Prospero: `nogrep`; `audit`, which
 writes `audit.jsonl` in its own folder, `plugins/data/audit` in the
 state directory; `brave`, a codec that makes web searches into
 requests to Brave's Search API and reads their results, while
@@ -641,3 +642,56 @@ longer. After each message it writes to a file when that was sent, and
 the next call asks for all since then, less those told already. The tool
 runs in another instance, so it names its session to the service in a
 file too.
+
+`mail` has new mail in your own inbox come to the agent, over IMAP, and
+shows how a plugin holds a connection open (`prospero_net_open`). Once
+an agent calls its tool `mail_watch`, each message that comes is a
+notice in that session, with who it's from, its subject, its date and
+its UID, and starts a turn as `inbox`'s do. Up to 16 sessions may have
+it at once, each until its agent calls the tool with `stop`. With
+`mail_read {uid}` the agent reads the text of one, up to 32 KiB, without
+its attachments. The plugin can only read: it opens the inbox for
+nothing else (`EXAMINE`), so a message it shows stays unread:
+
+    [plugin mail]
+    setting.host     = imap.example.com
+    setting.user     = me@example.com
+    setting.password = env:MAIL_PASSWORD
+    remote = no
+
+Your provider's help names the host, under IMAP, which some have you
+turn on first in their settings. The password is most often not the one
+you sign in with, but an app password: one made on the provider's web
+site for this alone, which usually needs two-step sign-in turned on, and
+can be revoked by itself. A provider that takes nothing but a sign-in in
+the browser (OAuth) doesn't work with it: Microsoft 365 and Outlook.com
+are such. `remote = no` keeps it from remotes and containers, where a
+plugin has no connections.
+
+`setting.security` is `tls` unless set, on port 993. `starttls` is for a
+server that begins in the clear, on port 143, and changes to TLS: if it
+doesn't, the plugin doesn't log in. `none` sends the password and the
+mail as they are, so it's only for a server on this computer, such as a
+bridge that decrypts your mail. `setting.port` is for a port other than
+these. A server whose certificate this computer doesn't trust is
+refused, and the plugin's log says so, as it says what the server
+answered to a wrong password. It's tried again after a second, and then
+ever less often, up to 5 minutes apart: turn the plugin off if the
+password will stay wrong, as some providers lock an account for that.
+
+Anyone who knows your address can write to your agent. What `inbox` says
+of that goes for this one too: the agent is told that a message is from
+outside, which is no protection, and with nobody watching, a message
+might have it do whatever the session may do without asking. `mail_read`
+also shows it whatever else is in the inbox, codes to sign in with among
+them.
+
+Its service logs in once, and waits for the server to speak up (`IDLE`),
+through call after call. Nearly all servers can do that, and the log
+says so of one that can't. Which message is the next to tell of is in a
+file for each session, so that what came while Prospero wasn't running
+is told once it is, and none twice unless Prospero is stopped just as it
+tells of one. The notice names the newest 20 at most, and says so if
+there were more. If the server numbers its messages anew
+(`UIDVALIDITY`), nobody can say which are new, and the session is told
+that instead.

@@ -1252,7 +1252,7 @@ agent and its background jobs' output, for both of these, a compaction
 of the session's context before its next request, by Prospero's
 summarizer or with a summary the plugin gives, and for its own work,
 notices for any agent. The plugin ABI, a small
-library to write one in C on, and nine examples are in `plugins/` of
+library to write one in C on, and ten examples are in `plugins/` of
 the source (`prospero.h`, `prospero_util.h`, and `plugins/examples`,
 where `nogrep` refuses recursive greps of a huge
 tree, with a hint to use its index instead, `audit` writes each tool
@@ -1263,9 +1263,10 @@ definitions in one of the agent's files, `ntfy` notifies you
 through ntfy when a session asks you something or ends its turn,
 `watch` tells the agent when a background job's output has the lines
 it's waiting for, `checkpoint` lets the agent compact its own
-context at a task boundary it chooses, with a summary it writes, and
+context at a task boundary it chooses, with a summary it writes,
 `inbox` has messages sent from your phone, by a script or by mail wake
-the agent that waits for them). A
+the agent that waits for them, and `mail` does so with new mail in your
+own inbox, which it lets the agent read). A
 plugin may also be built with wasi-libc, Rust's std, Go or Emscripten,
 for WASI preview 1, whose output goes to its log: `plugins/README.md`
 says how, with a recipe for embedding an interpreter such as Lua.
