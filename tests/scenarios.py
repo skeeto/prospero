@@ -271,11 +271,13 @@ class SshHost:
 
     def sh(self, script, check=True):
         # The script goes base64-encoded through cmd.exe, which mangles
-        # quotes and percent signs
+        # quotes and percent signs, or if it's long on stdin, as cmd.exe
+        # takes command lines of 8191 characters at most
         b = base64.b64encode(script.encode()).decode()
+        long = len(b) > 7000
         cmd = (f"w64devkit\\bin\\sh.exe -c \"export PATH=$HOME/w64devkit/bin:$PATH; "
-               f"echo {b} | base64 -d | sh\"")
-        r = self.ssh(cmd)
+               f"{'' if long else f'echo {b} | '}base64 -d | sh\"")
+        r = self.ssh(cmd, input=b if long else None)
         if check and r.returncode:
             raise RuntimeError(f"remote script failed: {script}\n{r.stderr}")
         return r.stdout
@@ -36266,6 +36268,174 @@ def plugin_inbox_two(t):
             b.close()
         rc = a.close()
     t.check(rc == 0, f"headless exit {rc}")
+
+
+class NetPeer:
+    """The far end of a plugin's connections, each its own row in rows:
+    "got" bytes, and "end", None while it's open, else "end" or "broken".
+    It greets each with "hi", and says "end" and ends it at a line "bye".
+    While hold is set it reads nothing. One that is mute never says a
+    word."""
+
+    def __init__(self, addr, mute=False):
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 16)
+        self.sock.bind((addr, 0))
+        self.sock.listen(8)
+        self.addr, self.port = self.sock.getsockname()
+        self.hold = threading.Event()
+        self.go = threading.Event()
+        self.rows = []
+        self.conns = []
+        self.mute = mute
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        with contextlib.suppress(OSError):
+            while True:
+                c = self.sock.accept()[0]
+                self.conns.append(c)
+                self.rows.append({"got": 0, "end": None})
+                threading.Thread(target=self.serve, args=(c, self.rows[-1]), daemon=True).start()
+
+    def serve(self, c, row):
+        try:
+            if not self.mute:
+                c.sendall(b"hi\r\n")
+            while True:
+                if self.hold.is_set():
+                    self.go.wait()
+                b = c.recv(1 << 16)
+                row["got"] += len(b)
+                if b == b"bye\n":
+                    c.sendall(b"end")
+                    c.shutdown(socket.SHUT_WR)
+                if not b:
+                    row["end"] = "end"
+                    break
+        except OSError:
+            row["end"] = "broken"
+
+    def ended(self, t, i, timeout=5):
+        """How connection i ended, within timeout seconds."""
+        end = time.monotonic() + timeout
+        while len(self.rows) <= i or not self.rows[i]["end"]:
+            t.check(time.monotonic() < end, f"connection {i} is over: {self.rows}")
+            time.sleep(0.02)
+        return self.rows[i]["end"]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.go.set()
+        for c in [self.sock, *self.conns]:
+            c.close()
+
+
+def netaddr(t):
+    """The address of this computer's that a server for the harness is to
+    listen at: its own, or for XP the LAN's."""
+    return urllib.parse.urlsplit(t.host.url).hostname
+
+
+def netforward(t, port):
+    """Have a Windows host's own port lead to the same one here."""
+    if isinstance(t.host, SshHost) and not isinstance(t.host, XpHost):
+        subprocess.run(["ssh", "-S", t.host.ctl, "-O", "forward", "-R",
+                        f"{port}:127.0.0.1:{port}", t.host.host], check=True,
+                       capture_output=True)
+
+
+def netquit(t, h):
+    began = time.monotonic()
+    rc = h.close()
+    took = time.monotonic() - began
+    t.check(rc == 0 and took < 2, f"quit in {took:.1f} s, exit {rc}")
+
+
+@scenario(bound=50)
+def plugin_net(t):
+    """A plugin's connections, over real sockets. One that the server
+    ended reads as ended, again and again, and closes, after which there
+    is none. A write that the call's time cut off, the server reading
+    nothing, says so, and to close it then waits for nothing: the server
+    finds a part, and the end. A trap ends the instance's connections,
+    and so do a reload while the service reads, and quitting, which wait
+    for none: not for a read, a write that's stuck, or a server that
+    doesn't answer to TLS."""
+    addr = netaddr(t)
+    base = t.host.read(t.config)
+
+    def begin(srv, *service, wait=None, **kw):
+        netforward(t, srv.port)
+        t.host.write(t.config, base)
+        plugin(t, "x", "testnet", service="|".join(service).replace("PEER", f"{addr} {srv.port}"),
+               **kw)
+        h = t.headless()
+        if wait:
+            plugwait(h, "x", lambda p: p.get("service", {}).get("waiting") == wait)
+        return h
+
+    def logged(want, timeout=10):
+        end = time.monotonic() + timeout
+        while want not in pluglog(t, "x"):
+            t.check(time.monotonic() < end, f"no {want!r} in {pluglog(t, 'x')!r}")
+            time.sleep(0.02)
+
+    with NetPeer(addr) as srv:
+        h = begin(srv, "open PEER 2;line 1 99 5000;write 1 0 bye\\n;line 1 99 5000;read 1 99 5000;"
+                  "read 1 99 5000;line 1 99 0;close 1;close 1;read 1 9 0;write 1 0 x;open PEER 2;"
+                  "return 0", "trap", _tool_timeout=10)
+        try:
+            logged("service 1: open 1 line 4: hi\\r\\n write 0 line 3: end read 0 read 0 "
+                   "line 0 close 0 close 0 read -2 write -2 open 1")
+            t.check(srv.ended(t, 0) == "end", "it was closed in order")
+            srv.ended(t, 1)
+            logged("its service failed")
+        finally:
+            netquit(t, h)
+
+    # A write cut off
+    with NetPeer(addr) as srv:
+        srv.hold.set()
+        h = begin(srv, "open PEER 2;line 1 99 5000;big 1 16000000 0;close 1;return 0",
+                  _tool_timeout=1)
+        try:
+            logged("service 1: open 1 line 4: hi\\r\\n big -10 close 0", 5)
+            srv.go.set()
+            srv.ended(t, 0)
+            t.check(0 < srv.rows[0]["got"] < 16000000, f"a part: {srv.rows}")
+        finally:
+            netquit(t, h)
+
+    # A reload, and quitting, while one waits
+    with NetPeer(addr) as srv:
+        h = begin(srv, "open PEER 2;line 1 99 5000;read 1 99 -1", wait="connection")
+        try:
+            t.check(h.call("plugins", reload="x").get("ok") == 1, "reloaded")
+            srv.ended(t, 0)
+            logged("service 1: open 1 line 4: hi\\r\\n read -10")
+            end = time.monotonic() + 5
+            while len(srv.rows) < 2:
+                t.check(time.monotonic() < end, "it connects again")
+                time.sleep(0.02)
+            plugwait(h, "x", lambda p: p.get("service", {}).get("waiting") == "connection")
+        finally:
+            netquit(t, h)
+        srv.ended(t, 1)
+    with NetPeer(addr) as srv:
+        srv.hold.set()
+        h = begin(srv, "open PEER 2;line 1 99 5000;big 1 16000000 0", wait="connection")
+        netquit(t, h)
+        srv.go.set()
+        srv.ended(t, 0)
+    with NetPeer(addr, mute=True) as srv:
+        h = begin(srv, "open PEER 1", wait="connection")
+        while not srv.rows or not srv.rows[0]["got"]:  # its hello
+            time.sleep(0.02)
+        netquit(t, h)
+        srv.ended(t, 0)
 
 
 GH_TOKEN = "ghp-test-0f1e2d3c4b5a"
