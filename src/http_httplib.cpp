@@ -33,6 +33,10 @@
 // main_edgetest.cpp tests this through calls of its own (EDGE_TEST).
 // Elsewhere mbedTLS decides.
 //
+// It also does TLS for the connections of main_posix.cpp (os_net), which
+// owns their sockets and does the waiting: tlsedge_*, at the end. Whom to
+// trust is decided by the same steps as for https.
+//
 // This is free and unencumbered software released into the public domain.
 #define CPPHTTPLIB_EXPECT_100_THRESHOLD 0  // never wait for "100 Continue"
 #include <httplib.h>
@@ -79,6 +83,14 @@ enum {
     EDGE_TRUST,    // the server's certificate was refused
 };
 
+// What is known of a server's certificate, for one handshake
+struct EdgeTrust {
+    std::string host;               // whom it is to be for
+    std::string untrusted;          // why it was refused, if it was
+    bool        trusted   = false;  // the system took it (macOS),
+    long        overruled = 0;      // whatever mbedTLS had against it
+};
+
 struct Edge {
     std::mutex       mu;
     bool             cancelled = false;
@@ -86,40 +98,64 @@ struct Edge {
     int              dupfd     = -1;       // its socket, once a body goes out
 
     // The request's thread only
-    bool        met   = false;      // a connection has shaken hands,
-    bool        again = false;      // and the client began another
-    std::string untrusted;          // why the server's certificate was
-                                    // refused, if it was
-    bool        trusted   = false;  // the system took it (macOS),
-    long        overruled = 0;      // whatever mbedTLS had against it
+    bool      met   = false;  // a connection has shaken hands,
+    bool      again = false;  // and the client began another
+    EdgeTrust trust;
 };
 
-// Store msg as the error, cut short at a character boundary if need be.
-static void edgeerr(HttpEdgeReq *r, std::string const &msg)
+// Store msg, null-terminated, cut short at a character boundary if need be.
+static void edgetell(char *err, ptrdiff_t cap, std::string const &msg)
 {
-    if (r->errcap > 0) {
-        size_t n = msg.size() < (size_t)r->errcap-1 ? msg.size() : r->errcap-1;
+    if (cap > 0) {
+        size_t n = msg.size() < (size_t)cap-1 ? msg.size() : (size_t)cap-1;
         for (; n<msg.size() && n && (msg[n]&0xc0)==0x80; n--) {}
-        memcpy(r->err, msg.data(), n);
-        r->err[n] = 0;
+        memcpy(err, msg.data(), n);
+        err[n] = 0;
     }
 }
 
+static void edgeerr(HttpEdgeReq *r, std::string const &msg)
+{
+    edgetell(r->err, r->errcap, msg);
+}
+
+static void edgeinit()
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        psa_crypto_init();
+        mbedtls_ssl_list_ciphersuites();  // makes a static list, without a lock
+    });
+}
+
+// The first of the problems that mbedTLS lists, one to a line.
+static std::string edgeproblem(char const *list)
+{
+    std::string why = list ? list : "";
+    size_t      eol = why.find('\n');
+    why = why.substr(0, eol);
+    while (!why.empty() && why.back()==' ') {
+        why.pop_back();
+    }
+    return why.empty() ? "it does not verify" : why;
+}
+
 // mbedTLS's own verdict on each certificate of the chain, against the
-// system's roots that cpp-httplib loads: any problem refuses it, and the
-// first is kept as the reason.
+// system's roots: any problem refuses it, and the first is kept as the
+// reason.
+static bool edgepreverify(EdgeTrust *e, httplib::tls::VerifyContext const &v)
+{
+    if (!v.preverify_ok && e->untrusted.empty()) {
+        e->untrusted = edgeproblem(v.error_string);
+    }
+    return v.preverify_ok;
+}
+
+// mbedTLS decides whom a client trusts.
 static void edgembedtls(httplib::Client *cli, Edge *e)
 {
     cli->set_server_certificate_verifier([e](httplib::tls::VerifyContext const &v) {
-        if (!v.preverify_ok && e->untrusted.empty()) {
-            std::string why = v.error_string ? v.error_string : "";
-            while (!why.empty() && (why.back()=='\n' || why.back()==' ')) {
-                why.pop_back();
-            }
-            size_t eol = why.find('\n');  // one line per problem: the first
-            e->untrusted = why.empty() ? "it does not verify" : why.substr(0, eol);
-        }
-        return v.preverify_ok;
+        return edgepreverify(&e->trust, v);
     });
     cli->set_session_verifier([e](httplib::tls::session_t) {
         e->met = true;
@@ -248,16 +284,54 @@ static std::string edgetrust(EdgeSec *s, mbedtls_x509_crt const *chain,
     return why;
 }
 
+#if EDGE_TEST
+static bool edgemute;  // tests only: the system isn't asked, and nobody notices
+#endif
+
 // Have the system decide on the server's chain, once mbedTLS reaches the
 // leaf (depth 0), after the rest, whose verdicts give way to this one.
-// The leaf comes first in the list of what the server sent. Without the
-// frameworks, mbedTLS decides alone.
+// The leaf comes first in the list of what the server sent.
 //
-// A verifier can overrule mbedTLS only with cpp-httplib's verification
-// off, which leaves the verifiers as the only check. So the first checks
-// the name too, and the second, after the handshake, that the system
-// took this server's leaf, and that mbedTLS found nothing more since: it
-// looks last at whether the key is meant for how the server used it.
+// A verifier can overrule mbedTLS only where its verdict isn't required,
+// which leaves the two steps here as the only check. So this one checks
+// the name too, and edgejudged has to be asked after the handshake.
+static bool edgejudge(EdgeSec *s, EdgeTrust *e, httplib::tls::VerifyContext const &v)
+{
+    e->overruled |= v.error_code;
+    if (v.depth > 0) {
+        return true;
+    } else if (!httplib::tls::verify_hostname(v.cert, e->host.c_str())) {
+        e->untrusted = "it is not for " + e->host;
+        return false;
+    }
+    #if EDGE_TEST
+    if (edgemute) {
+        return true;
+    }
+    #endif
+    e->untrusted = edgetrust(s, (mbedtls_x509_crt const *)v.cert, e->host);
+    e->trusted   = e->untrusted.empty();
+    return e->trusted;
+}
+
+// Whether, after a handshake, the system took this server's leaf in it,
+// and mbedTLS found nothing more since: it looks last at whether the key
+// is meant for how the server used it.
+static bool edgejudged(EdgeTrust *e, httplib::tls::session_t t)
+{
+    long more = httplib::tls::get_verify_result(t) & ~e->overruled;
+    bool ok   = e->trusted && !more;
+    if (!ok && e->untrusted.empty()) {
+        e->untrusted = e->trusted ? edgeproblem(httplib::tls::verify_error_string(more).c_str())
+                                  : "the system gave no verdict on it";
+    }
+    e->trusted   = false;  // for this handshake alone
+    e->overruled = 0;
+    return ok;
+}
+
+// Have the system decide whom a client trusts, or without the frameworks
+// mbedTLS alone.
 static void edgeverify(httplib::Client *cli, Edge *e)
 {
     EdgeSec *s = edgesec();
@@ -265,27 +339,15 @@ static void edgeverify(httplib::Client *cli, Edge *e)
         edgembedtls(cli, e);
         return;
     }
-    std::string host = cli->host();
+    e->trust.host = cli->host();
     cli->enable_server_certificate_verification(false);
-    cli->set_server_certificate_verifier([s, e, host](httplib::tls::VerifyContext const &v) {
-        e->overruled |= v.error_code;
-        if (v.depth > 0) {
-            return true;
-        } else if (!httplib::tls::verify_hostname(v.cert, host.c_str())) {
-            e->untrusted = "it is not for " + host;
-            return false;
-        }
-        e->untrusted = edgetrust(s, (mbedtls_x509_crt const *)v.cert, host);
-        e->trusted   = e->untrusted.empty();
-        return e->trusted;
+    cli->set_server_certificate_verifier([s, e](httplib::tls::VerifyContext const &v) {
+        return edgejudge(s, &e->trust, v);
     });
     cli->set_session_verifier([e](httplib::tls::session_t t) {
-        bool ok = e->trusted && !(httplib::tls::get_verify_result(t) & ~e->overruled);
-        e->trusted   = false;  // for this handshake alone
-        e->overruled = 0;
-        e->met       = true;
-        return ok ? httplib::SSLVerifierResponse::CertificateAccepted
-                  : httplib::SSLVerifierResponse::CertificateRejected;
+        e->met = true;
+        return edgejudged(&e->trust, t) ? httplib::SSLVerifierResponse::CertificateAccepted
+                                        : httplib::SSLVerifierResponse::CertificateRejected;
     });
 }
 #elif EDGE_TEST
@@ -314,8 +376,7 @@ static bool edgebody(Edge *e, int sock)
 
 extern "C" void *httpedge_new()
 {
-    static std::once_flag once;
-    std::call_once(once, [] { psa_crypto_init(); });
+    edgeinit();
     return new Edge;
 }
 
@@ -467,8 +528,8 @@ extern "C" int httpedge_run(void *p, HttpEdgeReq *r)
         edgeerr(r, "aborted");
         return EDGE_ABORT;
     }
-    if (!e->untrusted.empty()) {
-        edgeerr(r, "the server's certificate is not trusted: " + e->untrusted);
+    if (!e->trust.untrusted.empty()) {
+        edgeerr(r, "the server's certificate is not trusted: " + e->trust.untrusted);
         return EDGE_TRUST;
     }
     if (e->again) {
@@ -486,6 +547,211 @@ extern "C" int httpedge_run(void *p, HttpEdgeReq *r)
     }
     edgeerr(r, msg);
     return EDGE_IO;
+}
+
+
+// TLS on a socket of the caller's, which does not block, for one thread
+// at a time. These never wait: where the network has to be waited for,
+// they say for what.
+enum {
+    TLSEDGE_READ  = -1,  // again once the socket can be read
+    TLSEDGE_WRITE = -2,  // again once it can be written, with the same bytes
+    TLSEDGE_FAIL  = -3,  // it broke: err says why
+};
+
+struct TlsEdge {
+    int                     fd;
+    httplib::tls::ctx_t     ctx = nullptr;
+    httplib::tls::session_t t   = nullptr;
+    EdgeTrust               trust;
+    #ifdef __APPLE__
+    EdgeSec                *sec = nullptr;  // null: mbedTLS decides
+    #endif
+    bool                    dead = false;   // no more to be said over it
+    char                   *err;
+    ptrdiff_t               errcap;
+};
+
+extern "C" void tlsedge_free(void *p)
+{
+    TlsEdge *e = (TlsEdge *)p;
+    httplib::tls::free_session(e->t);
+    httplib::tls::free_context(e->ctx);
+    delete e;
+}
+
+// A client's side of TLS with a server whose certificate is to be for
+// host, a name or an IP address. Nothing is sent yet. What fails later is
+// described in err, null-terminated. Null if there is no memory.
+extern "C" void *tlsedge_new(int fd, char const *host, char *err, ptrdiff_t errcap)
+{
+    namespace tls = httplib::tls;
+    edgeinit();
+    TlsEdge *e = new TlsEdge;
+    e->fd         = fd;
+    e->err        = err;
+    e->errcap     = errcap;
+    e->trust.host = host;
+    e->ctx        = tls::create_client_context();
+    if (!e->ctx) {
+        tlsedge_free(e);
+        return nullptr;
+    }
+
+    bool required = true;  // mbedTLS's verdict stands
+    tls::VerifyCallback verify = [e](tls::VerifyContext const &v) {
+        return edgepreverify(&e->trust, v);
+    };
+    #ifdef __APPLE__
+    e->sec = edgesec();
+    if (e->sec) {
+        required = false;
+        verify   = [e](tls::VerifyContext const &v) {
+            return edgejudge(e->sec, &e->trust, v);
+        };
+    }
+    #endif
+    if (required) {
+        #if EDGE_TEST && !defined(__APPLE__)
+        if (edgeanchors.empty()) {
+            tls::load_system_certs(e->ctx);
+        } else {
+            tls::load_ca_file(e->ctx, edgeanchors.c_str());
+        }
+        #else
+        tls::load_system_certs(e->ctx);  // without any, none is trusted
+        #endif
+    }
+    tls::set_verify_client(e->ctx, required);
+    tls::set_verify_callback(e->ctx, verify);
+
+    // The server isn't told an address (RFC 6066), and so mbedTLS doesn't
+    // check it, which tlsedge_shake does
+    e->t = tls::create_session(e->ctx, fd);
+    if (!e->t || (!httplib::detail::is_ip_address(host) &&
+                  !tls::set_sni(e->t, host, required))) {
+        tlsedge_free(e);
+        return nullptr;
+    }
+    return e;
+}
+
+// What went wrong, in words.
+static std::string tlswhy(httplib::tls::TlsError const &e)
+{
+    if (e.code == httplib::tls::ErrorCode::SyscallError) {
+        return e.sys_errno ? strerror(e.sys_errno) : "the server hung up without TLS's goodbye";
+    } else if (e.backend_code == (uint64_t)-MBEDTLS_ERR_SSL_INVALID_RECORD) {
+        return "what the server sent is not TLS";
+    }
+    return httplib::tls::error_string(e.backend_code);
+}
+
+// Whether the server is whom the certificate is to be for, and trusted,
+// after the handshake.
+static bool tlstrusted(TlsEdge *e)
+{
+    #ifdef __APPLE__
+    if (e->sec) {
+        return edgejudged(&e->trust, e->t);
+    }
+    #endif
+    auto cert = httplib::tls::get_peer_cert(e->t);
+    if (!cert || httplib::tls::get_verify_result(e->t)) {
+        return false;
+    } else if (!httplib::tls::verify_hostname(cert, e->trust.host.c_str())) {
+        e->trust.untrusted = "it is not for " + e->trust.host;
+        return false;
+    }
+    return true;
+}
+
+// Shake hands, called again as it says until it returns none of
+// TLSEDGE_*, but EDGE_OK, EDGE_CONNECT or EDGE_TRUST, the last two with
+// a description. Only after EDGE_OK is anything read or written.
+extern "C" int tlsedge_shake(void *p)
+{
+    using httplib::tls::ErrorCode;
+    TlsEdge               *e = (TlsEdge *)p;
+    httplib::tls::TlsError r = httplib::tls::connect(e->t);
+    if (r.code == ErrorCode::WantRead) {
+        return TLSEDGE_READ;
+    } else if (r.code == ErrorCode::WantWrite) {
+        return TLSEDGE_WRITE;
+    } else if (r.code==ErrorCode::Success && tlstrusted(e)) {
+        return EDGE_OK;
+    }
+    e->dead = true;
+    if (e->trust.untrusted.empty() &&
+            r.backend_code==(uint64_t)-MBEDTLS_ERR_SSL_BAD_CERTIFICATE) {
+        // As for a key that isn't meant for this, which no verifier hears of
+        long flags = httplib::tls::get_verify_result(e->t);
+        e->trust.untrusted = edgeproblem(httplib::tls::verify_error_string(flags).c_str());
+    }
+    if (r.code==ErrorCode::Success || !e->trust.untrusted.empty()) {
+        std::string why = e->trust.untrusted;
+        edgetell(e->err, e->errcap, "the server's certificate is not trusted: " +
+                                    (why.empty() ? "it does not verify" : why));
+        return EDGE_TRUST;
+    }
+    bool hung = r.code==ErrorCode::SyscallError && !r.sys_errno;
+    edgetell(e->err, e->errcap, "TLS did not begin: " +
+                                (hung ? "the server hung up" : tlswhy(r)));
+    return EDGE_CONNECT;
+}
+
+static int tlswait(TlsEdge *e, httplib::tls::TlsError const &r)
+{
+    if (r.code == httplib::tls::ErrorCode::WantRead) {
+        return TLSEDGE_READ;
+    } else if (r.code == httplib::tls::ErrorCode::WantWrite) {
+        return TLSEDGE_WRITE;
+    }
+    // What came before the network failed can still be read
+    e->dead = r.code != httplib::tls::ErrorCode::SyscallError;
+    edgetell(e->err, e->errcap, tlswhy(r));
+    return TLSEDGE_FAIL;
+}
+
+// Read at most len bytes: how many there were, 0 once the server has
+// said goodbye, or TLSEDGE_*. There may be more at once, with nothing
+// left at the socket to tell of it: read until TLSEDGE_READ.
+extern "C" ptrdiff_t tlsedge_read(void *p, void *buf, ptrdiff_t len)
+{
+    TlsEdge               *e = (TlsEdge *)p;
+    httplib::tls::TlsError r;
+    if (e->dead) {
+        return TLSEDGE_FAIL;
+    }
+    ptrdiff_t n = httplib::tls::read(e->t, buf, (size_t)len, r);
+    return n<0 ? tlswait(e, r) : n;
+}
+
+// Write at least one of len bytes: how many, or TLSEDGE_*.
+extern "C" ptrdiff_t tlsedge_write(void *p, void const *buf, ptrdiff_t len)
+{
+    TlsEdge               *e = (TlsEdge *)p;
+    httplib::tls::TlsError r;
+    if (e->dead) {
+        return TLSEDGE_FAIL;
+    }
+    ptrdiff_t n = httplib::tls::write(e->t, buf, (size_t)len, r);
+    return n<=0 ? tlswait(e, r) : n;
+}
+
+// Say goodbye, all that was written being out: 0 once that is, or
+// TLSEDGE_*. (httplib::tls::shutdown doesn't say whether it is.)
+extern "C" int tlsedge_bye(void *p)
+{
+    TlsEdge *e = (TlsEdge *)p;
+    if (e->dead) {
+        return TLSEDGE_FAIL;
+    }
+    int r = mbedtls_ssl_close_notify(&((httplib::tls::impl::MbedTlsSession *)e->t)->ssl);
+    return !r                            ? 0 :
+           r==MBEDTLS_ERR_SSL_WANT_WRITE ? TLSEDGE_WRITE :
+           r==MBEDTLS_ERR_SSL_WANT_READ  ? TLSEDGE_READ
+                                         : TLSEDGE_FAIL;
 }
 
 
