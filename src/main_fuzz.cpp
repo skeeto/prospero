@@ -334,6 +334,19 @@ static b32     os_remove(Os *, Arena, Real) { return 0; }
 static iz      os_logopen(Os *, Arena, Real) { return -1; }
 static Read    os_readat(Os *, Arena *, Real, i64, iz) { return {{}, 0, READ_NOTFOUND}; }
 static iz      os_lockfile(Os *, Arena, Real) { return -1; }
+static FileOpen os_fileopen(Os *, Arena, Real, i32) { return {-1, FILE_ENOTFOUND}; }
+static iz      os_fileread(Os *, iz, i64, u8 *, iz) { return -1; }
+static b32     os_filewrite(Os *, iz, i64, Str) { return 0; }
+static Stat    os_filestat(Os *, iz) { return {}; }
+static b32     os_filesize(Os *, iz, i64) { return 0; }
+static b32     os_filesync(Os *, iz) { return 0; }
+static void    os_fileclose(Os *, iz) {}
+static Stat    os_lstat(Os *, Arena, Real) { return {}; }
+static Str     os_readlink(Os *, Arena *, Real) { return {}; }
+static i32     os_unlink(Os *, Arena, Real) { return FILE_ENOTFOUND; }
+static i32     os_rmdir(Os *, Arena, Real) { return FILE_ENOTFOUND; }
+static i32     os_rename(Os *, Arena, Real, Real) { return FILE_ENOTFOUND; }
+static Listing os_listlinks(Os *, Arena *, Real, iz, void (*)(void *), void *) { return {}; }
 
 static Read os_readat(Os *, Arena *, Str, i64, iz) { return {{}, 0, READ_NOTFOUND}; }
 static Slice<Str> os_environ(Os *, Arena *) { return {}; }

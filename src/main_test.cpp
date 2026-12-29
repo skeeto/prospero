@@ -30,6 +30,13 @@ struct VLink {
     Str    to;
 };
 
+// An open file (os_fileopen), at its handle. One removed or replaced since
+// is a VFile of its own, that no path finds (vletgo).
+struct VOpen {
+    VFile *f;    // null: free
+    i32    how;  // OF_*
+};
+
 // A canned HTTP response, for a GET of its URL.
 struct VRoute {
     VRoute *next;
@@ -55,6 +62,7 @@ struct Os {
     Str        locks[16]; // held lock files, by os_lockfile handle
     VFile     *logs[16];  // log handles index this table
     iz         nlogs;
+    VOpen      opens[64]; // open files, by os_fileopen's handles
     Slice<Str> env;       // "NAME=value" entries for os_getenv
     i64        now;       // microseconds, advanced by tests
     u64        rng;
@@ -98,6 +106,21 @@ static VFile *vfind(Os *os, Str path, b32 create)
     f->next   = os->files;
     os->files = f;
     return f;
+}
+
+// What path had goes, to other, or by itself: its open files with it.
+static void vletgo(Os *os, VFile *f, VFile *to = 0)
+{
+    for (iz i = 0; i < countof(os->opens); i++) {
+        if (os->opens[i].f != f) {
+            continue;
+        } else if (!to) {
+            to = alloc<VFile>(&os->mem);
+            *to = *f;
+            to->next = 0;
+        }
+        os->opens[i].f = to;
+    }
 }
 
 // Where path leads by the links on its way, null if they go round.
@@ -353,6 +376,7 @@ static Read os_read(Os *os, Arena *a, Str path, iz max)
 static b32 os_write(Os *os, Arena, Str path, Str data)
 {
     VFile *f = vfind(os, path, 1);
+    vletgo(os, f);
     f->data   = clone(&os->mem, data);
     f->mtime  = os_time(os);
     f->exists = 1;
@@ -519,11 +543,15 @@ static b32 os_rename(Os *os, Arena, Str from, Str to)
             g->mtime  = f->mtime;
             g->exists = 1;
             f->exists = 0;
+            vletgo(os, f, g);
         }
     }
     VFile *dst = vfind(os, to, 1);
+    vletgo(os, dst);
+    vletgo(os, src, dst);
     dst->data   = src->data;
     dst->isdir  = src->isdir;
+    dst->mtime  = src->mtime;
     dst->exists = 1;
     src->exists = 0;
     return 1;
@@ -535,6 +563,7 @@ static b32 os_remove(Os *os, Arena, Str path)
     if (!f || !f->exists) {
         return 0;
     }
+    vletgo(os, f);
     f->exists = 0;
     return 1;
 }
@@ -765,6 +794,256 @@ static iz os_logopen(Os *os, Arena scratch, Real path)
     return vlinked(os, path) ? -1 : os_logopen(os, scratch, path.path);
 }
 
+// The link that a path itself is, or null.
+static VLink *vlinkat(Os *os, Str path)
+{
+    VLink *l = os->links;
+    for (; l && !(l->from==path); l = l->next) {}
+    return l;
+}
+
+// Whether a Real has no link on it, but for its last part, which may be one.
+static b32 vplain(Os *os, Real path)
+{
+    b32 r = !cut(path.path, 0).ok;
+    for (VLink *l = os->links; l && !path.byname; l = l->next) {
+        r &= l->from==path.path || !fsunder(l->from, 0, path.path, 0);
+    }
+    return r;
+}
+
+// Whether something can be made there: also, its folder is one.
+static b32 vfolder(Os *os, Real path)
+{
+    Str    up = parentdir(path.path);
+    VFile *f  = vfind(os, up, 0);
+    return vplain(os, path) && (up=="/" || endswith(up, ":") || (f && f->exists && f->isdir));
+}
+
+// What a path itself is, STAT_LINK where it is one.
+static Stat os_lstat(Os *os, Arena, Real path)
+{
+    Stat   s = {};
+    VLink *l = vlinkat(os, path.path);
+    VFile *f = vfind(os, path.path, 0);
+    if (!vplain(os, path)) {
+        return s;
+    } else if (l) {
+        s.type = STAT_LINK;
+        s.size = l->to.len;
+    } else if (f && f->exists) {
+        s.type  = f->isdir ? STAT_DIR : STAT_FILE;
+        s.size  = f->data.len;
+        s.mtime = f->mtime;
+        s.exec  = f->exec;
+    }
+    return s;
+}
+
+static FileOpen os_fileopen(Os *os, Arena scratch, Real path, i32 how)
+{
+    FileOpen r     = {-1, FILE_OK};
+    b32      fresh = how&OF_CREATE && how&OF_NEW;
+    Stat     st    = os_lstat(os, scratch, path);
+    if (st.type && fresh) {
+        r.err = FILE_EEXIST;
+    } else if (st.type && st.type!=STAT_FILE) {
+        r.err = FILE_ETYPE;
+    } else if (!st.type && (!(how & OF_CREATE) || !vfolder(os, path))) {
+        r.err = FILE_ENOTFOUND;
+    } else if (!st.type) {
+        os_write(os, scratch, path.path, {});
+    }
+    iz slot = 0;
+    for (; slot<countof(os->opens) && os->opens[slot].f; slot++) {}
+    if (r.err || slot==countof(os->opens)) {
+        r.err = r.err ? r.err : (i32)FILE_EIO;
+        return r;
+    }
+    os->opens[slot] = {vfind(os, path.path, 0), how};
+    r.fd = slot;
+    if (how&OF_WRITE && how&OF_TRUNC) {
+        os_filesize(os, slot, 0);
+    }
+    return r;
+}
+
+static iz os_fileread(Os *os, iz fd, i64 off, u8 *buf, iz len)
+{
+    VOpen o = os->opens[fd];
+    if (off<0 || len<0 || os->failreads || (o.how&OF_WRITE && !(o.how & OF_READ))) {
+        return -1;
+    }
+    Str d = off<o.f->data.len ? cuthead(o.f->data, (iz)off) : Str{};
+    d = d.len>len ? takehead(d, len) : d;
+    copybytes(buf, d.data, d.len);
+    return d.len;
+}
+
+// A copy of a file's data, cut or grown with zeros, for it to have: what
+// it had is never written to, as tests give files literals.
+static void vresize(Os *os, VFile *f, iz len)
+{
+    iz  have = f->data.len;
+    Buf b(&os->mem, len);
+    print(&b, takehead(f->data, have<len ? have : len));
+    while (b.len < len) {
+        putbyte(&b, 0);
+    }
+    f->data  = finish(&b);
+    f->mtime = os_time(os);
+}
+
+// Fails as os_logwrite does with failwrites, and past 64 MiB.
+static b32 os_filewrite(Os *os, iz fd, i64 off, Str s)
+{
+    VFile *f = os->opens[fd].f;
+    off = off==-1 ? f->data.len : off;
+    if (off<0 || off>(1<<26)-s.len || !(os->opens[fd].how & OF_WRITE) ||
+            (os->failwrites && os->writes--<=0)) {
+        return 0;
+    }
+    iz end = (iz)off + s.len;
+    if (s.len) {
+        vresize(os, f, end>f->data.len ? end : f->data.len);
+        copybytes(f->data.data+off, s.data, s.len);
+    }
+    return 1;
+}
+
+static Stat os_filestat(Os *os, iz fd)
+{
+    Stat s = {};
+    s.type  = STAT_FILE;
+    s.size  = os->opens[fd].f->data.len;
+    s.mtime = os->opens[fd].f->mtime;
+    s.exec  = os->opens[fd].f->exec;
+    return s;
+}
+
+static b32 os_filesize(Os *os, iz fd, i64 len)
+{
+    VFile *f = os->opens[fd].f;
+    if (len<0 || len>1<<26 || !(os->opens[fd].how & OF_WRITE)) {
+        return 0;
+    }
+    vresize(os, f, (iz)len);
+    return 1;
+}
+
+static b32 os_filesync(Os *os, iz)
+{
+    os->syncs++;
+    return !os->failsync;
+}
+
+static void os_fileclose(Os *os, iz fd)
+{
+    os->opens[fd] = {};
+}
+
+static Str os_readlink(Os *os, Arena *a, Real path)
+{
+    return vplain(os, path) ? os_readlink(os, a, path.path) : Str{};
+}
+
+static void vunlink(Os *os, Str path)
+{
+    for (VLink **l = &os->links; *l; l = &(*l)->next) {
+        if ((*l)->from == path) {
+            *l = (*l)->next;
+            return;
+        }
+    }
+}
+
+static b32 vempty(Os *os, Str dir)
+{
+    b32 r = 1;
+    for (VFile *f = os->files; f; f = f->next) {
+        r &= !f->exists || f->path==dir || !fsunder(dir, 0, f->path, 0);
+    }
+    for (VLink *l = os->links; l; l = l->next) {
+        r &= !fsunder(dir, 0, l->from, 0);
+    }
+    return r;
+}
+
+static i32 os_unlink(Os *os, Arena scratch, Real path)
+{
+    switch (os_lstat(os, scratch, path).type) {
+    case STAT_MISSING: return FILE_ENOTFOUND;
+    case STAT_DIR:     return FILE_ETYPE;
+    case STAT_LINK:    vunlink(os, path.path);
+                       return FILE_OK;
+    }
+    os_remove(os, scratch, path.path);
+    return FILE_OK;
+}
+
+static i32 os_rmdir(Os *os, Arena scratch, Real path)
+{
+    i32 type = os_lstat(os, scratch, path).type;
+    if (type != STAT_DIR) {
+        return type ? FILE_ETYPE : FILE_ENOTFOUND;
+    } else if (!vempty(os, path.path)) {
+        return FILE_ENOTEMPTY;
+    }
+    os_remove(os, scratch, path.path);
+    return FILE_OK;
+}
+
+static i32 os_rename(Os *os, Arena scratch, Real from, Real to)
+{
+    i32 was = os_lstat(os, scratch, from).type;
+    i32 is  = os_lstat(os, scratch, to).type;
+    if (!was || !vfolder(os, to)) {
+        return FILE_ENOTFOUND;
+    } else if (from.path == to.path) {
+        return FILE_OK;
+    } else if (was==STAT_DIR && fsunder(from.path, 0, to.path, 0)) {
+        return FILE_EDENIED;
+    } else if (is && (was==STAT_DIR)!=(is==STAT_DIR)) {
+        return FILE_ETYPE;
+    } else if (is==STAT_DIR && !vempty(os, to.path)) {
+        return FILE_ENOTEMPTY;
+    } else if (is) {
+        vunlink(os, to.path);
+        os_remove(os, scratch, to.path);
+    }
+    for (VLink *l = os->links; l; l = l->next) {  // itself, or in the folder
+        if (fsunder(from.path, 0, l->from, 0)) {
+            l->from = concat(&os->mem, to.path, cuthead(l->from, from.path.len));
+        }
+    }
+    if (was != STAT_LINK) {
+        os_rename(os, scratch, from.path, to.path);
+    }
+    return FILE_OK;
+}
+
+static Listing os_listlinks(Os *os, Arena *a, Real path, iz max, void (*beat)(void *),
+                            void *ctx)
+{
+    Listing r = {};
+    r.ok = os_lstat(os, *a, path).type == STAT_DIR;
+    for (Dirent *e = r.ok ? os_list(os, a, path.path, LIST_LINKS) : 0; e;) {
+        Dirent *next = e->next;
+        if (beat) {
+            beat(ctx);
+        }
+        if (r.len == max) {
+            r.more = 1;
+            break;
+        }
+        e->next = r.head;
+        r.head  = e;
+        r.len++;
+        e = next;
+    }
+    return r;
+}
+
 static Str os_realpath(Os *os, Arena *a, Str path)
 {
     os->realpaths++;
@@ -785,6 +1064,7 @@ static b32 os_removetree(Os *os, Arena, Str path)
     for (VFile *f = os->files; f; f = f->next) {
         Str p = f->path;
         if (p==path || (startswith(p, path) && p.len>path.len && p[path.len]=='/')) {
+            vletgo(os, f);
             f->exists = 0;
         }
     }

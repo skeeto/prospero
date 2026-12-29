@@ -1009,6 +1009,561 @@ static void testtrees(ProcTest *p, Arena scratch)
     say(os, "trees done");
 }
 
+// Open files and links as themselves, in a folder of real path ws, by a
+// platform or the unit tests' fake. Where there are links, ws/link and
+// ws/deep/link lead to the folder outside, ws/deep/up to ws, ws/nowhere to
+// none, and ws/file to a file in outside, if links to files are there too.
+struct FileTest {
+    Selftest *t;
+    Os       *os;
+    Str       ws;
+    Str       outside;  // holds secret, "x", and sub, a folder
+    Str       how;      // which way they are opened, for the messages
+    b32       files;
+};
+
+static b32 filecheck(FileTest *f, b32 ok, Str what)
+{
+    if (!check(f->t, ok, what) && f->how.len) {
+        say(f->os, f->how);
+    }
+    return ok;
+}
+
+static Real filein(Arena *a, Str dir, Str name)
+{
+    return {join(a, dir, name), 0};
+}
+
+// Why a file does not open, or FILE_OK, closed again.
+static i32 filetry(FileTest *f, Arena scratch, Real path, i32 how)
+{
+    FileOpen r = os_fileopen(f->os, scratch, path, how);
+    if (r.fd != -1) {
+        os_fileclose(f->os, r.fd);
+    }
+    return r.fd==-1 ? r.err : (i32)FILE_OK;
+}
+
+static Str fileall(FileTest *f, Arena *a, iz fd)
+{
+    u8 *buf = allocbytes(a, 64);
+    iz  n   = os_fileread(f->os, fd, 0, buf, 64);
+    return n<0 ? Str{} : Str{buf, n};
+}
+
+// A folder's entries in byte order, "name/", "name@" for a link, or
+// "name:size", and " more" where some were left out.
+static Str linkshow(FileTest *f, Arena *a, Real dir, iz max)
+{
+    Listing l = os_listlinks(f->os, a, dir, max);
+    if (!l.ok) {
+        return "(none)";
+    }
+    Dirent **ents = alloc<Dirent *>(a, l.len+1);
+    iz       n    = 0;
+    for (Dirent *d = l.head; d; d = d->next) {
+        ents[n++] = d;
+    }
+    sort(ents, n, dirless, *a);
+    Buf b(a, 1<<10);
+    for (iz i = 0; i < n; i++) {
+        print(&b, i ? Str(" ") : Str());
+        print(&b, ents[i]->name);
+        if (ents[i]->link) {
+            print(&b, ents[i]->isdir ? Str("@/") : Str("@"));
+        } else if (ents[i]->isdir) {
+            putbyte(&b, '/');
+        } else {
+            putbyte(&b, ':');
+            print(&b, ents[i]->size);
+        }
+    }
+    print(&b, l.more ? Str(" more") : Str());
+    return finish(&b);
+}
+
+static void countbeat(void *n)
+{
+    ++*(i32 *)n;
+}
+
+static void testopenfiles(FileTest *f, Arena scratch)
+{
+    i32   rw    = OF_READ|OF_WRITE;
+    i32   make  = OF_CREATE|rw;
+    i32   fresh = OF_NEW|make;
+    Os   *os    = f->os;
+    Arena names = carve(&scratch, 1<<18);
+    Str   dir   = join(&names, f->ws, "open");
+    Real  self  = {dir, 0};
+    Real  one   = filein(&names, dir, "one");
+    Real  two   = filein(&names, dir, "two");
+    Real  sub   = filein(&names, dir, "sub");
+    Real  in    = filein(&names, dir, "sub/in");
+    Real  gone  = filein(&names, dir, "gone");
+    Real  under = filein(&names, dir, "gone/in");
+    Real  wrong = filein(&names, dir, "one/in");
+    os_mkdirs(os, scratch, self);
+    os_mkdirs(os, scratch, sub);
+
+    // What opens
+    filecheck(f, filetry(f, scratch, one, OF_READ)==FILE_ENOTFOUND &&
+              filetry(f, scratch, one, rw|OF_TRUNC)==FILE_ENOTFOUND, "a missing file opened");
+    filecheck(f, filetry(f, scratch, under, make)==FILE_ENOTFOUND &&
+              filetry(f, scratch, under, fresh)==FILE_ENOTFOUND, "a file made in no folder");
+    FileOpen a = os_fileopen(os, scratch, one, fresh);
+    if (!filecheck(f, a.fd!=-1, "a new file opened")) {
+        return;
+    }
+    filecheck(f, filetry(f, scratch, one, fresh)==FILE_EEXIST &&
+              filetry(f, scratch, sub, fresh)==FILE_EEXIST, "OF_NEW where something is");
+    filecheck(f, filetry(f, scratch, sub, OF_READ)==FILE_ETYPE &&
+              filetry(f, scratch, sub, make)==FILE_ETYPE &&
+              filetry(f, scratch, sub, rw|OF_TRUNC)==FILE_ETYPE, "a folder opened");
+    filecheck(f, filetry(f, scratch, wrong, OF_READ)==FILE_ENOTFOUND &&
+              filetry(f, scratch, wrong, make)==FILE_ENOTFOUND, "a file under a file");
+
+    // Read and written at offsets
+    u8 buf[16] = {};
+    filecheck(f, os_filewrite(os, a.fd, 0, "hello") &&
+              os_filewrite(os, a.fd, 7, "you") && fileall(f, &scratch, a.fd)=="hello\0\0you",
+              "os_filewrite at an offset, and past the end");
+    filecheck(f, os_fileread(os, a.fd, 7, buf, 2)==2 && Str(buf, 2)=="yo" &&
+              os_fileread(os, a.fd, 8, buf, 16)==2 && Str(buf, 2)=="ou",
+              "os_fileread at an offset, short at the end");
+    filecheck(f, !os_fileread(os, a.fd, 10, buf, 16) &&
+              !os_fileread(os, a.fd, (i64)1<<62, buf, 16) &&
+              !os_fileread(os, a.fd, I64MAX, buf, 16), "os_fileread past the end");
+    filecheck(f, os_fileread(os, a.fd, -1, buf, 1)==-1 &&
+              os_fileread(os, a.fd, -2, buf, 1)==-1 && !os_filewrite(os, a.fd, -2, "bad") &&
+              !os_filewrite(os, a.fd, I64MAX, "bad"), "an offset that is none");
+    Stat st = os_filestat(os, a.fd);
+    Stat by = os_lstat(os, scratch, one);
+    filecheck(f, st.type==STAT_FILE && st.size==10 && by.type==STAT_FILE &&
+              by.size==10 && st.mtime==by.mtime && st.exec==by.exec, "os_filestat");
+    filecheck(f, os_filesize(os, a.fd, 5) && fileall(f, &scratch, a.fd)=="hello" &&
+              os_filesize(os, a.fd, 7) && fileall(f, &scratch, a.fd)=="hello\0\0" &&
+              os_filesize(os, a.fd, 5) && !os_filesize(os, a.fd, -1), "os_filesize");
+    filecheck(f, os_filesync(os, a.fd), "os_filesync");
+
+    // At the end as it is then, whoever moved it, and not from then on
+    FileOpen b = os_fileopen(os, scratch, one, OF_WRITE|OF_CREATE);
+    filecheck(f, b.fd!=-1 && os_filewrite(os, a.fd, -1, "1") &&
+              os_filewrite(os, b.fd, -1, "22") && os_filewrite(os, a.fd, -1, "3") &&
+              os_filewrite(os, b.fd, 0, "J") && fileall(f, &scratch, a.fd)=="Jello1223",
+              "appended from two handles");
+    filecheck(f, os_fileread(os, b.fd, 0, buf, 1)==-1, "one open to write read");
+    os_fileclose(os, b.fd);
+    b = os_fileopen(os, scratch, one, OF_READ);
+    filecheck(f, b.fd!=-1 && !os_filewrite(os, b.fd, 0, "bad") &&
+              !os_filewrite(os, b.fd, -1, "bad") && !os_filesize(os, b.fd, 0) &&
+              os_filesync(os, b.fd) && fileall(f, &scratch, b.fd)=="Jello1223",
+              "one open to read written");
+    os_fileclose(os, b.fd);
+    filecheck(f, filetry(f, scratch, one, rw)==FILE_OK &&
+              filetry(f, scratch, one, make)==FILE_OK &&
+              filetry(f, scratch, one, OF_READ|OF_TRUNC)==FILE_OK &&
+              os_filestat(os, a.fd).size==9 &&
+              filetry(f, scratch, one, rw|OF_TRUNC)==FILE_OK && !os_filestat(os, a.fd).size,
+              "OF_TRUNC alone empties, and only to write");
+
+    // Open while its name goes to another file, or away
+    os_filewrite(os, a.fd, 0, "first");
+    filecheck(f, os_rename(os, scratch, one, two)==FILE_OK &&
+              os_lstat(os, scratch, one).type==STAT_MISSING &&
+              os_filewrite(os, a.fd, -1, "!") &&
+              os_read(os, &scratch, two, 64).data=="first!", "renamed while open");
+    os_write(os, scratch, one, "second");
+    filecheck(f, os_rename(os, scratch, one, two)==FILE_OK &&
+              os_read(os, &scratch, two, 64).data=="second" &&
+              fileall(f, &scratch, a.fd)=="first!", "another renamed over it while open");
+    os_fileclose(os, a.fd);
+    a = os_fileopen(os, scratch, two, rw);
+    b = os_fileopen(os, scratch, two, make);
+    filecheck(f, a.fd!=-1 && b.fd!=-1 && os_unlink(os, scratch, two)==FILE_OK &&
+              os_filewrite(os, b.fd, -1, "!") && fileall(f, &scratch, a.fd)=="second!",
+              "removed while open");
+    os_fileclose(os, b.fd);
+    b32 left = os_fileopen(os, scratch, two, OF_READ).err != FILE_ENOTFOUND;
+    b32 win  = HOST_WINDOWS;
+    if (left && win) {
+        say(os, "a removed file keeps its name until it is closed (before Windows 10 1709)");
+    } else {
+        filecheck(f, !left && filetry(f, scratch, two, fresh)==FILE_OK &&
+                  fileall(f, &scratch, a.fd)=="second!" &&
+                  os_unlink(os, scratch, two)==FILE_OK, "a new file in a removed one's place");
+    }
+    os_fileclose(os, a.fd);
+    filecheck(f, os_lstat(os, scratch, two).type==STAT_MISSING, "gone once closed");
+
+    // Removing and renaming, files and folders
+    Real other = filein(&names, dir, "other");
+    os_write(os, scratch, one, "1");
+    os_write(os, scratch, in, "in");
+    filecheck(f, os_unlink(os, scratch, sub)==FILE_ETYPE &&
+              os_unlink(os, scratch, gone)==FILE_ENOTFOUND &&
+              os_unlink(os, scratch, under)==FILE_ENOTFOUND &&
+              os_unlink(os, scratch, wrong)==FILE_ENOTFOUND, "os_unlink of no file");
+    filecheck(f, os_rmdir(os, scratch, sub)==FILE_ENOTEMPTY &&
+              os_rmdir(os, scratch, one)==FILE_ETYPE &&
+              os_rmdir(os, scratch, gone)==FILE_ENOTFOUND &&
+              os_rmdir(os, scratch, under)==FILE_ENOTFOUND, "os_rmdir of no empty folder");
+    filecheck(f, os_rename(os, scratch, gone, two)==FILE_ENOTFOUND &&
+              os_rename(os, scratch, one, under)==FILE_ENOTFOUND &&
+              os_rename(os, scratch, one, wrong)==FILE_ENOTFOUND,
+              "os_rename from or to nowhere");
+    filecheck(f, os_rename(os, scratch, one, sub)==FILE_ETYPE &&
+              os_rename(os, scratch, sub, one)==FILE_ETYPE, "a file and a folder swapped");
+    filecheck(f, os_rename(os, scratch, sub, filein(&names, sub.path, "x")) ==
+              FILE_EDENIED, "a folder moved into itself");
+    filecheck(f, os_rename(os, scratch, one, one)==FILE_OK &&
+              os_rename(os, scratch, sub, sub)==FILE_OK, "a name taken again");
+    filecheck(f, linkshow(f, &scratch, self, 9)=="one:1 sub/" &&
+              os_read(os, &scratch, in, 9).data=="in", "nothing lost by those");
+    os_mkdirs(os, scratch, other);
+    filecheck(f, os_rename(os, scratch, sub, other)==FILE_OK &&
+              linkshow(f, &scratch, other, 9)=="in:2" &&
+              os_lstat(os, scratch, sub).type==STAT_MISSING, "a folder over an empty one");
+    os_mkdirs(os, scratch, sub);
+    filecheck(f, os_rename(os, scratch, sub, other)==FILE_ENOTEMPTY &&
+              os_lstat(os, scratch, sub).type==STAT_DIR &&
+              linkshow(f, &scratch, other, 9)=="in:2",
+              "a folder over one not empty");
+    filecheck(f, os_rename(os, scratch, one, in)==FILE_OK &&
+              os_read(os, &scratch, in, 9).data=="1", "a file moved to another folder");
+    Real upper = filein(&names, dir, "SUB");
+    filecheck(f, os_rename(os, scratch, sub, upper)==FILE_OK &&
+              linkshow(f, &scratch, self, 9)=="SUB/ other/", "a name in another case");
+    filecheck(f, os_unlink(os, scratch, filein(&names, upper.path, "in"))==FILE_OK &&
+              os_rmdir(os, scratch, upper)==FILE_OK &&
+              os_unlink(os, scratch, filein(&names, other.path, "in"))==FILE_OK &&
+              os_rmdir(os, scratch, other)==FILE_OK && linkshow(f, &scratch, self, 9)=="",
+              "os_unlink and os_rmdir");
+
+    Real nul = {concat(&names, one.path, Str("\0x")), 0};
+    os_write(os, scratch, one, "1");
+    filecheck(f, filetry(f, scratch, nul, OF_READ)==FILE_ENOTFOUND &&
+              filetry(f, scratch, nul, make)==FILE_ENOTFOUND &&
+              os_lstat(os, scratch, nul).type==STAT_MISSING &&
+              os_unlink(os, scratch, nul)==FILE_ENOTFOUND &&
+              os_rmdir(os, scratch, nul)==FILE_ENOTFOUND &&
+              os_rename(os, scratch, nul, two)==FILE_ENOTFOUND &&
+              os_rename(os, scratch, one, nul)==FILE_ENOTFOUND &&
+              !os_readlink(os, &scratch, nul).data && !os_listlinks(os, &scratch, nul, 9).ok &&
+              os_unlink(os, scratch, one)==FILE_OK, "a path with a null byte");
+    os_rmdir(os, scratch, self);
+}
+
+// With the links: each acted on itself, and nothing beyond one reached.
+static void testselflinks(FileTest *f, Arena scratch)
+{
+    i32   make  = OF_CREATE|OF_WRITE;
+    Os   *os    = f->os;
+    b32   win   = HOST_WINDOWS;
+    Arena names = carve(&scratch, 1<<18);
+    Real  ws    = {f->ws, 0};
+    Real  plain = filein(&names, f->ws, "plain");
+    os_write(os, scratch, plain, "p");
+
+    Str want = f->files ? Str("deep/ file@ link@ nowhere@ plain:1") :
+                          Str("deep/ link@ nowhere@ plain:1");
+    i32 beats = 0;
+    filecheck(f, linkshow(f, &scratch, ws, 9)==want &&
+              os_listlinks(os, &scratch, ws, 9, countbeat, &beats).ok && beats>=4,
+              "os_listlinks");
+    filecheck(f, os_listlinks(os, &scratch, ws, 2).more &&
+              os_listlinks(os, &scratch, ws, 2).len==2 &&
+              !os_listlinks(os, &scratch, plain, 9).ok, "os_listlinks, less");
+
+    Str  tofile    = f->files ? Str("file") : Str();
+    Str  links[]   = {"link", "deep/link", "deep/up", tofile, "nowhere"};
+    Str  through[] = {"secret", "sub", "sub/deeper", "link", "new"};
+    for (iz i = 0; i < countof(links); i++) {
+        if (!links[i].len) {
+            continue;
+        }
+        Real self = filein(&names, f->ws, links[i]);
+        filecheck(f, os_lstat(os, scratch, self).type==STAT_LINK, "a link's os_lstat");
+        filecheck(f, filetry(f, scratch, self, OF_READ)==FILE_ETYPE &&
+                  filetry(f, scratch, self, make)==FILE_ETYPE &&
+                  filetry(f, scratch, self, make|OF_TRUNC)==FILE_ETYPE &&
+                  filetry(f, scratch, self, make|OF_NEW)==FILE_EEXIST, "a link opened");
+        filecheck(f, os_rmdir(os, scratch, self)==FILE_ETYPE &&
+                  os_lstat(os, scratch, self).type==STAT_LINK, "os_rmdir of a link");
+        filecheck(f, !os_listlinks(os, &scratch, self, 9).ok, "a link's os_listlinks");
+        for (iz k = 0; k < countof(through); k++) {
+            Real in = filein(&names, self.path, through[k]);
+            filecheck(f, filetry(f, scratch, in, OF_READ)==FILE_ENOTFOUND &&
+                      filetry(f, scratch, in, make)==FILE_ENOTFOUND &&
+                      filetry(f, scratch, in, make|OF_NEW)==FILE_ENOTFOUND &&
+                      filetry(f, scratch, in, OF_WRITE|OF_TRUNC)==FILE_ENOTFOUND,
+                      "a file opened through a link");
+            filecheck(f, os_lstat(os, scratch, in).type==STAT_MISSING &&
+                      !os_readlink(os, &scratch, in).data &&
+                      !os_listlinks(os, &scratch, in, 9).ok, "a file seen through a link");
+            filecheck(f, os_unlink(os, scratch, in)==FILE_ENOTFOUND &&
+                      os_rmdir(os, scratch, in)==FILE_ENOTFOUND, "removed through a link");
+            filecheck(f, os_rename(os, scratch, in, filein(&names, f->ws, "got")) ==
+                      FILE_ENOTFOUND && os_rename(os, scratch, plain, in)==FILE_ENOTFOUND,
+                      "renamed through a link");
+        }
+    }
+
+    // What each holds, null for what is no link
+    Real link = filein(&names, f->ws, "link");
+    Real file = filein(&names, f->ws, "file");
+    Str  to   = os_readlink(os, &scratch, link);
+    filecheck(f, to.data && normpath(&scratch, f->ws, to, win) ==
+              normpath(&scratch, f->outside, ".", win), "os_readlink of a link");
+    filecheck(f, !f->files || normpath(&scratch, f->ws, os_readlink(os, &scratch, file),
+              win)==join(&scratch, normpath(&scratch, f->outside, ".", win), "secret"),
+              "os_readlink of a link to a file");
+    filecheck(f, !os_readlink(os, &scratch, plain).data &&
+              !os_readlink(os, &scratch, ws).data &&
+              !os_readlink(os, &scratch, filein(&names, f->ws, "gone")).data,
+              "os_readlink of no link");
+
+    // Renamed, and renamed over, as itself
+    Real moved = filein(&names, f->ws, "deep/moved");
+    Real dir   = filein(&names, f->ws, "dir");
+    filecheck(f, os_rename(os, scratch, link, moved)==FILE_OK &&
+              os_lstat(os, scratch, moved).type==STAT_LINK &&
+              os_lstat(os, scratch, link).type==STAT_MISSING, "a link renamed");
+    os_mkdirs(os, scratch, dir);
+    filecheck(f, os_rename(os, scratch, dir, moved)==FILE_ETYPE &&
+              os_rename(os, scratch, moved, dir)==FILE_ETYPE &&
+              os_rmdir(os, scratch, dir)==FILE_OK, "a link and a folder swapped");
+    filecheck(f, os_rename(os, scratch, moved, plain)==FILE_OK &&
+              os_lstat(os, scratch, plain).type==STAT_LINK, "a link renamed over a file");
+    filecheck(f, os_rename(os, scratch, plain, filein(&names, f->ws, "deep/link")) ==
+              FILE_OK && linkshow(f, &scratch, filein(&names, f->ws, "deep"), 9)=="link@ up@",
+              "a link renamed over a link");
+    os_write(os, scratch, plain, "p");
+    filecheck(f, os_rename(os, scratch, plain, filein(&names, f->ws, "deep/link")) ==
+              FILE_OK && linkshow(f, &scratch, filein(&names, f->ws, "deep"), 9)=="link:1 up@",
+              "a file renamed over a link");
+    os_unlink(os, scratch, filein(&names, f->ws, "deep/link"));
+    os_unlink(os, scratch, filein(&names, f->ws, "deep/up"));
+
+    // Removed, also one that leads nowhere
+    Real none = filein(&names, f->ws, "nowhere");
+    filecheck(f, os_unlink(os, scratch, none)==FILE_OK &&
+              os_unlink(os, scratch, none)==FILE_ENOTFOUND, "os_unlink of a link to nowhere");
+    filecheck(f, !f->files || (os_unlink(os, scratch, file)==FILE_OK &&
+              os_lstat(os, scratch, file).type==STAT_MISSING), "os_unlink of a link to a file");
+    filecheck(f, linkshow(f, &scratch, ws, 9)=="deep/" &&
+              linkshow(f, &scratch, {f->outside, 0}, 9)=="secret:1 sub/" &&
+              os_read(os, &scratch, filein(&names, f->outside, "secret"), 9).data=="x",
+              "nothing changed where links lead");
+}
+
+// Two things taking turns at one name, while it is opened.
+struct FileSwap {
+    Os   *os;
+    Str   at;     // the name both take
+    Str   mine;   // one's otherwise
+    Str   other;  // and the other's
+    i32   stop;   // atomic
+    i32   turns;
+    Group group;
+    Arena mem;    // the thread's
+};
+
+static void fileswap(void *arg)
+{
+    FileSwap *w = (FileSwap *)arg;
+    Arena     a = w->mem;
+    while (!__atomic_load_n(&w->stop, __ATOMIC_RELAXED)) {
+        // At uneven times, not in step with what the other thread does
+        for (i64 t0 = os_ticks(w->os); os_ticks(w->os)-t0 < w->turns%32;) {}
+        // On Windows a folder with a file open in it is not renamed
+        if (os_rename(w->os, a, w->at, w->mine)) {
+            b32 put = os_rename(w->os, a, w->other, w->at);
+            w->turns += put;
+            while (put && !os_rename(w->os, a, w->at, w->other)) {}
+            while (!os_rename(w->os, a, w->mine, w->at)) {}
+        }
+    }
+    leave(&w->group);
+}
+
+// The file at path, which holds "mine" where it is the test's own, opened
+// while its folder, or itself, at, takes turns with other: a link to
+// outside or what is in it, or a FIFO. Only its own is ever read, written
+// or made.
+static void testfileswap(FileTest *f, Arena *perm, Arena scratch, Str name, Str other, Str file)
+{
+    Os       *os = f->os;
+    FileSwap *w  = alloc<FileSwap>(perm);
+    w->os         = os;
+    w->at         = join(perm, f->ws, name);
+    w->mine       = concat(perm, w->at, "mine");
+    w->other      = join(perm, f->ws, other);
+    w->mem        = carve(perm, 1<<16);
+    w->group.left = 1;
+    b32  in     = file.len > 0;  // a folder's
+    Real secret = {in ? join(&scratch, w->at, file) : w->at, 0};
+    Real fresh  = filein(&scratch, w->at, "new");
+    if (in) {
+        os_mkdirs(os, scratch, w->at);
+    }
+    os_write(os, scratch, secret.path, "mine");
+    if (!check(f->t, os_eventinit(&w->group.done) && os_thread(os, fileswap, w), "a swapper")) {
+        return;
+    }
+    i32 opened = 0;
+    i32 missed = 0;
+    b32 ok     = 1;
+    i64 end    = os_ticks(os) + 250000;
+    while (os_ticks(os) < end) {
+        Arena    t = scratch;
+        FileOpen r = os_fileopen(os, t, secret, OF_READ);
+        if (r.fd != -1) {
+            ok &= fileall(f, &t, r.fd)=="mine";
+            os_fileclose(os, r.fd);
+        }
+        opened += r.fd != -1;
+        missed += r.fd == -1;
+        Stat st = os_lstat(os, t, secret);
+        ok &= st.type!=STAT_FILE || st.size==4;
+        r = os_fileopen(os, t, secret, OF_WRITE);
+        if (r.fd != -1) {
+            os_filewrite(os, r.fd, 0, "mine");
+            os_fileclose(os, r.fd);
+        }
+        if (in) {
+            r = os_fileopen(os, t, fresh, OF_CREATE|OF_WRITE);
+            if (r.fd != -1) {
+                os_fileclose(os, r.fd);
+            }
+            os_unlink(os, t, fresh);
+        }
+    }
+    __atomic_store_n(&w->stop, 1, __ATOMIC_RELAXED);
+    check(f->t, waitgroup(os, &w->group, 5000), "the swapper ends");
+    Buf b(&scratch, 128);
+    print(&b, name);
+    print(&b, " swapped ");
+    print(&b, (i64)w->turns);
+    print(&b, " times, the file opened ");
+    print(&b, (i64)opened);
+    print(&b, " times and missed ");
+    print(&b, (i64)missed);
+    print(&b, f->how);
+    say(os, finish(&b));
+    filecheck(f, w->turns && opened, "names swapped as they are opened");
+    filecheck(f, ok, "only its own file read, whatever is swapped for it");
+    filecheck(f, linkshow(f, &scratch, {f->outside, 0}, 9)=="secret:1 sub/" &&
+              os_read(os, &scratch, filein(&scratch, f->outside, "secret"), 9).data=="x",
+              "nothing written or made beyond a link swapped in");
+    os_unlink(os, scratch, {w->other, 0});
+    os_removetree(os, scratch, w->at);
+}
+
+// The same on the file system, both ways a platform has to open one, and
+// what the fake has none of: devices, FIFOs, long paths.
+static void testfilecalls(ProcTest *p, Arena *perm, Arena scratch)
+{
+    Os *os  = p->os;
+    b32 win = HOST_WINDOWS;
+    for (i32 old = 0; old < 2; old++) {
+        Arena    a     = scratch;
+        Arena    names = carve(&a, 1<<18);
+        Str      top   = join(&names, p->dir, old ? Str("files1") : Str("files0"));
+        FileTest f     = {};
+        f.t       = p->t;
+        f.os      = os;
+        f.how     = old ? Str(" (the old way)") : Str();
+        os_mkdirs(os, a, join(&names, top, "ws/deep"));
+        os_mkdirs(os, a, join(&names, top, "out/sub"));
+        os_write(os, a, join(&names, top, "out/secret"), "x");
+        Str real  = os_realpath(os, &a, top);
+        f.ws      = join(&names, normpath(&names, real, ".", win), "ws");
+        f.outside = join(&names, normpath(&names, real, ".", win), "out");
+        os_oldreal(os, old);
+        testopenfiles(&f, a);
+
+        // Deeper than MAX_PATH
+        Str far = f.ws;
+        for (i32 i = 0; i < 10; i++) {
+            far = join(&names, far, "a-folder-of-thirty-five-characters.d");
+        }
+        Real deep = filein(&names, far, "one");
+        Real to   = filein(&names, far, "two");
+        filecheck(&f, os_mkdirs(os, a, Real{far, 0}) &&
+                  filetry(&f, a, deep, OF_CREATE|OF_NEW|OF_WRITE)==FILE_OK &&
+                  filetry(&f, a, deep, OF_READ)==FILE_OK &&
+                  os_lstat(os, a, deep).type==STAT_FILE && os_rename(os, a, deep, to)==FILE_OK &&
+                  linkshow(&f, &a, Real{far, 0}, 9)=="two:0" && os_unlink(os, a, to)==FILE_OK &&
+                  os_rmdir(os, a, Real{far, 0})==FILE_OK, "a long path");
+        os_removetree(os, a, join(&names, f.ws, "a-folder-of-thirty-five-characters.d"));
+
+        // The root, and what is no file: a device, and a FIFO, which
+        // nobody has the other end of
+        Real root = {win ? takehead(f.ws, 3) : Str("/"), 0};
+        filecheck(&f, os_lstat(os, a, root).type==STAT_DIR && os_listlinks(os, &a, root, 999).ok &&
+                  !os_readlink(os, &a, root).data && filetry(&f, a, root, OF_READ)==FILE_ETYPE &&
+                  os_unlink(os, a, root)==FILE_ETYPE, "a root");
+        Real dev = {win ? Str("NUL") : Str("/dev/null"), win};
+        filecheck(&f, filetry(&f, a, dev, OF_READ)==FILE_ETYPE &&
+                  filetry(&f, a, dev, OF_WRITE|OF_CREATE)==FILE_ETYPE, "a device opened");
+
+        Str cmd = win ?
+            Str("cmd /c mklink /J link '..\\out' && cmd /c mklink /J swaplink '..\\out' && "
+                "cmd /c mklink /J 'deep\\link' '..\\out' && cmd /c mklink /J 'deep\\up' . && "
+                "mkdir gone && "
+                "cmd /c mklink /J nowhere gone && rmdir gone && "
+                "{ for x in file swapfilelink; do cmd /c mklink $x '..\\out\\secret'; done; "
+                "true; }") :
+            Str("ln -s ../out link && ln -s ../../out deep/link && ln -s .. deep/up && "
+                "ln -s ../out swaplink && "
+                "ln -s ../out/secret file && ln -s ../out/secret swapfilelink && "
+                "ln -s gone nowhere && mkfifo ../fifo swapfifoother");
+        cmd = concat(&names, old ? Str("cd files1/ws && ") : Str("cd files0/ws && "), cmd);
+        Str       log = join(&names, top, "links.log");
+        ProcWatch w   = {};
+        Proc     *pr  = spawnsh(p, a, cmd, log, 1<<16);
+        b32       ok  = pr && procwatch(os, p->mb, p->id, &w, 10000) && !w.code;
+        if (pr) {
+            os_procfree(os, pr);
+        }
+        if (!ok && win && find(os_read(os, &a, log, 1<<12).data, "'mklink'")>=0) {
+            say(os, "no mklink (Windows XP): files without links");
+        } else if (!check(p->t, ok, "links made by the shell")) {
+            say(os, os_read(os, &a, log, 1<<12).data);
+        } else {
+            Real fifo = filein(&names, normpath(&names, real, ".", win), "fifo");
+            i64  t0   = os_ticks(os);
+            filecheck(&f, win || (filetry(&f, a, fifo, OF_READ)==FILE_ETYPE &&
+                      filetry(&f, a, fifo, OF_WRITE)==FILE_ETYPE &&
+                      filetry(&f, a, fifo, OF_READ|OF_WRITE)==FILE_ETYPE &&
+                      os_ticks(os)-t0<1000000), "a FIFO opened");
+            f.files = os_stat(os, a, join(&names, f.ws, "file")).type == STAT_FILE;
+            testfileswap(&f, perm, a, "swap", "swaplink", "secret");
+            if (f.files) {
+                testfileswap(&f, perm, a, "swapfile", "swapfilelink", {});
+            }
+            if (!win) {
+                testfileswap(&f, perm, a, "swapfifo", "swapfifoother", {});
+            }
+
+            // By its name: links on the way are followed, the last is not,
+            // but to open it
+            Real by = {join(&names, f.ws, "link/secret"), 1};
+            filecheck(&f, filetry(&f, a, by, OF_READ)==FILE_OK &&
+                      os_lstat(os, a, by).type==STAT_FILE &&
+                      os_lstat(os, a, Real{join(&names, f.ws, "link"), 1}).type==STAT_LINK &&
+                      linkshow(&f, &a, Real{join(&names, f.ws, "link"), 1}, 9)=="secret:1 sub/",
+                      "a Real by its name");
+            testselflinks(&f, a);
+        }
+        os_oldreal(os, 0);
+        os_removetree(os, a, top);
+    }
+    say(os, "open files done");
+}
+
 // Terminals (os_ptyspawn): records as procwatch, with
 // the ring drained as it fills, at most take bytes every 5 ms when take
 // is set, as a slow consumer. Stops early once keep holds until.
@@ -1610,6 +2165,7 @@ static void testprocs(Selftest *t, Arena *perm, Arena scratch, Str dir)
     testspawnio(p, scratch);
     testrealpaths(p, scratch);
     testtrees(p, scratch);
+    testfilecalls(p, perm, scratch);
     testpty(p, scratch);
 }
 

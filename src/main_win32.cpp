@@ -46,15 +46,20 @@ enum : i32 {
     ERROR_CANT_ACCESS_FILE            = 1920,
     ERROR_DIRECTORY                   = 267,
     ERROR_DIRECTORY_NOT_SUPPORTED     = 336,
+    ERROR_DIR_NOT_EMPTY               = 145,
     ERROR_FILE_EXISTS                 = 80,
     ERROR_FILE_NOT_FOUND              = 2,
+    ERROR_HANDLE_EOF                  = 38,
     ERROR_INSUFFICIENT_BUFFER         = 122,
     ERROR_INVALID_DRIVE               = 15,
     ERROR_INVALID_NAME                = 123,
     ERROR_INVALID_PARAMETER           = 87,
+    ERROR_LOCK_VIOLATION              = 33,
     ERROR_NO_MORE_FILES               = 18,
     ERROR_PATH_NOT_FOUND              = 3,
     ERROR_SHARING_VIOLATION           = 32,
+    ERROR_USER_MAPPED_FILE            = 1224,
+    ERROR_WRITE_PROTECT               = 19,
     FILE_APPEND_DATA                  = 4,
     FILE_ATTRIBUTE_DEVICE             = 0x40,
     FILE_ATTRIBUTE_DIRECTORY          = 0x10,
@@ -108,6 +113,7 @@ enum : i32 {
     FileDispositionInformationEx      = 64,
     FileFullDirectoryInformation      = 2,
     FileRenameInformation             = 10,
+    FileRenameInformationEx           = 65,
     OBJ_CASE_INSENSITIVE              = 0x40,
     OBJ_DONT_REPARSE                  = 0x1000,
     STATUS_FILE_IS_A_DIRECTORY        = (i32)0xc00000ba,
@@ -250,8 +256,8 @@ struct NtIo {  // IO_STATUS_BLOCK
 };
 
 struct NtRename {  // FILE_RENAME_INFORMATION
-    u32 replace;
-    uz  root;
+    u32 replace;  // FileRenameInformationEx: flags, 3 for one that is open too
+    uz  root;     // the folder, or null for the one it is in
     u32 len;  // of the name, in bytes
     c16 name[2];
 };
@@ -805,18 +811,23 @@ static Stat statattr(u32 attr, Filetime mtime, u32 sizehi, u32 sizelo)
     return r;
 }
 
-// What an open file is, and close it.
-static Stat stathandle(uz h)
+// What an open file is.
+static Stat statopen(uz h)
 {
-    Stat     r    = {};
-    FileInfo fi   = {};
-    b32      ok   = GetFileInformationByHandle(h, &fi);
-    i32      type = GetFileType(h);
-    CloseHandle(h);
-    if (ok && type==FILE_TYPE_DISK) {
+    Stat     r  = {};
+    FileInfo fi = {};
+    if (GetFileInformationByHandle(h, &fi) && GetFileType(h)==FILE_TYPE_DISK) {
         return statattr(fi.attr, fi.mtime, fi.sizehi, fi.sizelo);
     }
     r.type = STAT_OTHER;  // a device, pipe, or console
+    return r;
+}
+
+// The same, and close it.
+static Stat stathandle(uz h)
+{
+    Stat r = statopen(h);
+    CloseHandle(h);
     return r;
 }
 
@@ -1008,17 +1019,21 @@ static uz createin(Os *os, uz dir, Str16 name, i32 access, i32 share, i32 option
                   FILE_OPEN_REPARSE_POINT, 0, &status);
 }
 
-// Give an open file another name in the folder it is in, over any file
-// that has it, or else set the last error.
-static b32 ntrename(Os *os, Arena scratch, uz h, Str16 name)
+// Give an open file another name, in the open folder dir or, null, the
+// one it is in, over any file that has it, or else set the last error.
+// open: over one that somebody has open too, and over an empty folder, as
+// Windows can from 10 1709 on.
+static b32 ntrename(Os *os, Arena scratch, uz h, uz dir, Str16 name, b32 open)
 {
     iz        size = (iz)sizeof(NtRename) + 2*name.len;
     NtRename *r    = (NtRename *)alloc<u64>(&scratch, size/8+1);
-    r->replace = 1;
+    r->replace = open ? 3 : 1;
+    r->root    = dir;
     r->len     = (u32)(2*name.len);
     copybytes(r->name, name.data, 2*name.len);
     NtIo io     = {};
-    i32  status = os->ntset(h, &io, r, (u32)size, FileRenameInformation);
+    i32  status = os->ntset(h, &io, r, (u32)size,
+                            open ? FileRenameInformationEx : FileRenameInformation);
     if (status < 0) {
         SetLastError(os->nterror(status));
     }
@@ -1042,14 +1057,21 @@ static i32 attrin(Os *os, uz dir, Str16 name)
 
 // Delete an open file or empty folder: its name goes at once, even with
 // others having it open, where the system can (Windows 10 1709), as with
-// DeleteFileW, else when the last one closes it.
+// DeleteFileW, else when the last one closes it. Or else set the last
+// error.
 static b32 ntdelete(Os *os, uz h)
 {
     NtIo     io  = {};
     u32      how = 3;  // FILE_DISPOSITION_DELETE|FILE_DISPOSITION_POSIX_SEMANTICS
     u8       yes = 1;
-    return os->ntset(h, &io, &how, sizeof(how), FileDispositionInformationEx) >= 0 ||
-           os->ntset(h, &io, &yes, sizeof(yes), FileDispositionInformation) >= 0;
+    if (os->ntset(h, &io, &how, sizeof(how), FileDispositionInformationEx) >= 0) {
+        return 1;
+    }
+    i32 status = os->ntset(h, &io, &yes, sizeof(yes), FileDispositionInformation);
+    if (status < 0) {
+        SetLastError(os->nterror(status));
+    }
+    return status >= 0;
 }
 
 static uz openread(Os *os, Arena scratch, Str path)
@@ -1208,6 +1230,21 @@ static b32 os_write(Os *os, Arena scratch, Str path, Str data)
     return ok;
 }
 
+// A random name beside a file's, for what is to take its place or gives
+// it up.
+static Str16 tmpname(Os *os, Arena *a, Str16 name)
+{
+    Buf b(a, 32);
+    putbyte(&b, '.');
+    printhex(&b, os_random(os), 16);
+    print(&b, ".tmp");
+    Str16 ext = towide(a, finish(&b));
+    Str16 r   = {alloc<c16>(a, name.len+ext.len), name.len+ext.len};
+    copybytes(r.data, name.data, name.len*(iz)sizeof(c16));
+    copybytes(r.data+name.len, ext.data, ext.len*(iz)sizeof(c16));
+    return r;
+}
+
 // The same in the folder, open, where the file's handle renames it.
 static b32 os_write(Os *os, Arena scratch, Real path, Str data)
 {
@@ -1221,18 +1258,11 @@ static b32 os_write(Os *os, Arena scratch, Real path, Str data)
     if (!dir) {
         return 0;
     }
-    Buf b(&scratch, 32);
-    putbyte(&b, '.');
-    printhex(&b, os_random(os), 16);
-    print(&b, ".tmp");
-    Str16 ext = towide(&scratch, finish(&b));
-    Str16 tmp = {alloc<c16>(&scratch, name.len+ext.len), name.len+ext.len};
-    copybytes(tmp.data, name.data, name.len*(iz)sizeof(c16));
-    copybytes(tmp.data+name.len, ext.data, ext.len*(iz)sizeof(c16));
+    Str16 tmp = tmpname(os, &scratch, name);
 
     uz  h  = createin(os, dir, tmp, GENERIC_WRITE|DELETE_, 0, FILE_WRITE_THROUGH);
     b32 ok = h && writeall(h, data) && FlushFileBuffers(h);
-    for (i32 ms = 1; ok && !ntrename(os, scratch, h, name);) {
+    for (i32 ms = 1; ok && !ntrename(os, scratch, h, 0, name, 0);) {
         i32 err = GetLastError();
         ok = replaceagain(err, attrin(os, dir, name), &ms);
     }
@@ -1564,22 +1594,19 @@ static Stat os_stat(Os *os, Arena scratch, Real path)
     return stathandle(h);
 }
 
-// List a folder through its handle, for os_listall, or without links, for
-// os_list.
-static Listing listreal(Os *os, Arena *a, Str path, b32 links, b32 dirs, iz max,
+enum : i32 {
+    LINKS_NONE,    // left out
+    LINKS_TARGET,  // listed as what they lead to
+    LINKS_SELF,    // listed as links
+};
+
+static b32 islinkin(Os *os, Arena scratch, uz dir, Str16 name);
+
+// List an open folder, and close it.
+static Listing listopen(Os *os, Arena *a, uz h, i32 links, b32 dirs, iz max,
                         void (*beat)(void *), void *ctx)
 {
     Listing r = {};
-    if (!path.len || hasnul(path)) {
-        return r;
-    }
-    Arena tmp = *a;
-    Str16 p   = widepath(&tmp, path);
-    uz    h   = openreal(os, tmp, p, FILE_LIST_DIRECTORY|SYNCHRONIZE, FILE_SHARE_ALL,
-                         FILE_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT);
-    if (!h) {
-        return r;
-    }
     r.ok = 1;
     for (b32 first = 1; !r.more; first = 0) {
         alignas(8) u8 buf[1<<13];  // not in the arena: entries are allocated there
@@ -1602,8 +1629,14 @@ static Listing listreal(Os *os, Arena *a, Str path, b32 links, b32 dirs, iz max,
                 continue;
             }
             b32 isdir = !!(e->attr & FILE_ATTRIBUTE_DIRECTORY);
-            if (e->attr&FILE_ATTRIBUTE_REPARSE_POINT && e->tag&IO_REPARSE_TAG_NAME_SURROGATE) {
+            b32 link  = e->attr&FILE_ATTRIBUTE_REPARSE_POINT &&
+                        e->tag&IO_REPARSE_TAG_NAME_SURROGATE;
+            if (link && links==LINKS_SELF) {
+                link   = islinkin(os, *a, h, {e->name, len});
+                isdir &= !link;
+            } else if (link) {
                 // A symlink or junction: what it names, if anything
+                link = 0;
                 i32 status = 0;
                 uz  t      = !links ? 0 : ntopen(os, h, {e->name, len}, FILE_READ_ATTRIBUTES,
                                                  FILE_SHARE_ALL, FILE_OPEN, 0, 0, &status);
@@ -1624,6 +1657,7 @@ static Listing listreal(Os *os, Arena *a, Str path, b32 links, b32 dirs, iz max,
             d->size  = (i64)e->sizehi<<32 | e->sizelo;
             d->mtime = unixms(e->mtime);
             d->isdir = isdir;
+            d->link  = link;
             d->next  = r.head;
             r.head   = d;
             r.len++;
@@ -1633,12 +1667,25 @@ static Listing listreal(Os *os, Arena *a, Str path, b32 links, b32 dirs, iz max,
     return r;
 }
 
+static Listing listreal(Os *os, Arena *a, Str path, i32 links, b32 dirs, iz max,
+                        void (*beat)(void *), void *ctx)
+{
+    if (!path.len || hasnul(path)) {
+        return {};
+    }
+    Arena tmp = *a;
+    Str16 p   = widepath(&tmp, path);
+    uz    h   = openreal(os, tmp, p, FILE_LIST_DIRECTORY|SYNCHRONIZE, FILE_SHARE_ALL,
+                         FILE_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT);
+    return h ? listopen(os, a, h, links, dirs, max, beat, ctx) : Listing{};
+}
+
 static Dirent *os_list(Os *os, Arena *a, Real path)
 {
     if (path.byname) {
         return os_list(os, a, path.path);
     }
-    return listreal(os, a, path.path, 0, 0, (iz)((uz)-1 >> 1), 0, 0).head;
+    return listreal(os, a, path.path, LINKS_NONE, 0, (iz)((uz)-1 >> 1), 0, 0).head;
 }
 
 static Listing os_listall(Os *os, Arena *a, Real path, b32 dirs, iz max,
@@ -1647,7 +1694,7 @@ static Listing os_listall(Os *os, Arena *a, Real path, b32 dirs, iz max,
     if (path.byname) {
         return os_listall(os, a, path.path, dirs, max, beat, ctx);
     }
-    return listreal(os, a, path.path, 1, dirs, max, beat, ctx);
+    return listreal(os, a, path.path, LINKS_TARGET, dirs, max, beat, ctx);
 }
 
 static b32 os_rename(Os *, Arena scratch, Str from, Str to)
@@ -1966,6 +2013,429 @@ static void os_logclose(Os *, iz log)
 static b32 os_logprivate(Os *, iz)
 {
     return 1;
+}
+
+
+// Open files, and links as themselves: handles are file handles
+
+static i32 fileerr(i32 err)  // the FILE_* of an error
+{
+    if (notfound(err)) {
+        return FILE_ENOTFOUND;
+    }
+    switch (err) {
+    case ERROR_DIRECTORY:  // a file where its folder would be
+        return FILE_ENOTFOUND;
+    case ERROR_ALREADY_EXISTS:
+    case ERROR_FILE_EXISTS:
+        return FILE_EEXIST;
+    case ERROR_CANT_ACCESS_FILE:  // an app's alias, or a socket
+    case ERROR_DIRECTORY_NOT_SUPPORTED:
+        return FILE_ETYPE;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_INVALID_PARAMETER:  // a folder moved into itself
+    case ERROR_LOCK_VIOLATION:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_USER_MAPPED_FILE:
+    case ERROR_WRITE_PROTECT:
+        return FILE_EDENIED;
+    case ERROR_DIR_NOT_EMPTY:
+        return FILE_ENOTEMPTY;
+    }
+    return FILE_EIO;
+}
+
+// Something open as itself, with what it is.
+struct Itself {
+    uz       h;      // null with the last error
+    FileInfo fi;
+    b32      dir;    // a folder, no link to one
+    b32      mount;  // which a volume is mounted in
+    b32      link;   // a symlink, a junction, or another link
+    Reparse  to;     // and what it holds, but for that other
+};
+
+// Close it, for its last error to be told still.
+static void closeitself(Itself *t)
+{
+    if (t->h) {
+        i32 err = GetLastError();
+        CloseHandle(t->h);
+        SetLastError(err);
+        t->h = 0;
+    }
+}
+
+// Open what has a name in an open folder. A volume mounted in a folder is
+// a reparse point as a junction is, but a part of its files' real paths
+// (openreal), and so a folder.
+static Itself openitself(Os *os, Arena *a, uz dir, Str16 name, i32 access)
+{
+    Itself r      = {};
+    i32    status = 0;
+    r.h = ntopen(os, dir, name, access|FILE_READ_ATTRIBUTES|SYNCHRONIZE, FILE_SHARE_ALL,
+                 FILE_OPEN, FILE_OPEN_REPARSE_POINT|FILE_SYNCHRONOUS_IO_NONALERT, 0, &status);
+    if (!r.h || !GetFileInformationByHandle(r.h, &r.fi)) {
+        closeitself(&r);
+        return r;
+    }
+    if (r.fi.attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+        i32 got = 0;
+        u8 *buf = (u8 *)alloc<u32>(a, MAXIMUM_REPARSE_DATA_BUFFER_SIZE/4);
+        b32 ok  = DeviceIoControl(r.h, FSCTL_GET_REPARSE_POINT, 0, 0, buf,
+                                  MAXIMUM_REPARSE_DATA_BUFFER_SIZE, &got, 0);
+        r.to    = ok ? reparsedata(buf, got) : Reparse{{}, REPARSE_ODDLINK, 0};
+        Str to  = fromwide(a, r.to.name.data, r.to.name.len);
+        r.mount = startswith(to, "\\??\\Volume{") && endswith(to, "}\\");
+        r.link  = r.to.kind!=REPARSE_NOTLINK && !r.mount;
+    }
+    r.dir = !r.link && r.fi.attr&FILE_ATTRIBUTE_DIRECTORY;
+    return r;
+}
+
+static b32 islinkin(Os *os, Arena scratch, uz dir, Str16 name)
+{
+    Itself t = openitself(os, &scratch, dir, name, 0);
+    closeitself(&t);
+    return !t.fi.attr || t.link;  // one that won't open, still
+}
+
+// The folder that a path's last part, *name, is in, open: openparent, but
+// for any Real. The name is empty for a root, which is then what is open.
+static uz openin(Os *os, Arena *a, Real path, Str16 *name)
+{
+    if (hasnul(path.path)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return 0;
+    } else if (!path.byname) {
+        return openparent(os, a, path.path, name);
+    }
+    Str16 p    = widepath(a, path.path);
+    iz    root = rootlen(p);
+    iz    cut  = p.len;
+    for (; cut>root && p.data[cut-1]!='\\'; cut--) {}
+    *name = {p.data+cut, p.len-cut};
+    c16 *dir = alloc<c16>(a, cut+1);
+    copybytes(dir, p.data, cut*(iz)sizeof(c16));
+    uz h = CreateFileW(dir, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, 0, OPEN_EXISTING,
+                       FILE_FLAG_BACKUP_SEMANTICS, 0);
+    return h==INVALID_HANDLE_VALUE ? 0 : h;
+}
+
+// Open what a path names. A root is a folder that nothing is done to.
+static Itself openpath(Os *os, Arena *a, Real path, i32 access)
+{
+    Itself r    = {};
+    Str16  name = {};
+    uz     dir  = openin(os, a, path, &name);
+    if (!dir) {
+        return r;
+    } else if (!name.len) {
+        r.h     = dir;
+        r.dir   = GetFileInformationByHandle(dir, &r.fi);
+        r.mount = 1;
+        return r;
+    }
+    r = openitself(os, a, dir, name, access);
+    i32 err = GetLastError();
+    CloseHandle(dir);
+    SetLastError(err);
+    return r;
+}
+
+// A file by its name, as CreateFileW opens it. Null with the last error.
+static uz openbyname(Arena scratch, Str path, i32 access, i32 how)
+{
+    if (hasnul(path)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return 0;
+    }
+    c16 *p = widepath(&scratch, path).data;
+    if (statwide(p).type == STAT_DIR) {
+        SetLastError(how==CREATE_NEW ? ERROR_FILE_EXISTS : ERROR_DIRECTORY_NOT_SUPPORTED);
+        return 0;
+    }
+    uz h = CreateFileW(p, access, FILE_SHARE_ALL, 0, how, FILE_ATTRIBUTE_NORMAL, 0);
+    return h==INVALID_HANDLE_VALUE ? 0 : h;
+}
+
+// What is there is looked at as itself first, since a link would else be
+// as a file that isn't there.
+static FileOpen os_fileopen(Os *os, Arena scratch, Real path, i32 how)
+{
+    FileOpen r      = {-1, FILE_OK};
+    b32      make   = how & OF_CREATE;
+    b32      fresh  = make && how&OF_NEW;
+    b32      writes = how & OF_WRITE;
+    b32      reads  = how&OF_READ || !writes;
+    i32      access = (writes ? GENERIC_WRITE : 0) | (reads ? GENERIC_READ : 0);
+    uz       h      = 0;
+    if (path.byname) {
+        h = openbyname(scratch, path.path, access, fresh ? CREATE_NEW :
+                                                   make  ? OPEN_ALWAYS :
+                                                           OPEN_EXISTING);
+    } else if (hasnul(path.path)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+    } else {
+        Arena  t   = scratch;
+        Itself was = openpath(os, &t, path, 0);
+        b32    is  = !!was.h;
+        closeitself(&was);
+        if (is && (fresh || was.dir || was.link)) {
+            r.err = fresh ? FILE_EEXIST : FILE_ETYPE;
+            return r;
+        }
+        Str16 name = {};
+        uz    dir  = fresh ? openin(os, &t, path, &name) : 0;
+        if (dir) {
+            h = createin(os, dir, name, access, FILE_SHARE_ALL, 0);
+            i32 err = GetLastError();
+            CloseHandle(dir);
+            SetLastError(err);
+        } else if (make && !fresh) {
+            h = openmake(os, t, path.path, access, FILE_SHARE_ALL);
+        } else if (!fresh) {
+            Str16 p = widepath(&t, path.path);
+            h = openreal(os, t, p, access|SYNCHRONIZE, FILE_SHARE_ALL,
+                         FILE_NON_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT);
+        }
+    }
+    if (!h) {
+        r.err = fileerr(GetLastError());
+        r.err = r.err==FILE_EEXIST && !fresh ? (i32)FILE_ETYPE : r.err;  // a link just come
+    } else if (GetFileType(h) != FILE_TYPE_DISK) {
+        CloseHandle(h);
+        r.err = FILE_ETYPE;
+    } else if (writes && how&OF_TRUNC && !SetEndOfFile(h)) {  // where it starts, at 0
+        r.err = fileerr(GetLastError());
+        CloseHandle(h);
+    } else {
+        r.fd = (iz)h;
+    }
+    return r;
+}
+
+static iz os_fileread(Os *, iz fd, i64 off, u8 *buf, iz len)
+{
+    if (off<0 || len<0) {
+        return -1;
+    }
+    i64 most = (i64)((u64)-1 >> 1) - off;  // the system takes no end past that
+    len = len<most ? len : (iz)most;
+    iz got = 0;
+    while (got < len) {
+        i32        n  = chunk(len - got);
+        Overlapped ov = {};
+        ov.offlo = (u32)(off + got);
+        ov.offhi = (u32)((off + got)>>32);
+        if (!ReadFile((uz)fd, buf+got, n, &n, &ov)) {
+            if (GetLastError() == ERROR_HANDLE_EOF) {
+                break;
+            }
+            return -1;
+        } else if (!n) {
+            break;
+        }
+        got += n;
+    }
+    return got;
+}
+
+static b32 os_filewrite(Os *os, iz fd, i64 off, Str s)
+{
+    if (off < 0) {
+        return off==-1 && os_logwrite(os, fd, s);
+    }
+    for (iz i = 0; i < s.len;) {
+        i32        n  = chunk(s.len - i);
+        u64        at = (u64)off + (u64)i;
+        Overlapped ov = {};
+        ov.offlo = (u32)at;
+        ov.offhi = (u32)(at >> 32);
+        if (at>>63 || !WriteFile((uz)fd, s.data+i, n, &n, &ov) || !n) {
+            return 0;
+        }
+        i += n;
+    }
+    return 1;
+}
+
+static Stat os_filestat(Os *, iz fd)
+{
+    FileInfo fi = {};
+    return GetFileInformationByHandle((uz)fd, &fi) ? statopen((uz)fd) : Stat{};
+}
+
+static b32 os_filesize(Os *, iz fd, i64 len)
+{
+    return len>=0 && SetFilePointerEx((uz)fd, len, 0, FILE_BEGIN) && SetEndOfFile((uz)fd);
+}
+
+// One open only to read may not be flushed, and has nothing to flush.
+static b32 os_filesync(Os *, iz fd)
+{
+    return FlushFileBuffers((uz)fd) || GetLastError()==ERROR_ACCESS_DENIED;
+}
+
+static void os_fileclose(Os *, iz fd)
+{
+    CloseHandle((uz)fd);
+}
+
+static Stat os_lstat(Os *os, Arena scratch, Real path)
+{
+    Stat   r = {};
+    Itself t = openpath(os, &scratch, path, 0);
+    if (!t.h) {
+        r.type = GetLastError()==ERROR_SHARING_VIOLATION ? STAT_FILE : STAT_MISSING;
+        return r;  // as os_stat
+    }
+    r = statopen(t.h);
+    if (t.link) {
+        r.type = STAT_LINK;
+        r.size = 0;
+    }
+    closeitself(&t);
+    return r;
+}
+
+// The substitute name, as it can be opened: "C:\x", or "\\h\s\x".
+static Str os_readlink(Os *os, Arena *a, Real path)
+{
+    iz     cap = MAXIMUM_REPARSE_DATA_BUFFER_SIZE/2*3;  // as UTF-8
+    u8    *out = allocbytes(a, cap);
+    Arena  tmp = *a;
+    Itself t   = openpath(os, &tmp, path, 0);
+    a->beg = (byte *)out;
+    closeitself(&t);
+    if (!t.link || t.to.kind!=REPARSE_LINK) {
+        return {};
+    }
+    Str to = fromwide(&tmp, t.to.name.data, t.to.name.len);
+    if (startswith(to, "\\??\\UNC\\")) {
+        to = cuthead(to, 6);
+        to[0] = '\\';
+    } else if (startswith(to, "\\??\\")) {
+        to = cuthead(to, 4);
+    }
+    copybytes(out, to.data, to.len);
+    a->beg += to.len;
+    return {out, to.len};
+}
+
+static i32 os_unlink(Os *os, Arena scratch, Real path)
+{
+    Itself t = openpath(os, &scratch, path, DELETE_);
+    i32    r = !t.h                ? fileerr(GetLastError()) :
+               t.dir               ? FILE_ETYPE :
+               !ntdelete(os, t.h)  ? fileerr(GetLastError()) :
+                                     FILE_OK;
+    closeitself(&t);
+    return r;
+}
+
+static i32 os_rmdir(Os *os, Arena scratch, Real path)
+{
+    Itself t = openpath(os, &scratch, path, DELETE_);
+    i32    r = !t.h                ? fileerr(GetLastError()) :
+               !t.dir              ? FILE_ETYPE :
+               t.mount             ? FILE_EDENIED :
+               !ntdelete(os, t.h)  ? fileerr(GetLastError()) :
+                                     FILE_OK;
+    closeitself(&t);
+    return r;
+}
+
+// Give an open file the name of another, where the system won't by itself
+// (ntrename): the other gives it up first, for one that nobody has, and
+// takes it back if that fails. A folder has to be empty, which marking it
+// deleted tells.
+static i32 renameover(Os *os, Arena scratch, uz h, uz dir, Str16 name)
+{
+    Str16  aside = tmpname(os, &scratch, name);
+    Itself t     = openitself(os, &scratch, dir, name, DELETE_);
+    if (!t.h) {
+        return fileerr(GetLastError());
+    }
+    i32 r = FILE_OK;
+    if (t.dir) {
+        NtIo io     = {};
+        u8   yes    = 1;
+        u8   no     = 0;
+        i32  status = os->ntset(t.h, &io, &yes, sizeof(yes), FileDispositionInformation);
+        r = status<0 ? fileerr(os->nterror(status)) : (i32)FILE_OK;
+        os->ntset(t.h, &io, &no, sizeof(no), FileDispositionInformation);
+    }
+    if (!r && !ntrename(os, scratch, t.h, 0, aside, 0)) {
+        r = fileerr(GetLastError());
+    } else if (!r && !ntrename(os, scratch, h, dir, name, 0)) {
+        r = fileerr(GetLastError());
+        ntrename(os, scratch, t.h, 0, name, 0);
+    } else if (!r) {
+        ntdelete(os, t.h);
+    }
+    closeitself(&t);
+    return r;
+}
+
+static i32 renamein(Os *os, Arena scratch, Itself *src, uz dir, Str16 name)
+{
+    Itself dst  = openitself(os, &scratch, dir, name, 0);
+    b32    is   = !!dst.h;
+    b32    same = is && dst.fi.volume==src->fi.volume && dst.fi.indexhi==src->fi.indexhi &&
+                  dst.fi.indexlo==src->fi.indexlo;  // also in another case, or a hard link
+    closeitself(&dst);
+    if (src->mount || dst.mount) {
+        return FILE_EDENIED;
+    } else if (is && !same && src->dir!=dst.dir) {
+        return FILE_ETYPE;
+    } else if (!os->oldreal && ntrename(os, scratch, src->h, dir, name, 1)) {
+        return FILE_OK;
+    }
+    for (i32 ms = 1;;) {
+        if (ntrename(os, scratch, src->h, dir, name, 0)) {
+            return FILE_OK;
+        }
+        i32 err = GetLastError();
+        if (is && !same && (err==ERROR_ACCESS_DENIED || err==ERROR_ALREADY_EXISTS)) {
+            return renameover(os, scratch, src->h, dir, name);
+        } else if (!replaceagain(err, attrin(os, dir, name), &ms)) {
+            return fileerr(err);
+        }
+    }
+}
+
+static i32 os_rename(Os *os, Arena scratch, Real from, Real to)
+{
+    Itself src = openpath(os, &scratch, from, DELETE_);
+    if (!src.h) {
+        return fileerr(GetLastError());
+    }
+    Str16 name = {};
+    uz    dir  = openin(os, &scratch, to, &name);
+    i32   r    = !dir      ? fileerr(GetLastError()) :
+                 !name.len ? FILE_EDENIED :
+                             renamein(os, scratch, &src, dir, name);
+    if (dir) {
+        CloseHandle(dir);
+    }
+    closeitself(&src);
+    return r;
+}
+
+static Listing os_listlinks(Os *os, Arena *a, Real path, iz max, void (*beat)(void *),
+                            void *ctx)
+{
+    if (!path.byname) {
+        return listreal(os, a, path.path, LINKS_SELF, 0, max, beat, ctx);
+    } else if (!path.path.len || hasnul(path.path)) {
+        return {};
+    }
+    Arena tmp = *a;
+    uz    h   = CreateFileW(widepath(&tmp, path.path).data, FILE_LIST_DIRECTORY|SYNCHRONIZE,
+                            FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+    return h!=INVALID_HANDLE_VALUE ? listopen(os, a, h, LINKS_SELF, 0, max, beat, ctx)
+                                   : Listing{};
 }
 
 
@@ -4877,7 +5347,6 @@ W32(u32,    GetTempPathW(u32, c16 *));
 W32(b32,    SetFileAttributesW(c16 *, i32));
 
 enum : i32 {
-    ERROR_DIR_NOT_EMPTY     = 145,
     RM_TRIES                = 20,  // sharing violations, 10 ms apart
 };
 

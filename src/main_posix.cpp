@@ -945,7 +945,9 @@ static Dirent *os_list(Os *os, Arena *a, Real path)
     return listfd(a, fd, 0, 0);
 }
 
-static Listing listallfd(Arena *a, i32 fd, b32 dirs, iz max, void (*beat)(void *), void *ctx)
+// links: each as itself, for os_listlinks, else as what it leads to.
+static Listing listallfd(Arena *a, i32 fd, b32 links, b32 dirs, iz max,
+                         void (*beat)(void *), void *ctx)
 {
     Listing r = {};
     if (fd < 0) {
@@ -967,10 +969,11 @@ static Listing listallfd(Arena *a, i32 fd, b32 dirs, iz max, void (*beat)(void *
             continue;
         }
         struct stat st;
-        if (fstatat(fd, e->d_name, &st, 0)) {
-            continue;  // a broken link
+        if (fstatat(fd, e->d_name, &st, links ? AT_SYMLINK_NOFOLLOW : 0)) {
+            continue;  // a broken link, or gone since
         }
-        if (!S_ISDIR(st.st_mode) && (dirs || !S_ISREG(st.st_mode))) {
+        b32 link = links && S_ISLNK(st.st_mode);
+        if (!link && !S_ISDIR(st.st_mode) && (dirs || !S_ISREG(st.st_mode))) {
             continue;
         }
         if (r.len == max) {
@@ -982,6 +985,7 @@ static Listing listallfd(Arena *a, i32 fd, b32 dirs, iz max, void (*beat)(void *
         d->size  = (i64)st.st_size;
         d->mtime = mtimems(&st);
         d->isdir = S_ISDIR(st.st_mode);
+        d->link  = link;
         d->next  = r.head;
         r.head = d;
         r.len++;
@@ -995,7 +999,7 @@ static Listing os_listall(Os *, Arena *a, Str path, b32 dirs, iz max,
 {
     Arena tmp = *a;
     i32   fd  = atopen(atpath(&tmp, path), O_RDONLY|O_DIRECTORY);
-    return listallfd(a, fd, dirs, max, beat, ctx);
+    return listallfd(a, fd, 0, dirs, max, beat, ctx);
 }
 
 static Listing os_listall(Os *os, Arena *a, Real path, b32 dirs, iz max,
@@ -1003,26 +1007,37 @@ static Listing os_listall(Os *os, Arena *a, Real path, b32 dirs, iz max,
 {
     Arena tmp = *a;
     i32   fd  = atopen(atreal(os, &tmp, path), O_RDONLY|O_DIRECTORY);
-    return listallfd(a, fd, dirs, max, beat, ctx);
+    return listallfd(a, fd, 0, dirs, max, beat, ctx);
+}
+
+static Listing os_listlinks(Os *os, Arena *a, Real path, iz max, void (*beat)(void *),
+                            void *ctx)
+{
+    Arena tmp = *a;
+    i32   fd  = atopen(atreal(os, &tmp, path), O_RDONLY|O_DIRECTORY);
+    return listallfd(a, fd, 1, 0, max, beat, ctx);
+}
+
+static Stat statof(struct stat *st)
+{
+    Stat r = {};
+    r.size  = (i64)st->st_size;
+    r.mtime = mtimems(st);
+    r.ctime = ctimems(st);
+    r.type  = S_ISREG(st->st_mode) ? STAT_FILE :
+              S_ISDIR(st->st_mode) ? STAT_DIR  :
+              S_ISLNK(st->st_mode) ? STAT_LINK :
+              STAT_OTHER;
+    r.exec  = S_ISREG(st->st_mode) && (st->st_mode & 0111);
+    return r;
 }
 
 static Stat statat(At at)
 {
-    Stat r = {};
     struct stat st;
     b32 ok = atstat(at, &st);
     atclose(at);
-    if (!ok) {
-        return r;
-    }
-    r.size  = (i64)st.st_size;
-    r.mtime = mtimems(&st);
-    r.ctime = ctimems(&st);
-    r.type  = S_ISREG(st.st_mode) ? STAT_FILE :
-              S_ISDIR(st.st_mode) ? STAT_DIR  :
-              STAT_OTHER;
-    r.exec  = S_ISREG(st.st_mode) && (st.st_mode & 0111);
-    return r;
+    return ok ? statof(&st) : Stat{};
 }
 
 static Stat os_stat(Os *, Arena scratch, Str path)
@@ -1033,6 +1048,15 @@ static Stat os_stat(Os *, Arena scratch, Str path)
 static Stat os_stat(Os *os, Arena scratch, Real path)
 {
     return statat(atreal(os, &scratch, path));
+}
+
+static Stat os_lstat(Os *os, Arena scratch, Real path)
+{
+    At at = atreal(os, &scratch, path);
+    struct stat st;
+    b32 ok = at.dir!=-1 && !fstatat(at.dir, at.name, &st, AT_SYMLINK_NOFOLLOW);
+    atclose(at);
+    return ok ? statof(&st) : Stat{};
 }
 
 static b32 os_rename(Os *, Arena scratch, Str from, Str to)
@@ -1501,6 +1525,196 @@ static b32 os_logprivate(Os *, iz log)
 }
 
 
+// Open files, and links as themselves: handles are file descriptors
+
+// The FILE_* of an error at the last part of a path, in its folder.
+static i32 fileerr(i32 err)
+{
+    switch (err) {
+    case ENOENT:
+        return FILE_ENOTFOUND;
+    case EEXIST:
+        return FILE_EEXIST;
+    case ENOTEMPTY:
+        return FILE_ENOTEMPTY;
+    case EISDIR:
+    case ELOOP:
+    case EMLINK:
+    case ENOTDIR:
+    case ENXIO:
+    case ENODEV:
+    case EOPNOTSUPP:  // macOS: a socket opened
+        return FILE_ETYPE;
+    case EACCES:
+    case EBUSY:
+    case EINVAL:      // a folder moved into itself, or "/"
+    case EPERM:
+    case EROFS:
+    case ETXTBSY:
+        return FILE_EDENIED;
+    }
+    return FILE_EIO;
+}
+
+// And of one where its folder did not open: a link or a file on the way
+// is as a folder that isn't there.
+static i32 foldererr(i32 err)
+{
+    return err==ELOOP || err==EMLINK || err==ENOTDIR ? (i32)FILE_ENOTFOUND : fileerr(err);
+}
+
+// What is there is looked at before it is opened, since opening alone can
+// do something to a device, and again after, as another may have come. Not
+// blocking, so that a FIFO that came so holds up nothing.
+static FileOpen os_fileopen(Os *os, Arena scratch, Real path, i32 how)
+{
+    FileOpen r  = {-1, FILE_OK};
+    At       at = atreal(os, &scratch, path);
+    if (at.dir == -1) {
+        r.err = foldererr(errno);
+        return r;
+    }
+    b32 fresh = how&OF_CREATE && how&OF_NEW;
+    i32 flags = how&OF_WRITE ? (how&OF_READ ? O_RDWR : O_WRONLY) : O_RDONLY;
+    flags |= how&OF_CREATE ? O_CREAT : 0;
+    flags |= fresh ? O_EXCL : 0;
+    flags |= how&OF_WRITE && how&OF_TRUNC ? O_TRUNC : 0;
+
+    struct stat st;
+    if (!fstatat(at.dir, at.name, &st, at.nolink ? AT_SYMLINK_NOFOLLOW : 0) &&
+            !S_ISREG(st.st_mode)) {
+        atclose(at);
+        r.err = fresh ? FILE_EEXIST : FILE_ETYPE;
+        return r;
+    }
+    i32 fd = openat(at.dir, at.name, flags|at.nolink|O_NONBLOCK|O_NOCTTY|O_CLOEXEC, 0666);
+    atclose(at);
+    if (fd < 0) {
+        r.err = fileerr(errno);
+    } else if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+        close(fd);
+        r.err = FILE_ETYPE;
+    } else {
+        r.fd = fd;
+    }
+    return r;
+}
+
+static iz os_fileread(Os *, iz fd, i64 off, u8 *buf, iz len)
+{
+    if (off<0 || len<0) {
+        return -1;
+    }
+    i64 most = (i64)((u64)-1 >> 1) - off;  // the system takes no end past that
+    len = len<most ? len : (iz)most;
+    iz got = 0;
+    while (got < len) {
+        iz want = len-got<IOMAX ? len-got : IOMAX;
+        iz n    = pread((i32)fd, buf+got, (uz)want, (off_t)(off+got));
+        if (n<0 && errno==EINTR) {
+            continue;
+        } else if (n < 0) {
+            return -1;
+        } else if (!n) {
+            break;
+        }
+        got += n;
+    }
+    return got;
+}
+
+// Linux's pwrite appends wherever it is told to with O_APPEND set, so that
+// is set for an append alone: the descriptor is nobody else's meanwhile.
+static b32 os_filewrite(Os *, iz fd, i64 off, Str s)
+{
+    if (off < -1) {
+        return 0;
+    } else if (off == -1) {
+        i32 flags = fcntl((i32)fd, F_GETFL);
+        b32 ok    = flags>=0 && !fcntl((i32)fd, F_SETFL, flags|O_APPEND) &&
+                    writeall((i32)fd, s);
+        return flags>=0 && !fcntl((i32)fd, F_SETFL, flags) && ok;
+    }
+    for (iz i = 0; i < s.len;) {
+        iz want = s.len-i<IOMAX ? s.len-i : IOMAX;
+        iz n    = pwrite((i32)fd, s.data+i, (uz)want, (off_t)((u64)off+(u64)i));
+        if (n<0 && errno==EINTR) {
+            continue;
+        } else if (n <= 0) {
+            return 0;
+        }
+        i += n;
+    }
+    return 1;
+}
+
+static Stat os_filestat(Os *, iz fd)
+{
+    struct stat st;
+    return fstat((i32)fd, &st) ? Stat{} : statof(&st);
+}
+
+static b32 os_filesize(Os *, iz fd, i64 len)
+{
+    return len>=0 && !ftruncate((i32)fd, (off_t)len);
+}
+
+static b32 os_filesync(Os *, iz fd)
+{
+    return !fsync((i32)fd);  // as os_logsync
+}
+
+static void os_fileclose(Os *, iz fd)
+{
+    close((i32)fd);
+}
+
+static i32 os_unlink(Os *os, Arena scratch, Real path)
+{
+    At at = atreal(os, &scratch, path);
+    if (at.dir == -1) {
+        return foldererr(errno);
+    }
+    // Looked at first, since macOS calls a folder EPERM
+    struct stat st;
+    b32 dir = !fstatat(at.dir, at.name, &st, AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode);
+    i32 r   = dir                              ? FILE_ETYPE :
+              unlinkat(at.dir, at.name, 0)     ? fileerr(errno) :
+                                                 FILE_OK;
+    atclose(at);
+    return r;
+}
+
+static i32 os_rmdir(Os *os, Arena scratch, Real path)
+{
+    At at = atreal(os, &scratch, path);
+    if (at.dir == -1) {
+        return foldererr(errno);
+    }
+    i32 r = unlinkat(at.dir, at.name, AT_REMOVEDIR) ? fileerr(errno) : (i32)FILE_OK;
+    atclose(at);
+    return r;
+}
+
+static i32 os_rename(Os *os, Arena scratch, Real from, Real to)
+{
+    At src = atreal(os, &scratch, from);
+    if (src.dir == -1) {
+        return foldererr(errno);
+    }
+    i32 r   = FILE_OK;
+    At  dst = atreal(os, &scratch, to);
+    if (dst.dir == -1) {
+        r = foldererr(errno);
+    } else if (renameat(src.dir, src.name, dst.dir, dst.name)) {
+        r = fileerr(errno);
+    }
+    atclose(src);
+    atclose(dst);
+    return r;
+}
+
+
 // More files and the environment
 
 static Read readpart(Arena *a, i32 fd, i64 off, iz max)
@@ -1690,20 +1904,30 @@ static b32 os_haslink(Os *, Arena scratch, Str path, iz from)
     return 0;
 }
 
+enum : iz { LINKMAX = 4096 };
+
+// The target of a link read into out, the last LINKMAX bytes of the arena.
+static Str readlinkto(Arena *a, char *out, At at)
+{
+    ssize_t n = at.dir==-1 ? -1 : readlinkat(at.dir, at.name, out, LINKMAX);
+    atclose(at);
+    b32 ok = n>0 && n<LINKMAX;
+    a->beg = (byte *)out + (ok ? n : 0);
+    return ok ? Str{(u8 *)out, (iz)n} : Str{};
+}
+
 static Str os_readlink(Os *, Arena *a, Str path)
 {
-    if (hasnul(path)) {
-        return {};
-    }
-    char   *out = (char *)allocbytes(a, 4096);
-    Arena   tmp = *a;
-    ssize_t n   = readlink(cstr(&tmp, path), out, 4096);
-    if (n<=0 || n>=4096) {
-        a->beg = (byte *)out;
-        return {};
-    }
-    a->beg = (byte *)out + n;
-    return Str{(u8 *)out, (iz)n};
+    char *out = (char *)allocbytes(a, LINKMAX);
+    Arena tmp = *a;
+    return readlinkto(a, out, atpath(&tmp, path));
+}
+
+static Str os_readlink(Os *os, Arena *a, Real path)
+{
+    char *out = (char *)allocbytes(a, LINKMAX);
+    Arena tmp = *a;
+    return readlinkto(a, out, atreal(os, &tmp, path));
 }
 
 static Str os_realpath(Os *, Arena *a, Str path)

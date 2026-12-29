@@ -623,8 +623,39 @@ static void testfsfarmount(Test *t, Arena a)
     expect(t, "fs listing, its folder marked", fstestmarks(q, &a), "/far/dir=|");
 }
 
+// The fake's open files and links go as the platforms' do: the selftest's
+// checks of those, on it.
+static void testfsopen(Test *t, Arena a)
+{
+    Os       *os = newos(&a, 8<<20);
+    Selftest  st = {};
+    FileTest  f  = {};
+    st.os     = os;
+    f.t       = &st;
+    f.os      = os;
+    f.ws      = "/t/ws";
+    f.outside = "/t/out";
+    f.how     = " (the unit tests' fake)";
+    f.files   = 1;
+    Str dirs[] = {"/t", "/t/ws", "/t/ws/deep", "/t/out", "/t/out/sub"};
+    for (iz i = 0; i < countof(dirs); i++) {
+        os_mkdirs(os, a, dirs[i]);
+    }
+    os_write(os, a, "/t/out/secret", "x");
+    testopenfiles(&f, a);
+    vlink(os, "/t/ws/link", "../out");
+    vlink(os, "/t/ws/deep/link", "../../out");
+    vlink(os, "/t/ws/deep/up", "..");
+    vlink(os, "/t/ws/file", "../out/secret");
+    vlink(os, "/t/ws/nowhere", "gone");
+    testselflinks(&f, a);
+    expect(t, "fs open, checks", istr(&a, st.checks>60), "1");
+    expect(t, "fs open, failed", istr(&a, st.failed), "0");
+}
+
 static void test_fswork(Test *t)
 {
+    testfsopen(t, t->perm);
     testfsinline(t, t->perm);
     testfsqueue(t, t->perm);
     testfsstuck(t, t->perm);

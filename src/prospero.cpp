@@ -417,7 +417,7 @@ enum : i32 {              // os_fileopen's how
     OF_WRITE  = 1 << 1,
     OF_CREATE = 1 << 2, // made if missing
     OF_NEW    = 1 << 3, // with OF_CREATE: made, never one that exists
-    OF_TRUNC  = 1 << 4, // emptied
+    OF_TRUNC  = 1 << 4, // with OF_WRITE: emptied
 };
 enum : i32 {
     FILE_OK,
