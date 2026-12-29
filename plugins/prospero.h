@@ -532,6 +532,10 @@ int prospero_sleep(int ms);
 // (see Capabilities). A read or a write moves at most 16 MiB a call:
 // past that, PROSPERO_ELIMIT. On a remote engine, these are that
 // machine's files. All of these wait.
+//
+// A link (a symlink, on Windows also a junction) is followed, and has to
+// lead into those directories, or it's PROSPERO_EDENIED. Only fs_remove
+// takes one at the end of its path as itself.
 
 // Read up to cap bytes of a file, from offset, into dst. Returns the
 // count, below cap only at the end of the file, or an error.
@@ -551,8 +555,11 @@ int prospero_fs_stat(char *path, int pathlen, prospero_Stat *st);
 
 // A directory's entries as a JSON array, names in byte order, copied out
 // whole or not at all: [{"name": "a.txt", "type": "file", "size": 12}].
-// A link is listed as what it leads to, and special files and broken
-// links are left out. More than 16384 entries is PROSPERO_ELIMIT.
+// The type is "file" or "dir", and special files are left out. A link has
+// "link": true, with the type and size of what it leads to, or the type
+// "link" where that is missing or neither. What clears a directory has to
+// look at that first, and remove a link rather than what is in it: that
+// is in another directory. More than 16384 entries is PROSPERO_ELIMIT.
 // Returns its length or an error.
 PROSPERO_IMPORT_(fs_list)
 int prospero_fs_list(char *path, int pathlen, void *dst, int cap);
@@ -563,7 +570,8 @@ PROSPERO_IMPORT_(fs_mkdir)
 int prospero_fs_mkdir(char *path, int pathlen);
 
 // Remove a file or an empty directory, but not the plugin's own
-// directory or one granted to it. Returns 0 or an error.
+// directory or one granted to it. A link is removed itself, wherever it
+// leads, and what it leads to stays. Returns 0 or an error.
 PROSPERO_IMPORT_(fs_remove)
 int prospero_fs_remove(char *path, int pathlen);
 

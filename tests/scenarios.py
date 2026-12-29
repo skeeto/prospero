@@ -32532,6 +32532,40 @@ def plugin_files(t):
 
 
 @scenario(bound=20)
+def plugin_links(t):
+    """A plugin clears a folder of its own with links in it, to a folder
+    beside it, out of its folders and nowhere: each is listed as a link,
+    with the type of what it leads to, and only the links are removed."""
+    if not isinstance(t.host, LocalHost) or os.name == "nt":
+        raise Skip("no links made here")
+    t.put("hello.txt", "hi\n")
+    secret = t.host.join(t.base, "secret")
+    t.host.mkdir(secret)
+    t.host.write(t.host.join(secret, "s.txt"), "secret")
+    t.host.mkdir(plugdata(t, "x", "tree"))
+    t.host.mkdir(plugdata(t, "x", "keep"))
+    t.host.write(plugdata(t, "x", "keep", "f.txt"), "keep")
+    os.symlink("../keep", plugdata(t, "x", "tree", "keep"))
+    os.symlink("gone", plugdata(t, "x", "tree", "none"))
+    os.symlink(secret, plugdata(t, "x", "tree", "out"))
+    os.symlink(t.host.join(secret, "s.txt"), plugdata(t, "x", "tree", "s.txt"))
+    plugin(t, "x", "testplug", mode="fs")
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    texts = [e.get("text", "").rstrip() for e in r.all("tool.end")]
+    lists = [json.loads(x.split(": ", 1)[1]) for x in texts if x.startswith("list -> ")]
+    t.check(lists == [[{"name": "keep", "type": "dir", "size": 0, "link": True},
+                       {"name": "none", "type": "link", "size": 0, "link": True},
+                       {"name": "out", "type": "dir", "size": 0, "link": True},
+                       {"name": "s.txt", "type": "file", "size": 6, "link": True}],
+                      [{"name": "f.txt", "type": "file", "size": 4}]], f"listed {lists}")
+    t.check([x for x in texts if not x.startswith("list")] ==
+            ["remove -> 0"]*6 + ["remove -> -2"], f"removed {texts}")
+    t.check(os.path.isdir(plugdata(t, "x", "keep")), "the folder a link led to stays")
+    t.check(os.listdir(secret) == ["s.txt"], "and what is outside")
+
+
+@scenario(bound=20)
 def plugin_records(t):
     """audit, the observer: each tool.start, tool.end, ask and answer of
     the turn goes to audit.jsonl in its own folder, all of them before

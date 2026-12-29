@@ -1435,7 +1435,9 @@ static b32 plugbyname(Dirent **a, Dirent **b)
 }
 
 // A listing as JSON, names in byte order, into the room if it fits, an
-// entry at a time: its length, or PROSPERO_ELIMIT past PLUG_FSMAX.
+// entry at a time: its length, or PROSPERO_ELIMIT past PLUG_FSMAX. A
+// link's isdir and size are of what it leads to (pluglinks), its size -1
+// where that is no file or folder.
 static i32 pluglistjson(PlugFsJob *j, Listing l, Arena a)
 {
     Dirent **ents = alloc<Dirent *>(&a, l.len + 1);
@@ -1453,10 +1455,11 @@ static i32 pluglistjson(PlugFsJob *j, Listing l, Arena a)
         } else {
             print(&b, i ? Str(",{\"name\":") : Str("[{\"name\":"));
             printjsonstr(&b, ents[i]->name);
-            print(&b, ents[i]->isdir ? Str(",\"type\":\"dir\",\"size\":")
-                                     : Str(",\"type\":\"file\",\"size\":"));
-            print(&b, ents[i]->isdir ? 0 : ents[i]->size);
-            putbyte(&b, '}');
+            print(&b, ents[i]->isdir  ? Str(",\"type\":\"dir\",\"size\":") :
+                      ents[i]->size<0 ? Str(",\"type\":\"link\",\"size\":") :
+                                        Str(",\"type\":\"file\",\"size\":"));
+            print(&b, ents[i]->isdir || ents[i]->size<0 ? 0 : ents[i]->size);
+            print(&b, ents[i]->link ? Str(",\"link\":true}") : Str("}"));
         }
         Str s = finish(&b);
         if (len+s.len > PLUG_FSMAX) {
@@ -1470,6 +1473,32 @@ static i32 pluglistjson(PlugFsJob *j, Listing l, Arena a)
     return (i32)len;
 }
 
+// Look up what the links in a listing lead to, for pluglistjson.
+static void pluglinks(FsCall *c, Str dir, Listing l, Arena scratch)
+{
+    for (Dirent *d = l.head; d; d = d->next) {
+        if (d->link) {
+            Arena t  = scratch;
+            Str   at = join(&t, dir, d->name);
+            Stat  st = os_stat(c->os, t, at);
+            d->isdir = st.type == STAT_DIR;
+            d->size  = st.type==STAT_FILE ? st.size : -1;
+            fsbeat(c);
+        }
+    }
+}
+
+// The real path of what PF_REMOVE removes: a link itself has to go, so it
+// is the folder it is in that is looked up, and its name is left as it is.
+static Str plugrealname(Os *os, Arena *a, Str path, b32 win)
+{
+    Str dir  = plugparent(path, win);
+    Str name = cuthead(path, dir.len);
+    name = name.len && name[0]=='/' ? cuthead(name, 1) : name;
+    Str real = realpathof(os, a, dir, win);
+    return real.data && name.len ? normpath(a, real, name, win) : real;
+}
+
 // A file job on its worker: the real path within the real folder, then
 // the op on that path, whatever has become of a link since. Returns the
 // answer, its bytes in j->out.
@@ -1481,7 +1510,8 @@ static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
         return PLUG_ETIMEOUT;  // on a file system that stopped responding
     }
     b32 free = j->op == PF_SOURCE;  // the user's, wherever it is
-    Str real = realpathof(os, &a, j->path, win);
+    Str real = j->op==PF_REMOVE ? plugrealname(os, &a, j->path, win)
+                                : realpathof(os, &a, j->path, win);
     Str root = free ? real : realpathof(os, &a, j->root, win);
     if (!real.data || !root.data || (!free && !within(root, real, win))) {
         return PLUG_EDENIED;
@@ -1492,6 +1522,13 @@ static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
     }
 
     Real at = {real, 0};
+    if (j->op == PF_REMOVE) {
+        i32 err = os_lstat(os, a, at).type==STAT_DIR ? os_rmdir(os, a, at)
+                                                     : os_unlink(os, a, at);
+        return err==FILE_OK        ? 0 :
+               err==FILE_ENOTFOUND ? PLUG_ENOTFOUND :
+                                     PLUG_EFAIL;  // a folder not empty
+    }
     Stat st = os_stat(os, a, at);
     switch (j->op) {
     case PF_SOURCE:
@@ -1560,12 +1597,13 @@ static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
         if (st.type != STAT_DIR) {
             return st.type==STAT_MISSING ? PLUG_ENOTFOUND : PLUG_ETYPE;
         }
-        Listing l = os_listall(os, &a, at, 0, PLUG_LISTMAX, fsbeat, c);
+        Listing l = os_listlinks(os, &a, at, PLUG_LISTMAX, fsbeat, c);
         if (!l.ok) {
             return PLUG_EIO;
         } else if (l.more) {
             return PLUG_ELIMIT;
         }
+        pluglinks(c, real, l, a);
         return pluglistjson(j, l, a);
     }
 
@@ -1576,12 +1614,6 @@ static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
             return PLUG_ETYPE;
         }
         return os_mkdirs(os, a, at) ? 0 : PLUG_EIO;
-
-    case PF_REMOVE:
-        if (st.type == STAT_MISSING) {
-            return PLUG_ENOTFOUND;
-        }
-        return os_remove(os, a, at) ? 0 : PLUG_EFAIL;  // a folder not empty
     }
     return PLUG_EINVAL;
 }

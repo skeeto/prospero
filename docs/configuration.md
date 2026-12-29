@@ -1309,6 +1309,7 @@ directory, where it may read and write; its paths are relative to it.
 `read` to read, list and stat, and those of `write` to change as well.
 Nothing else is reachable, a link leading out of these folders
 included, and a plugin can't remove one of them, only what is in it.
+A link there it can remove, wherever it leads: only the link goes.
 
     [plugin audit]
     write = ~/audit

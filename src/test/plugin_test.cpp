@@ -3305,7 +3305,7 @@ static void testplugpass(Test *t)
         p->fs = fs;
         Str list = "[{\"name\":\"a.txt\",\"type\":\"file\",\"size\":11},"
                    "{\"name\":\"b.txt\",\"type\":\"file\",\"size\":3},"
-                   "{\"name\":\"out\",\"type\":\"dir\",\"size\":0}]";
+                   "{\"name\":\"out\",\"type\":\"dir\",\"size\":0,\"link\":true}]";
         Str sub  = "[{\"name\":\"deeper\",\"type\":\"dir\",\"size\":0}]";
         static struct { Str cmd; Str want; } ops[] = {
             {"write a.txt hello",     "write -> 0"},
@@ -3345,6 +3345,67 @@ static void testplugpass(Test *t)
         }
         expect(t, "fs.file", os_read(os, a, ptpath(a, "/p/x/a.txt"), 1<<20).data,
                "hello world");
+
+        // Links: listed with what they lead to, wherever that is, and
+        // removed themselves
+        Str made[] = {"/p", "/p/x/tree", "/p/x/tree/deep", "/p/x/keep", "/p/x/keep/empty"};
+        for (iz i = 0; i < countof(made); i++) {
+            os_mkdirs(os, x, ptpath(a, made[i]));
+        }
+        os_write(os, x, ptpath(a, "/p/x/keep/f.txt"), "keep");
+        static struct { Str from; Str to; } links[] = {
+            {"/p/x/tree/deep/back", "/p/x"},  {"/p/x/tree/empty",   "/p/x/keep/empty"},
+            {"/p/x/tree/file", "/p/x/keep/f.txt"}, {"/p/x/tree/keep", "/p/x/keep"},
+            {"/p/x/tree/none", "/p/x/gone"},  {"/p/x/tree/out",     "/etc"},
+            {"/p/x/tree/passwd", "/etc/passwd"}, {"/p/x/up",        "/p"},
+        };
+        for (iz i = 0; i < countof(links); i++) {
+            vlink(os, ptpath(a, links[i].from), ptpath(a, links[i].to));
+        }
+        Str tree = "[{\"name\":\"deep\",\"type\":\"dir\",\"size\":0},"
+                   "{\"name\":\"empty\",\"type\":\"dir\",\"size\":0,\"link\":true},"
+                   "{\"name\":\"file\",\"type\":\"file\",\"size\":4,\"link\":true},"
+                   "{\"name\":\"keep\",\"type\":\"dir\",\"size\":0,\"link\":true},"
+                   "{\"name\":\"none\",\"type\":\"link\",\"size\":0,\"link\":true},"
+                   "{\"name\":\"out\",\"type\":\"dir\",\"size\":0,\"link\":true},"
+                   "{\"name\":\"passwd\",\"type\":\"file\",\"size\":6,\"link\":true}]";
+        static struct { Str cmd; Str want; } linkops[] = {
+            {"list tree",             {}},
+            {"read tree/file",        "read -> 4: keep"},
+            {"read tree/keep/f.txt",  "read -> 4: keep"},
+            {"read tree/passwd",      "read -> -4: "},
+            {"stat tree/none",        "stat -> -2"},
+            {"remove tree",           "remove -> -1"},
+            {"remove tree/deep/back", "remove -> 0"},
+            {"remove tree/deep",      "remove -> 0"},
+            {"remove tree/empty",     "remove -> 0"},
+            {"remove tree/file",      "remove -> 0"},
+            {"remove tree/keep",      "remove -> 0"},
+            {"remove tree/none",      "remove -> 0"},
+            {"remove tree/none",      "remove -> -2"},
+            {"remove tree/out/passwd", "remove -> -4"},
+            {"remove tree/out",       "remove -> 0"},
+            {"remove tree/passwd",    "remove -> 0"},
+            {"list tree",             "list -> 2: []"},
+            {"remove tree",           "remove -> 0"},
+            {"list keep",             "list -> 80: [{\"name\":\"empty\",\"type\":\"dir\","
+                                      "\"size\":0},{\"name\":\"f.txt\",\"type\":\"file\","
+                                      "\"size\":4}]"},
+            {"remove up/x",           "remove -> -4"},  // its own folder, by a link
+            {"remove up/x/keep/f.txt", "remove -> 0"},
+            {"remove up",             "remove -> 0"},
+        };
+        for (iz i = 0; i < countof(linkops); i++) {
+            Str want = linkops[i].want;
+            if (!want.len) {
+                Str len = istr(a, tree.len);
+                want = concat(a, concat(a, "list -> ", len), concat(a, ": ", tree));
+            }
+            Str cmd = linkops[i].cmd;
+            expect(t, concat(a, "fs.link.", cmd), ptfs(p, a, x, cmd), want);
+        }
+        expect(t, "fs.link.outside", os_read(os, a, ptpath(a, "/etc/passwd"), 1<<20).data,
+               "secret");
 
         Str grant[] = {ptpath(a, "/r")};
         p->conf.read = {grant, 1, 1};

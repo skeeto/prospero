@@ -9240,6 +9240,21 @@ def sc_plugin_files(model, n, req):
         "Done."])
 
 
+def sc_plugin_links(model, n, req):
+    # As a plugin clears a folder of its own
+    yield from mcp_steps(model, n, req, [
+        ("shell", {"command": "list tree"}),
+        ("shell", {"command": "remove tree/keep"}),
+        ("shell", {"command": "remove tree/none"}),
+        ("shell", {"command": "remove tree/out"}),
+        ("shell", {"command": "remove tree/s.txt"}),
+        ("shell", {"command": "remove tree"}),
+        ("shell", {"command": "list keep"}),
+        ("shell", {"command": "remove keep/f.txt"}),
+        ("shell", {"command": "remove tree"}),
+        "Done."])
+
+
 def sc_plugin_records(model, n, req):
     yield from mcp_steps(model, n, req, [
         ("read", {"path": "hello.txt"}),
