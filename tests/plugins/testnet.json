@@ -1,0 +1,37 @@
+{
+  "name": "testnet",
+  "version": "1",
+  "description": "A plugin for Prospero's tests, with connections.",
+  "settings": {
+    "password": {
+      "type": "secret",
+      "description": "A secret its writes may name as {{password}}."
+    },
+    "unset": {
+      "type": "secret",
+      "description": "One that isn't set."
+    },
+    "init": {
+      "type": "string",
+      "description": "What prospero_init does, as tn_do's text says it."
+    },
+    "service": {
+      "type": "string",
+      "description": "What its service's calls do, the first up to the first |, and so on."
+    },
+    "fini": {
+      "type": "string",
+      "description": "What prospero_fini does."
+    }
+  },
+  "tools": [
+    {"name": "tn_do",
+     "description": "Does what text says, replying what came of it.",
+     "parameters": {"type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"]}}
+  ],
+  "searches": [
+    {"kind": "testnet", "label": "Test", "url": "https://plugin.test.example/"}
+  ]
+}

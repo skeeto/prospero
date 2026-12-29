@@ -39672,6 +39672,9 @@ static void onrecord(Engine *e, Arena scratch, Record r)
     if (r.type>=HTTP_HEAD && r.type<=HTTP_DONE && r.id>>62==1) {
         plughttprecord(e->plugins, scratch, r.type, r.id, r.data);
         return;  // a plugin's request (plugnet), or one closed since
+    } else if (r.type>=NET_UP && r.type<=NET_END) {
+        plugnetrecord(e->plugins, scratch, r.type, r.id, r.data);
+        return;  // a plugin's connection, likewise
     }
     if (r.type>=HTTP_HEAD && r.type<=HTTP_DONE) {
         McpHttp   *q  = 0;

@@ -49,6 +49,9 @@ struct Os {
     VRoute    *routes;    // HTTP responses by URL
     Str        request;   // the headers of the latest HTTP request
     i32        requests;  // os_http calls
+    Net       *net;       // the latest connection, and how many
+    i32        nets;
+    b32        failnet;   // os_net fails
     Str        locks[16]; // held lock files, by os_lockfile handle
     VFile     *logs[16];  // log handles index this table
     iz         nlogs;
@@ -879,12 +882,53 @@ static b32   os_ptyable(Os *) { return 0; }
 static i32   os_ptymode(Os *, Proc *) { return PTY_UNKNOWN; }
 static void  os_httpcancel(Os *, Http *) {}
 static void  os_httpfree(Os *, Http *) {}
-static Net    *os_net(Os *, NetReq *, Arena) { return 0; }
-static void    os_nettls(Os *, Net *) {}
-static void    os_netsend(Os *, Net *, Str) {}
-static void    os_netshut(Os *, Net *) {}
-static void    os_netroom(Os *, Net *, i64) {}
-static void    os_netclose(Os *, Net *) {}
+
+// A plugin's connection whose other side is the test, which posts its
+// records: it keeps what was asked of it.
+struct Net {
+    Str      host;
+    i32      port;
+    b32      tls;       // from the start
+    i32      connectms;
+    Mailbox *mbox;
+    u64      id;
+    i64      room;      // given in all
+    i32      begun;     // os_nettls calls
+    i32      sends;     // os_netsend calls, and the latest's bytes
+    Str      sent;
+    b32      shut;
+    i32      closes;    // os_netclose calls
+};
+
+static Net *os_net(Os *os, NetReq *r, Arena)
+{
+    if (os->failnet) {
+        return 0;
+    }
+    Net *n = alloc<Net>(&os->mem);
+    n->host      = clone(&os->mem, r->host);
+    n->port      = r->port;
+    n->tls       = r->tls;
+    n->connectms = r->connectms;
+    n->mbox      = r->mbox;
+    n->id        = r->id;
+    n->room      = r->room;
+    os->net      = n;
+    os->nets++;
+    return n;
+}
+
+static void os_netsend(Os *os, Net *n, Str s)
+{
+    n->sent = clone(&os->mem, s);
+    n->sends++;
+}
+
+static void os_nettls(Os *, Net *n)             { n->begun++; }
+static void os_netshut(Os *, Net *n)            { n->shut = 1; }
+static void os_netroom(Os *, Net *n, i64 more)  { n->room += more; }
+static void os_netclose(Os *, Net *n)           { n->closes++; }
+
 static Str   os_lasterr(Os *, Arena *) { return "not supported in tests"; }
 static Str   os_endpoint(Os *, Arena *, Str, Str) { return {}; }
 static Listener *os_listen(Os *, Arena, Str, Mailbox *) { return 0; }

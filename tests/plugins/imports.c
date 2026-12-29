@@ -32,6 +32,12 @@ int imports(void)
     r += prospero_http_head(0, 0, 0);
     r += prospero_http_read(0, 0, 0);
     prospero_http_close(0);
+    r += prospero_net_open(0, 0, 0, 0);
+    r += prospero_net_tls(0);
+    r += prospero_net_read(0, 0, 0, 0);
+    r += prospero_net_line(0, 0, 0, 0);
+    r += prospero_net_write(0, 0, 0, 0);
+    prospero_net_close(0);
     r += prospero_agent_fs_read(0, 0, 0, 0, 0);
     r += prospero_agent_fs_write(0, 0, 0, 0, 0);
     r += prospero_agent_fs_stat(0, 0, &st);

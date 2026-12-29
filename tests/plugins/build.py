@@ -129,7 +129,7 @@ def buildmoon(src, out):
                            f"/prospero/tests/plugins/{src.name}/{path.split('/')[-1]}")
     out.with_name(out.name + ".map").write_text(json.dumps(m, separators=(",", ":")))
 
-for name in ["testplug", "testtool", "testagent", "testserve"]:
+for name in ["testplug", "testtool", "testagent", "testserve", "testnet"]:
     build(here / f"{name}.c", here / f"{name}.wasm")
     build(here / f"{name}.c", here / f"{name}64.wasm", target="wasm64")
 build(here / "testskill.c", here / "testskill.wasm")

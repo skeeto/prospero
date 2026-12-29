@@ -9,13 +9,14 @@
 // prospero_on_record, prospero_tool, prospero_skill, prospero_service,
 // prospero_search_encode, prospero_search_decode and prospero_fini, with
 // the imports input, body, reply, reply_body, display, log, json_text,
-// json_raw, time, random, sleep, the files' (fs_*), HTTP's (http_*), the
-// agent's (agent_*), notify, job_read, compact, and WASI preview 1's
-// (below). A module importing anything else doesn't load, its problem
-// naming the import; the other handlers are not called yet, with a log
-// line saying so. The manifest's settings are read, for Settings and for
-// init's config, its tools and skills, which the agent is offered, and
-// its searches, which [web] search may name. The rest is still a design.
+// json_raw, time, random, sleep, the files' (fs_*), HTTP's (http_*),
+// connections' (net_*), the agent's (agent_*), notify, job_read, compact,
+// and WASI preview 1's (below). A module importing anything else doesn't
+// load, its problem naming the import; the other handlers are not called
+// yet, with a log line saying so. The manifest's settings are read, for
+// Settings and for init's config, its tools and skills, which the agent
+// is offered, and its searches, which [web] search may name. The rest is
+// still a design.
 //
 // Installing one: put NAME.wasm in the plugins folder beside
 // prospero.ini (or drop it on Prospero's Settings), set it up from its
@@ -111,8 +112,8 @@
 // the next call gets a new one. They share no memory: state they share
 // belongs in files.
 //
-// Waiting. Some imports wait for work done outside: files, HTTP, sleep,
-// and the agent's, which may wait for the user too.
+// Waiting. Some imports wait for work done outside: files, HTTP,
+// connections, sleep, and the agent's, which may wait for the user too.
 // The plugin's code just waits for the result, as with a blocking call,
 // while Prospero sets the instance aside and goes on with everything
 // else: a plugin never stops Prospero, only its own instance. The codec
@@ -156,7 +157,9 @@
 // counts is where a path really is. HTTP's (http_*) reach any host, with
 // the plugin's own authority, its secret settings put in where a request
 // names them, so they're for the servers the plugin is for, not for URLs
-// that may come from the model.
+// that may come from the model. So do connections (net_*), for what isn't
+// HTTP, and nothing asks the user about one: its host must come from a
+// setting, or from the plugin itself, and never from the agent.
 // The agent's (agent_*) need no grant: they act for the agent, on paths
 // and URLs that may come from the model, so they follow the rules of
 // the agent's own tools, asking the user where those would, and may
@@ -172,6 +175,7 @@
 // its own, but only to the hosts that the plugin declares (see Manifest),
 // as they may be that machine's own rather than the plugin's; where that engine has no
 // network, as in a container without one, they return PROSPERO_EDENIED.
+// It has no connections there: prospero_net_open is PROSPERO_EDENIED.
 // init's os is that machine's, and its data that directory. The agent's
 // imports act for that engine's sessions, on that machine.
 //
@@ -221,7 +225,10 @@
 // shown as such. A secret, such as an API key, is set as env:NAME,
 // file:PATH or the value itself, and never comes to the plugin: init's
 // config leaves it out, init's secrets lists those set, and a request
-// names one as {{KEY}} (see prospero_http_open).
+// names one as {{KEY}} (see prospero_http_open). So does a login on a
+// connection (see prospero_net_write), but what the server answers there
+// isn't searched for it, so a server that repeats one shows it to the
+// plugin.
 //
 // A url is an http:// or https:// URL, the address of a server the plugin
 // connects to, and "hosts" lists those it connects to always, as
@@ -616,6 +623,106 @@ PROSPERO_IMPORT_(http_close)
 void prospero_http_close(int handle);
 
 
+// Imports: connections, with the plugin's authority
+//
+// A TCP connection, for what isn't HTTP: mail, chat, a database.
+// Prospero does TLS and checks the server's certificate, as for HTTPS,
+// so the plugin reads and writes the protocol's own bytes. In the calls
+// that may wait (see Waiting); in the others these return
+// PROSPERO_EBADCALL. A connection may go to any host, so take that from
+// a setting, never from the agent: nobody is asked.
+//
+// A secret setting goes out only once there is TLS, unless the connection
+// was opened with PROSPERO_PLAIN. What else a plugin holds, such as a
+// token it asked for, it must keep back itself until there is TLS.
+//
+// A connection lasts until prospero_net_close or the end of its
+// instance, not of the call. So a global may hold it for the next:
+// prospero_service's next call finds it, and what came in between, up to
+// 64 KiB, past which the server waits. A call cut off in the middle of an
+// exchange leaves the rest of the answer to come: then close the
+// connection, unless the next call can go on from there. A tool's next
+// call may find it, or may not: each worker has its own, and one idle for
+// a minute is let go. A trap ends all of an instance's. It may have 8
+// open. A delivered plugin has none yet: PROSPERO_EDENIED.
+//
+// To a handle that isn't open, all but prospero_net_close return
+// PROSPERO_ENOTFOUND.
+
+// prospero_net_open's flags.
+enum {
+    PROSPERO_TLS    = 1,  // TLS from the start
+    PROSPERO_PLAIN  = 2,  // none ever: secrets go out in the clear. For a
+                          // server on this computer or a network you trust,
+                          // when a setting says so, and never as a way on
+                          // when STARTTLS isn't offered
+};
+
+// prospero_net_write's flags.
+enum {
+    PROSPERO_FILL   = 1,  // {{NAME}} stands for the secret setting NAME
+    PROSPERO_BASE64 = 2,  // it goes out as base64, encoded once filled in
+};
+
+// Connect to a host, a name or an IP address (IPv6's without brackets),
+// and wait for it, and for TLS if asked. Returns a handle, above 0, or an
+// error, which leaves nothing open: PROSPERO_EIO when the network, TLS or
+// the certificate fails (the plugin's log says why), PROSPERO_ELIMIT past
+// 8, PROSPERO_EINVAL for a bad host, port or flags. In prospero_service it
+// counts as one of the call's 100 requests.
+PROSPERO_IMPORT_(net_open)
+int prospero_net_open(char *host, int hostlen, int port, int flags);
+
+// Begin TLS on a connection that has none, as STARTTLS asks (IMAP, SMTP;
+// POP3's STLS). Call it when the server has said to go ahead, that line
+// read and nothing after it: prospero_net_line reads so. Bytes that came
+// after it, before TLS, could be anyone's, so then this fails. Returns
+// 0, or an error, which closes the connection, as on one that has TLS or
+// was opened with PROSPERO_PLAIN. What the server said before TLS, such
+// as what it can do, is to be asked again.
+PROSPERO_IMPORT_(net_tls)
+int prospero_net_tls(int handle);
+
+// Read what has come, at most cap bytes, waiting up to ms milliseconds
+// for some: 0 not at all, -1 for as long as the call may. Returns the
+// count, 0 at the connection's end, or an error. After PROSPERO_ETIMEOUT
+// or PROSPERO_ECANCELED it goes on, and nothing is lost. PROSPERO_EIO: it
+// broke, or ended without TLS's goodbye, so what came may be cut short.
+// Some servers leave that out, so don't read on after the protocol's own.
+PROSPERO_IMPORT_(net_read)
+int prospero_net_read(int handle, void *dst, int cap, int ms);
+
+// The same for a line: up to the next newline, with it. One longer than
+// cap, or than 64 KiB, comes in pieces, and the last before the end may
+// have no newline. What follows is left for the next read.
+PROSPERO_IMPORT_(net_line)
+int prospero_net_line(int handle, void *dst, int cap, int ms);
+
+// Write len bytes, at most 16 MiB, waiting until they're sent. Read the
+// answers between writes: a server may take no more until they are read.
+// Returns 0 or an error: after PROSPERO_EDENIED nothing was sent, and
+// after any other, close the connection, as part may be out.
+//
+// The flags are for a login. PROSPERO_FILL puts in a secret wherever
+// {{NAME}} stands, as http_open does in headers, so the bytes must have
+// nothing in them from the agent or the network: that could name one too.
+// What comes back isn't searched for secrets: a server that repeats one
+// gives it to the plugin. PROSPERO_EDENIED if the secret isn't set, or may
+// not go out here (see above), PROSPERO_EINVAL if the manifest declares
+// none of that name. PROSPERO_BASE64 is refused too without TLS, but for
+// PROSPERO_PLAIN. A login by SASL PLAIN, as mail has it:
+//
+//     static char auth[] = "\0me\0{{password}}";
+//     prospero_net_write(h, auth, (int)sizeof(auth)-1,
+//                        PROSPERO_FILL|PROSPERO_BASE64);
+PROSPERO_IMPORT_(net_write)
+int prospero_net_write(int handle, void *src, int len, int flags);
+
+// Close it, with TLS's goodbye. A handle that isn't open is ignored.
+PROSPERO_IMPORT_(net_close)
+void prospero_net_close(int handle);
+
+
 // Imports: the agent's authority
 //
 // As the imports above, but for the session the call belongs to, as the
@@ -992,12 +1099,13 @@ int prospero_skill(int len);
 // Its time limit is [plugin] tool_timeout, and reaching it is no
 // failure, as waiting is what it is for: the import it waits in returns
 // PROSPERO_ECANCELED (see Waiting), it returns, no matter what, and is
-// called again without a pause. So a stream is opened anew every 2
-// minutes by default, and a connection that died unnoticed lasts no
+// called again without a pause. So a stream over HTTP is opened anew
+// every 2 minutes by default, and one that died unnoticed lasts no
 // longer. Ask then for what came since the last message handled, and
 // write down which that is after each one, not at the end, as a
 // cancelled call can begin no write. A message may then be told twice,
-// but none is lost. A call is cancelled as well when the plugin is
+// but none is lost. A connection (prospero_net_open) stays instead, for
+// the next call to go on with. A call is cancelled as well when the plugin is
 // reloaded or turned off, or Prospero quits, and then not called again.
 //
 // An agent that stops with work left is reminded to go on, but not one
@@ -1006,11 +1114,12 @@ int prospero_skill(int len);
 //
 // The instance stays from call to call, its memory with it, until a call
 // fails or the plugin is loaded anew: what must outlast that belongs in
-// a file. It may wait, may use files and HTTP, and may leave any
-// session's agent a notice (prospero_notify), but the agent's imports
+// a file. It may wait, may use files, HTTP and connections, and may leave
+// any session's agent a notice (prospero_notify), but the agent's imports
 // (agent_*), job_read and compact return PROSPERO_EBADCALL. A call may
-// spend 60 times [plugin] fuel in all, and send 100 requests, past which
-// prospero_http_open returns PROSPERO_ELIMIT.
+// spend 60 times [plugin] fuel in all, and send 100 requests or open
+// connections in their place, past which prospero_http_open and
+// prospero_net_open return PROSPERO_ELIMIT.
 //
 // Where several Prosperos share a state directory, and with it the
 // plugin's own, one of them calls it, and another once that one ends.

@@ -61,8 +61,13 @@
 // for as long as it is debugged, no call of its has a limit but those
 // cancelled, and its tool calls run one at a time (plugmaygive).
 //
-// Every import of prospero.h is provided but WASI's: a module importing
-// WASI is refused, its problem naming the import.
+// Connections. A plugin's TCP connections (net_*) belong to its instance,
+// not to a call: what comes between two calls is kept for the next, and
+// they end with the instance (plugdiscard).
+//
+// Every import of prospero.h is provided, and WASI preview 1's
+// (plugwasi): a module importing another is refused, its problem naming
+// the import.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -139,7 +144,8 @@ enum : i64 {
     PLUG_TOOLS     = 64,        // plugins' tools one session offers
     PLUG_IDLE      = 60 * 1000000,  // os_ticks a worker idles before it goes
     PLUG_SVFUEL    = 60,        // fuel of a call of its service in all, in budgets
-    PLUG_SVREQS    = 100,       // and the HTTP requests it may send
+    PLUG_SVREQS    = 100,       // and the HTTP requests it may send, with the
+                                // connections it may open
     PLUG_SVLONG    = 60 * 1000000,   // os_ticks after which failing starts over
     PLUG_SVPAUSE   = 300 * 1000000,  // its longest pause while it fails
     PLUG_SVWHY     = 300,       // bytes kept of why it failed
@@ -148,6 +154,11 @@ enum : i64 {
     PLUG_HTTPHEAD  = 1 << 20,   // a handle's room for its request's line and head
     PLUG_HTTPBUF   = 16 << 20,  // a response's body held unread, at most
     PLUG_CONNECTMS = 15000,     // a request's time to connect
+    PLUG_CONNS     = 8,         // connections an instance may have open
+    PLUG_NETBUF    = 64 << 10,  // what one holds unread, past which its server waits
+    PLUG_NETNAME   = 512,       // its room for its host and port, as logged
+    PLUG_NETOWED   = 4 << 10,   // bytes read before it is told that they are
+    PLUG_NETWRITE  = 16 << 20,  // bytes a write may have
     PLUG_SECRETS   = 32,        // secret settings, at most
     PLUG_GIFTMAX   = 8 << 20,   // a delivered module's bytes, as a relayed
                                 // response holds them (RELAY_HOLD)
@@ -277,14 +288,27 @@ enum : i32 {
     PW_SLEEP,       // until
     PW_FILE,        // the plugins' pool's job, by its id
     PW_HTTP,        // a handle's head (http_open) or more of its body
+    PW_NET,         // a connection (PN_*)
     PW_AGENT,       // the engine, acting for the agent: its request (PlugAgent)
+};
+
+// What it waits for of a connection.
+enum : i32 {
+    PN_NONE,
+    PN_OPEN,        // to be up, with TLS if asked for
+    PN_TLS,         // its TLS, begun later
+    PN_READ,        // some bytes
+    PN_LINE,        // a line, or as many bytes as it takes (want)
+    PN_WRITE,       // what it writes to be out
 };
 
 struct PlugWait {
     i32     kind;
     b32     done;    // over: result (and out) say how
-    i64     until;   // PW_SLEEP: os_ticks
-    i64     job;     // PW_FILE, PW_AGENT: its id; PW_HTTP: the handle
+    i64     until;   // PW_SLEEP: os_ticks; PW_NET: a read's limit, 0 for none
+    i64     job;     // PW_FILE, PW_AGENT: its id; PW_HTTP, PW_NET: the handle
+    i32     op;      // PW_NET: PN_*
+    i32     want;    // PN_LINE: the bytes that end it without a newline
     Region *region;  // PW_FILE: the job's, the plugin's to release, if not
                      // null; PW_AGENT: the request's, the PlugAgent first
     i32     result;  // done: the import's result
@@ -302,9 +326,10 @@ struct PlugFs {
     u32      type;    // and their record type
 };
 
-// The engine's, for plugins' requests: its mailbox, and their ids, each
-// (u64)1<<62 | serial, by which the engine knows their records. The
-// agent's requests (PlugAgent) take their ids from the same serial.
+// The engine's, for plugins' requests and connections: its mailbox, and
+// their ids, each (u64)1<<62 | serial, by which the engine knows their
+// records. The agent's requests (PlugAgent) take their ids from the same
+// serial.
 struct PlugNet {
     Mailbox *mbox;    // null: no network
     u64      serial;
@@ -354,6 +379,35 @@ struct PlugHttp {
     Str     url;       // its URL now, in the head's room
     Str     headers;   // what each of its requests sends, likewise
     i32     hops;      // redirects followed
+};
+
+// prospero_net_open's flags, and prospero_net_write's.
+enum : i32 {
+    PLUG_TLS    = 1,
+    PLUG_PLAIN  = 2,
+    PLUG_FILL   = 1,
+    PLUG_BASE64 = 2,
+};
+
+// A plugin's TCP connection (net_open), in a region of its own: its name,
+// then what came and isn't read. Its records come by id (plugnetrecord),
+// in a call or between two.
+struct PlugConn {
+    u64     id;      // its records': 0 for a free handle
+    Net    *os;      // null once it ended
+    Region *region;
+    Str     show;    // HOST:PORT, as logged
+    b32     plain;   // opened as one that never has TLS (PLUG_PLAIN)
+    b32     up;      // it is there, with TLS if that was asked for at first
+    b32     wants;   // TLS was asked for, at first or later,
+    b32     tls;     // and it has it
+    b32     cutoff;  // a write was cut off, so it takes no more
+    b32     ended;   // no more comes: err says how it ended
+    i32     err;     // 0, or an import's error, once what's held is read
+    u8     *buf;     // PLUG_NETBUF bytes: [off, len) came and isn't read
+    iz      off;
+    iz      len;
+    i64     owed;    // bytes read whose room it hasn't been given back
 };
 
 // An instance, and the call running in it: the plugin's main instance,
@@ -406,8 +460,9 @@ struct PlugSlot {
     i64            initfuel;    // its latest initialization's, all its steps
     i64            initbusy;
     i64            idle;        // a worker's: os_ticks it went idle
-    i32            requests;    // the call's to HTTP, sent
+    i32            requests;    // the call's to HTTP, sent, and connections
     PlugHttp       http[PLUG_HANDLES];  // the call's, handle i+1 as http[i]
+    PlugConn       conns[PLUG_CONNS];   // the instance's, handle i+1 as conns[i]
     u8            *stdio;       // WASI's descriptors 1 and 2: the lines they
                                 // began, PLUG_LINEMAX bytes each, from perm
     i32            stdiolen[2];
@@ -496,6 +551,7 @@ struct Plugin {
     b32            usesfiles;   // it imports fs_*
     b32            usessleep;   // and sleep
     b32            usesnet;     // and http_open
+    b32            usesconns;   // and net_*
     b32            usesagentfs; // and agent_fs_*
     b32            usesagentweb;  // and agent_http_open
     b32            usesnotify;  // and notify
@@ -537,7 +593,7 @@ struct Plugin {
     // service's (PLUG_SERVICE)
     PlugSlot       slots[PLUG_SLOTS];
     PlugFs        *fs;          // the engine's, for the files' imports
-    PlugNet       *net;         // and for HTTP's
+    PlugNet       *net;         // and for HTTP's and connections'
     b32            eager;       // make an instance now, not at a job
 
     // Its service: when it is called next, and how it has gone
@@ -2448,6 +2504,555 @@ static int plug_httpclose(swashm_Call *c)
 }
 
 
+// Connections
+//
+// A plugin's connections go where it says, each on a thread of the
+// platform's (os_net), which does its TLS and posts its records through
+// the engine's mailbox to plugnetrecord, by id. They are its instance's,
+// and end with it (plugdiscard). What comes is held until read, up to
+// PLUG_NETBUF, whether a call runs or not: past that the platform stops
+// receiving, until it is given room again (plugnetroom).
+//
+// Secrets. One goes out where a write names it as {{NAME}} (PLUG_FILL),
+// only under TLS or on a connection opened to have none (PLUG_PLAIN), and
+// so does what goes out by PLUG_BASE64, a login. What comes back isn't
+// searched for them, as taking one out would break the protocols' lengths,
+// but the log is.
+//
+// TLS begun late (net_tls). What came in the clear and wasn't read could be
+// anyone's, put in to pass for the server's under TLS. So it ends the
+// connection: what is held as TLS is asked for, what comes from then until
+// it is there, and, by the platform, what hadn't been received.
+
+// The connection a plugin's number names, if open, else null.
+static PlugConn *plugconn(PlugSlot *s, i32 handle)
+{
+    return handle>=1 && handle<=PLUG_CONNS && s->conns[handle-1].id ? &s->conns[handle-1] : 0;
+}
+
+// Closed and let go by the platform, if it hasn't been.
+static void plugconnstop(Plugin *p, PlugConn *n)
+{
+    if (n->os) {
+        os_netclose(p->os, n->os);
+        n->os = 0;
+    }
+}
+
+static void plugconnclose(Plugin *p, PlugConn *n)
+{
+    plugconnstop(p, n);
+    if (n->region) {
+        os_release(p->os, n->region);
+    }
+    *n = {};
+}
+
+// Every connection of the slot's closed, as its instance ends.
+static void plugconnsend(PlugSlot *s)
+{
+    for (i32 i = 0; i < PLUG_CONNS; i++) {
+        if (s->conns[i].id) {
+            plugconnclose(s->p, &s->conns[i]);
+        }
+    }
+}
+
+// It ends early, why logged after its name: no more comes.
+static void plugconnfail(Plugin *p, PlugConn *n, Str what, Str why)
+{
+    plugconnstop(p, n);
+    n->ended = 1;
+    n->err   = PLUG_EIO;
+    pluglogf(p, PLOG_HOST, what, n->show, why);
+}
+
+// Tell the platform of the bytes read since it was last told, whose room
+// it has again.
+static void plugnetroom(Plugin *p, PlugConn *n)
+{
+    if (n->owed && n->os) {
+        os_netroom(p->os, n->os, n->owed);
+    }
+    n->owed = 0;
+}
+
+// A host as os_net takes one: a name, or an IP address, IPv6's without
+// brackets.
+static b32 plugnethost(Str host)
+{
+    if (host.len > 255) {
+        return 0;
+    } else if (find(host, ":") < 0) {
+        return webhostdots(host) >= 0;
+    }
+    i32 colons = 0;
+    for (iz i = 0; i < host.len; i++) {
+        u8 c = host[i];
+        if (!jphex(c) && c!=':' && c!='.') {
+            return 0;
+        }
+        colons += c == ':';
+    }
+    return colons > 1;
+}
+
+// A connection's record, by its id: it is up, or has its TLS, its bytes
+// held for net_read and net_line, its end noted, and the call that waits
+// for it resumed. Returns 0 if it's no plugin's.
+static b32 plugnetrecord(Plugin *list, Arena scratch, u32 type, u64 id, Str data)
+{
+    PlugSlot *s = 0;
+    PlugConn *n = 0;
+    i32       k = 0;
+    for (Plugin *q = list; !n && q; q = q->next) {
+        for (Plugin *p = q; !n && p; p = p->succ) {
+            for (i32 i = 0; !n && i<PLUG_SLOTS; i++) {
+                for (k = 0; k<PLUG_CONNS && p->slots[i].conns[k].id!=id; k++) {}
+                if (k < PLUG_CONNS) {
+                    s = &p->slots[i];
+                    n = &s->conns[k];
+                }
+            }
+        }
+    }
+    if (!n) {
+        return id>>62 == 1;  // closed since
+    } else if (n->ended) {
+        return 1;  // stopped: what still comes is dropped
+    }
+    Plugin   *p  = s->p;
+    PlugWait *w  = &s->wait;
+    i32       op = w->kind==PW_NET && w->job==k+1 && !w->done ? w->op : (i32)PN_NONE;
+
+    if (type == NET_UP) {
+        n->up  = 1;
+        n->tls = n->wants;
+        if (op==PN_OPEN || op==PN_TLS) {
+            plugwaitdone(s, op==PN_OPEN ? k+1 : 0);
+        }
+
+    } else if (type == NET_DATA) {
+        iz held = n->len - n->off;
+        if (n->wants && !n->tls) {
+            plugconnfail(p, n, "net_tls: ", " sent more before its TLS began, which could be "
+                                            "anyone's, so it is closed");
+            if (op) {
+                plugwaitdone(s, PLUG_EIO);
+            }
+            return 1;
+        } else if (data.len > PLUG_NETBUF-held) {
+            plugconnfail(p, n, "", " gave more than there was room for (a bug)");
+            if (op) {
+                plugwaitdone(s, op==PN_READ || op==PN_LINE ? 0 : PLUG_EIO);
+            }
+            return 1;
+        }
+        if (data.len > PLUG_NETBUF-n->len) {
+            __builtin_memmove(n->buf, n->buf + n->off, (uz)held);
+            n->off = 0;
+            n->len = held;
+        }
+        copybytes(n->buf + n->len, data.data, data.len);
+        n->len += data.len;
+        held   += data.len;
+        // What was held has no newline, or it wouldn't wait for a line
+        if (op==PN_READ || (op==PN_LINE && (held>=w->want || find(data, "\n")>=0))) {
+            plugwaitdone(s, 0);
+        }
+
+    } else if (type == NET_SENT) {
+        if (op == PN_WRITE) {
+            plugwaitdone(s, 0);
+        }
+
+    } else if (type == NET_END) {
+        i32 err   = data.len>=4 ? get32(data) : HTTP_EIO;
+        b32 early = !n->up || (n->wants && !n->tls);
+        if (err==HTTP_OK && !early) {
+            plugconnstop(p, n);
+            n->ended = 1;
+            if (op == PN_WRITE) {
+                pluglogf(p, PLOG_HOST, "net_write: ", n->show, " ended it before it was sent");
+            }
+        } else {
+            Str why = webredact(&scratch, webline(&scratch, cuthead(data, data.len<4 ? 0 : 4),
+                                                  300, 0),
+                                p->conf.secretvalues);
+            why = concat(&scratch, early ? Str(" failed: ") : Str(" broke: "),
+                         why.len ? why : err==HTTP_OK ? Str("the server ended it")
+                                                      : Str("(no reason given)"));
+            plugconnfail(p, n, !n->up ? Str("net_open: ") : early ? Str("net_tls: ") : Str{},
+                         why);
+        }
+        if (op) {
+            plugwaitdone(s, op==PN_READ || op==PN_LINE ? 0 : PLUG_EIO);
+        }
+    }
+    return 1;
+}
+
+// The call waits for op of handle: what a net_* import returns.
+static int plugnetwait(PlugSlot *s, i32 op, i32 handle, i64 until = 0, i32 want = 0)
+{
+    PlugWait *w = &s->wait;
+    w->kind  = PW_NET;
+    w->op    = op;
+    w->job   = handle;
+    w->until = until;
+    w->want  = want;
+    return SWASHM_YIELDED;
+}
+
+// net_open, net_tls or net_write called again, its wait over: its result.
+// An opening that failed or was cut off leaves nothing open, nor does a
+// TLS, and after a write that was, nobody knows how much of it is out.
+static int plugnetended(swashm_Call *c)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    PlugWait *w = &s->wait;
+    PlugConn *n = plugconn(s, (i32)w->job);
+    if (w->result<0 && n && w->op==PN_WRITE) {
+        n->cutoff = 1;
+    } else if (w->result<0 && n) {
+        plugconnclose(s->p, n);
+    }
+    c->slots[0] = (u32)w->result;
+    *w = {};
+    return SWASHM_OK;
+}
+
+static int plug_netopen(swashm_Call *c)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    Plugin   *p = s->p;
+    if (s->wait.kind) {
+        return plugnetended(c);
+    }
+    i32 t    = 0;
+    u8 *name = plugguest(c, 0, c->slots[1], &t);
+    if (!name && t) {
+        return t;
+    }
+    Str host  = {name, PLUGARG(c, 1)};
+    i32 port  = PLUGARG(c, 2);
+    i32 flags = PLUGARG(c, 3);
+    if (swashm_charge(c, 256 + host.len/4)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    i32 k = 0;
+    for (; k<PLUG_CONNS && s->conns[k].id; k++) {}
+    i32 err = plugnowait(s);
+    Str why = {};
+    if (err) {
+        // it may not wait, or no more
+    } else if (p->conf.sha.len) {
+        err = PLUG_EDENIED;
+        why = ": a delivered plugin has none, as its network is that of the computer it "
+              "comes from. With remote = no in its section there, it runs on that computer "
+              "alone";
+    } else if (!p->net || !p->net->mbox) {
+        err = PLUG_EIO;
+        why = ": this engine has no network for plugins";
+    } else if (flags&~(PLUG_TLS|PLUG_PLAIN) || flags==(PLUG_TLS|PLUG_PLAIN)) {
+        err = PLUG_EINVAL;
+        why = ": its flags are PROSPERO_TLS, PROSPERO_PLAIN or neither";
+    } else if (!plugnethost(host)) {
+        err = PLUG_EINVAL;
+        why = ": its host is neither a name nor an IP address";
+    } else if (port<1 || port>65535) {
+        err = PLUG_EINVAL;
+        why = ": its port isn't from 1 to 65535";
+    } else if (k == PLUG_CONNS) {
+        err = PLUG_ELIMIT;
+        why = ": an instance may have 8 open at once";
+    } else if (s->phase==PH_SERVICE && s->requests==PLUG_SVREQS) {
+        err = PLUG_ELIMIT;
+        why = ": a call of its service may open 100, its HTTP requests among them";
+    }
+    if (err) {
+        if (why.len) {
+            pluglogf(p, PLOG_HOST, "net_open refused a connection", why);
+        }
+        c->slots[0] = (u32)err;
+        return SWASHM_OK;
+    }
+
+    Region *r = os_reserve(p->os, PLUG_NETNAME + PLUG_NETBUF + 4096);
+    if (!r || !os_commit(r, PLUG_NETNAME + PLUG_NETBUF)) {
+        if (r) os_release(p->os, r);
+        pluglog(p, PLOG_HOST, "net_open: there isn't the memory for a connection");
+        c->slots[0] = (u32)PLUG_EIO;
+        return SWASHM_OK;
+    }
+    PlugConn *n = &s->conns[k];
+    Arena     m = {r->base, r->base + PLUG_NETNAME};
+    b32       v6 = find(host, ":") >= 0;
+    Buf       b(&m, PLUG_NETNAME);
+    print(&b, v6 ? Str("[") : Str{});
+    print(&b, host);
+    print(&b, v6 ? Str("]:") : Str(":"));
+    print(&b, (i64)port);
+    *n = {};
+    n->region = r;
+    n->show   = finish(&b);
+    n->buf    = (u8 *)r->base + PLUG_NETNAME;
+    n->plain  = !!(flags & PLUG_PLAIN);
+    n->wants  = !!(flags & PLUG_TLS);
+    n->id     = (u64)1<<62 | ++p->net->serial;
+    pluglogf(p, PLOG_HOST, "net_open: connecting to ", n->show,
+             n->wants ? Str(", with TLS") :
+             n->plain ? Str(", never with TLS: secrets go there in the clear")
+                      : Str(", without TLS until it asks for it"));
+
+    NetReq q = {};
+    q.host      = host;
+    q.port      = port;
+    q.tls       = n->wants;
+    q.connectms = PLUG_CONNECTMS;
+    q.room      = PLUG_NETBUF;
+    q.mbox      = p->net->mbox;
+    q.id        = n->id;
+    n->os = os_net(p->os, &q, s->work);
+    if (!n->os) {
+        Arena a = s->work;
+        Str   e = webredact(&a, os_lasterr(p->os, &a), p->conf.secretvalues);
+        pluglogf(p, PLOG_HOST, "net_open: ", n->show, " failed: ", e);
+        plugconnclose(p, n);
+        c->slots[0] = (u32)PLUG_EIO;
+        return SWASHM_OK;
+    }
+    s->requests++;
+    return plugnetwait(s, PN_OPEN, k+1);
+}
+
+static int plug_nettls(swashm_Call *c)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    Plugin   *p = s->p;
+    if (s->wait.kind) {
+        return plugnetended(c);
+    } else if (swashm_charge(c, 256)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    PlugConn *n = plugconn(s, PLUGARG(c, 0));
+    if (!n) {
+        c->slots[0] = (u32)PLUG_ENOTFOUND;
+        return SWASHM_OK;
+    }
+    i32 err = plugnowait(s);
+    Str why = {};
+    if (err) {
+        // it may not wait, or no more
+    } else if (n->plain || n->tls) {
+        err = PLUG_EINVAL;
+        why = n->tls ? Str(" has TLS already, so it is closed")
+                     : Str(" was opened as one that never has TLS, so it is closed");
+    } else if (n->len > n->off) {
+        err = PLUG_EIO;
+        why = " sent more before TLS than the plugin read, which could be anyone's, so it "
+              "is closed";
+    } else if (n->ended || n->cutoff) {
+        err = PLUG_EIO;
+        why = n->ended ? Str(" had ended") : Str(" had a write cut off, so it is closed");
+    }
+    if (err) {
+        if (why.len) {
+            pluglogf(p, PLOG_HOST, "net_tls: ", n->show, why);
+        }
+        plugconnclose(p, n);
+        c->slots[0] = (u32)err;
+        return SWASHM_OK;
+    }
+    plugnetroom(p, n);
+    n->wants = 1;
+    os_nettls(p->os, n->os);
+    return plugnetwait(s, PN_TLS, PLUGARG(c, 0));
+}
+
+// Read what is held, or with line, up to its first newline, waiting for
+// that until some came, or the time that the plugin gives is over: called
+// again, the wait's over, and what is held is there to take, or the
+// connection has ended.
+static int plugnetread(swashm_Call *c, b32 line)
+{
+    PlugSlot *s   = (PlugSlot *)c->user;
+    PlugWait *w   = &s->wait;
+    i32       t   = 0;
+    u8       *dst = plugguest(c, 1, c->slots[2], &t);
+    if (!dst && t) {
+        return t;
+    } else if (w->kind) {
+        i32 r = w->result;
+        *w = {};
+        if (r < 0) {
+            c->slots[0] = (u32)r;
+            return SWASHM_OK;
+        }
+    } else if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    PlugConn *n   = plugconn(s, PLUGARG(c, 0));
+    i32       cap = PLUGARG(c, 2);
+    i32       ms  = PLUGARG(c, 3);
+    i32       err = plugnowait(s);
+    err = err ? err : !n ? PLUG_ENOTFOUND : cap<=0 ? PLUG_EINVAL : 0;
+    if (err) {
+        c->slots[0] = (u32)err;
+        return SWASHM_OK;
+    }
+
+    iz held = n->len - n->off;
+    iz most = cap<PLUG_NETBUF ? cap : (iz)PLUG_NETBUF;
+    iz got  = held<most ? held : most;
+    if (swashm_charge(c, got/16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    if (line) {
+        iz end = find({n->buf + n->off, got}, "\n");
+        got = end>=0 ? end+1 : got==most || n->ended ? got : 0;
+    }
+    if (got) {
+        copybytes(dst, n->buf + n->off, got);
+        n->off  += got;
+        n->owed += got;
+        if (n->off == n->len) {
+            n->off = n->len = 0;
+        }
+        if (n->owed >= PLUG_NETOWED) {
+            plugnetroom(s->p, n);
+        }
+        c->slots[0] = (u32)got;
+        return SWASHM_OK;
+    } else if (n->ended || !ms) {
+        c->slots[0] = (u32)(n->ended ? n->err : (i32)PLUG_ETIMEOUT);
+        return SWASHM_OK;
+    }
+    plugnetroom(s->p, n);  // all of it, as what it waits for may need it
+    i64 until = ms<0 ? 0 : os_ticks(s->p->os) + (i64)ms*(PLUG_TICKS/1000);
+    return plugnetwait(s, line ? PN_LINE : PN_READ, PLUGARG(c, 0), until, (i32)most);
+}
+
+static int plug_netread(swashm_Call *c) { return plugnetread(c, 0); }
+static int plug_netline(swashm_Call *c) { return plugnetread(c, 1); }
+
+// What a write with flags sends of src: with its secrets filled in, then
+// as base64. Refused, err and why, to log after the connection's name.
+struct PlugNetOut {
+    Str out;
+    i32 err;
+    Str why;
+};
+
+static PlugNetOut plugnetfill(Arena *a, PlugConf *c, Str src, i32 flags)
+{
+    PlugNetOut r = {};
+    r.out = src;
+    if (flags & PLUG_FILL) {
+        WebNames n = webnames(src, c->secretnames);
+        if (n.bad.data) {
+            r.err = PLUG_EINVAL;
+            r.why = concat(a, concat(a, " isn't sent ", webbadname(a, n.bad)),
+                           Str(", which isn't one of the plugin's secrets"));
+            return r;
+        }
+        i64 most = 0;  // bytes of the longest secret
+        for (iz i = 0; i < c->secretnames.len; i++) {
+            if (n.uses>>i & ~c->secretset>>i & 1) {
+                r.err = PLUG_EDENIED;
+                r.why = concat(a, concat(a, " isn't sent {{", c->secretnames[i]),
+                               Str("}}, a secret that isn't set"));
+                return r;
+            }
+            most = c->secretvalues[i].len>most ? c->secretvalues[i].len : most;
+        }
+        i64 need = src.len + 64;
+        for (iz i = 1; i < src.len; i++) {
+            need += src[i-1]=='{' && src[i]=='{' ? most : 0;
+        }
+        if (need>PLUG_WORK/4 || !fits(a, (iz)(3*need))) {  // as its buffer grows
+            r.err = PLUG_ELIMIT;
+            r.why = " isn't sent a write that is too large with its secrets";
+            return r;
+        }
+        r.out = webfill(a, src, c->secretnames, c->secretvalues, 0);
+    }
+    if (flags & PLUG_BASE64) {
+        if (!fits(a, r.out.len/3*4 + 64)) {
+            r.err = PLUG_ELIMIT;
+            r.why = " isn't sent a write that is too large in base64";
+            return r;
+        }
+        r.out = base64(a, r.out);
+    }
+    return r;
+}
+
+static int plug_netwrite(swashm_Call *c)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    Plugin   *p = s->p;
+    if (s->wait.kind) {
+        return plugnetended(c);
+    }
+    i32 t   = 0;
+    u8 *src = plugguest(c, 1, c->slots[2], &t);
+    if (!src && t) {
+        return t;
+    }
+    i32 len   = PLUGARG(c, 2);
+    i32 flags = PLUGARG(c, 3);
+    if (swashm_charge(c, 64 + len/(flags ? 4 : 16))) {
+        return SWASHM_OUTOFFUEL;
+    }
+    PlugConn  *n = plugconn(s, PLUGARG(c, 0));
+    Arena      a = s->work;
+    PlugNetOut o = {};
+    o.err = plugnowait(s);
+    if (o.err) {
+        // it may not wait, or no more
+    } else if (!n) {
+        o.err = PLUG_ENOTFOUND;
+    } else if (flags & ~(PLUG_FILL|PLUG_BASE64)) {
+        o.err = PLUG_EINVAL;
+    } else if (len > PLUG_NETWRITE) {
+        o.err = PLUG_ELIMIT;
+    } else if (flags && !n->tls && !n->plain) {
+        o.err = PLUG_EDENIED;
+        o.why = flags & PLUG_FILL
+              ? Str(" has no TLS, so a secret is held back from it")
+              : Str(" has no TLS, so what PROSPERO_BASE64 encodes is held back from it");
+    } else if (n->ended || n->cutoff) {
+        o.err = PLUG_EIO;
+        o.why = n->ended ? Str(" had ended") : Str(" had a write cut off, so it takes no more");
+    } else {
+        o = plugnetfill(&a, &p->conf, {src, len}, flags);
+    }
+    if (o.why.len) {
+        pluglogf(p, PLOG_HOST, "net_write: ", n->show, o.why);
+    }
+    if (o.err || !o.out.len) {
+        c->slots[0] = (u32)o.err;
+        return SWASHM_OK;
+    }
+    os_netsend(p->os, n->os, o.out);
+    return plugnetwait(s, PN_WRITE, PLUGARG(c, 0));
+}
+
+static int plug_netclose(swashm_Call *c)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    PlugConn *n = plugconn(s, PLUGARG(c, 0));
+    if (n) {
+        plugconnclose(s->p, n);
+    }
+    return SWASHM_OK;
+}
+
+
 // The agent's authority
 //
 // An agent_* import's request is the engine's to serve, as the agent's
@@ -3451,6 +4056,12 @@ static PlugAbi plugabi[] = {
     {"http_head",       {PI,PP,PI},       3, PI, plug_httphead},
     {"http_read",       {PI,PP,PI},       3, PI, plug_httpread},
     {"http_close",      {PI},             1, 0,  plug_httpclose},
+    {"net_open",        {PP,PI,PI,PI},    4, PI, plug_netopen},
+    {"net_tls",         {PI},             1, PI, plug_nettls},
+    {"net_read",        {PI,PP,PI,PI},    4, PI, plug_netread},
+    {"net_line",        {PI,PP,PI,PI},    4, PI, plug_netline},
+    {"net_write",       {PI,PP,PI,PI},    4, PI, plug_netwrite},
+    {"net_close",       {PI},             1, 0,  plug_netclose},
     {"agent_fs_read",   {PP,PI,PL,PP,PI}, 5, PI, plug_agentfsread},
     {"agent_fs_write",  {PP,PI,PP,PI,PI}, 5, PI, plug_agentfswrite},
     {"agent_fs_stat",   {PP,PI,PP},       3, PI, plug_agentfsstat},
@@ -3973,6 +4584,7 @@ static b32 plugload(Plugin *p, Arena scratch)
         p->usesfiles    |= startswith(name, "fs_");
         p->usessleep    |= name == "sleep";
         p->usesnet      |= name == "http_open";
+        p->usesconns    |= startswith(name, "net_");
         p->usesagentfs  |= startswith(name, "agent_fs_");
         p->usesagentweb |= name == "agent_http_open";
         p->usesnotify   |= name == "notify";
@@ -4213,6 +4825,7 @@ static void plugdiscard(PlugSlot *s)
     plugstdioflush(s);
     plugwaitgiveup(s);
     plughttpend(s);
+    plugconnsend(s);  // its connections end with it, and not before
     s->wait     = {};
     s->paused   = 0;
     s->deadline = 0;
@@ -4314,6 +4927,7 @@ static void plugdrop(Plugin *p)
     p->usesfiles  = 0;
     p->usessleep  = 0;
     p->usesnet    = 0;
+    p->usesconns  = 0;
     p->usesagentfs  = 0;
     p->usesagentweb = 0;
     p->usesnotify = 0;
@@ -4899,8 +5513,8 @@ static void plughalt(PlugSlot *s, i32 kind, i32 call = DBG_INNER)
 }
 
 // The stop is over. The time it took is none of the HTTP requests' of
-// the calls it held, but of one paused as the user is asked, which all
-// of it is (plugunpause).
+// the calls it held, nor of their reads' of connections, but of one paused
+// as the user is asked, which all of it is (plugunpause).
 static void plugunhalt(Plugin *p, i64 now)
 {
     i64 d = now>p->halt.at ? now - p->halt.at : 0;
@@ -4919,6 +5533,7 @@ static void plugunhalt(Plugin *p, i64 now)
                 PlugHttp *t = &s->http[k];
                 t->deadline = t->id && t->deadline ? t->deadline + d : t->deadline;
             }
+            s->wait.until += s->wait.kind==PW_NET && s->wait.until ? d : 0;
         }
     }
 }
@@ -6203,6 +6818,7 @@ static i64 plugcalldue(PlugSlot *s)
         return -1;  // the user is asked: its time stopped
     }
     i64 due = s->wait.kind==PW_SLEEP ? s->wait.until : -1;
+    due = s->wait.kind==PW_NET ? plugsooner(due, s->wait.until) : due;
     for (i32 k = 0; k < PLUG_HANDLES; k++) {
         PlugHttp *h = &s->http[k];
         due = h->id && !h->ended ? plugsooner(due, h->deadline) : due;
@@ -6474,6 +7090,9 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
     }
     if (s->wait.kind==PW_SLEEP && !s->wait.done && now>=s->wait.until) {
         plugwaitdone(s, 0);
+    } else if (s->wait.kind==PW_NET && !s->wait.done && s->wait.until &&
+               now>=s->wait.until) {
+        plugwaitdone(s, PLUG_ETIMEOUT);  // a read's own time is over
     }
     b32 quiet = serve && s->cancel;  // its requests end with it, as unsaid
     for (i32 k = 0; k<PLUG_HANDLES && s->phase!=PH_NONE && !s->paused && !quiet; k++) {
@@ -7263,6 +7882,7 @@ static Str plugwaits(PlugSlot *s)
     }
     return s->wait.kind==PW_SLEEP ? Str("sleep")
          : s->wait.kind==PW_HTTP  ? Str("http")
+         : s->wait.kind==PW_NET   ? Str("connection")
          : s->wait.kind==PW_AGENT ? Str("agent") : Str("file");
 }
 
@@ -7418,6 +8038,9 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     }
     if (p->usesnet) {
         putstr(w, "http");
+    }
+    if (p->usesconns) {
+        putstr(w, "net");
     }
     if (p->usesagentfs) {
         putstr(w, "agent_files");

@@ -2552,6 +2552,39 @@ static void testdebughttp(Test *t, Arena *a, Str wasm)
     plugfree(r->p);
 }
 
+// Nor is it a read's of a connection, whose own limit moves with it; one
+// that has none gets none.
+static void testdebugconns(Test *t, Arena *a)
+{
+    Str calls[] = {"read 1 9 5000", "read 1 9 -1"};
+    for (iz i = 0; i < countof(calls); i++) {
+        Arena  b    = *a;
+        DbRig *r    = dbrig(&b, ptnetmod);
+        Str    args = concat(&b, concat(&b, "{\"text\":\"open mail.test 143 0;", calls[i]), "\"}");
+        dbload(r);
+        r->far = 1;
+        plugsubmit(r->p, PJ_TOOL, pttoolin(&b, "tn_do", args), 0, "s1", 1);
+        dbrun(r);
+        plugnetrecord(r->p, r->x, NET_UP, r->os->net->id, {});
+        dbrun(r);
+        r->os->now += PLUG_TICKS;
+        plugstop(r->p);
+        expect(t, "debug.net.stop", istr(&b, plugheld(r->p)->kind==HALT_PAUSE), "1");
+        r->os->now += 3600*PLUG_TICKS;
+        dbrun(r);
+        dbgo(r, GO_ON);
+        dbrun(r);
+        PlugSlot *s = &r->p->slots[1];
+        expect(t, "debug.net.waits", plugwaits(s), "connection");
+        expect(t, "debug.net.left", istr(&b, s->wait.until ? s->wait.until - r->os->now : 0),
+               i ? Str("0") : Str("4000000"));
+        plugnetrecord(r->p, r->x, NET_DATA, r->os->net->id, "here");
+        dbrun(r);
+        expect(t, "debug.net.reply", r->seen.reply, "open 1\nread 4: here");
+        plugfree(r->p);
+    }
+}
+
 // A file worker's call, to run on this thread, with so much memory.
 static FsCall *dbworker(Arena *a, Os *os, iz mem)
 {
@@ -3402,6 +3435,7 @@ static void test_debug(Test *t)
     }
     Arena a = perm;
     testdebughttp(t, &a, mods[0]);
+    testdebugconns(t, &a);
     a = perm;
     testdebugmanifest(t, &a);
     a = perm;
