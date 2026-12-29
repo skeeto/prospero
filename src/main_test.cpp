@@ -879,6 +879,12 @@ static b32   os_ptyable(Os *) { return 0; }
 static i32   os_ptymode(Os *, Proc *) { return PTY_UNKNOWN; }
 static void  os_httpcancel(Os *, Http *) {}
 static void  os_httpfree(Os *, Http *) {}
+static Net    *os_net(Os *, NetReq *, Arena) { return 0; }
+static void    os_nettls(Os *, Net *) {}
+static void    os_netsend(Os *, Net *, Str) {}
+static void    os_netshut(Os *, Net *) {}
+static void    os_netroom(Os *, Net *, i64) {}
+static void    os_netclose(Os *, Net *) {}
 static Str   os_lasterr(Os *, Arena *) { return "not supported in tests"; }
 static Str   os_endpoint(Os *, Arena *, Str, Str) { return {}; }
 static Listener *os_listen(Os *, Arena, Str, Mailbox *) { return 0; }

@@ -4938,6 +4938,14 @@ static void os_httpfree(Os *, Http *h)
     httprelease(h);
 }
 
+// Connections: none yet
+static Net    *os_net(Os *, NetReq *, Arena) { return 0; }
+static void    os_nettls(Os *, Net *) {}
+static void    os_netsend(Os *, Net *, Str) {}
+static void    os_netshut(Os *, Net *) {}
+static void    os_netroom(Os *, Net *, i64) {}
+static void    os_netclose(Os *, Net *) {}
+
 
 #if PROSPERO_GUI
 #  include "app.cpp"

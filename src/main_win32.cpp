@@ -5478,6 +5478,14 @@ static void os_httpfree(Os *, Http *h)
     httprelease(h);
 }
 
+// Connections: none yet
+static Net    *os_net(Os *, NetReq *, Arena) { return 0; }
+static void    os_nettls(Os *, Net *) {}
+static void    os_netsend(Os *, Net *, Str) {}
+static void    os_netshut(Os *, Net *) {}
+static void    os_netroom(Os *, Net *, i64) {}
+static void    os_netclose(Os *, Net *) {}
+
 
 W32(i32, GetDriveTypeW(c16 *));
 W32(i32, QueryDosDeviceW(c16 *, c16 *, i32));

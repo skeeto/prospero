@@ -49,6 +49,7 @@ struct Os;
 struct Mailbox;
 struct Proc;
 struct Http;
+struct Net;
 
 // Mutex storage, initialized in place by os_lockinit and never moved.
 struct Lock {
@@ -67,6 +68,7 @@ enum {
     STAT_FILE,
     STAT_DIR,
     STAT_OTHER,
+    STAT_LINK,  // a link itself, which only os_lstat gives
 };
 
 struct Stat {
@@ -282,6 +284,12 @@ enum : u32 {
     CONN_DATA,      // (M5) bytes a connection received, in order
     CONN_EOF,       // (M5) the connection's input ended or broke
     PROC_READY,     // (term) os_ptyspawn: output waits in the ring
+    NET_UP,         // os_net: connected, with TLS if asked for; and again
+                    // once os_nettls has begun it
+    NET_DATA,       // bytes received, in order, within the room given
+    NET_SENT,       // what os_netsend took is out
+    NET_END,        // always last: i32 error (HTTP_OK or HTTP_E*), then a
+                    // description
 };
 
 enum : i32 {
@@ -364,6 +372,89 @@ static void    os_httpcancel(Os *, Http *);  // any thread, prompt
 static void    os_httpfree(Os *, Http *);
 // Description of the last platform error on this thread.
 static Str     os_lasterr(Os *, Arena *);
+
+// A TCP connection, each on its own thread, posting records to mbox:
+// NET_UP once it is there, NET_DATA and NET_SENT as they come, then
+// always one NET_END. Its TLS is the platform's, which checks the
+// server's certificate against host as os_http does. Nothing is retried,
+// and no proxy is used. Records wait for room in the mailbox.
+//
+// NET_END's error is HTTP_OK where the server ended it, with TLS's
+// goodbye if it has TLS; HTTP_EIO where it broke, or ended without that;
+// HTTP_ECONNECT and HTTP_ETRUST while it connects, and as TLS begins.
+struct NetReq {
+    Str      host;       // a name, or an IP address, IPv6's without brackets
+    i32      port;
+    b32      tls;        // from the start
+    i32      connectms;  // to connect in, and to begin TLS in, each
+    i64      room;       // bytes of NET_DATA it may post before os_netroom
+    Mailbox *mbox;
+    u64      id;
+};
+// Null on failure, explained by os_lasterr. The calls below are the one
+// owner's, prompt, and never wait for the network.
+static Net    *os_net(Os *, NetReq *, Arena scratch);
+// Begin TLS on one that is up without it, nothing being sent. Bytes that
+// arrived before the handshake begins, whether posted since NET_UP or not
+// yet read, end it (HTTP_EIO): those posted between this call and the
+// second NET_UP came in the clear, and are the owner's to refuse too.
+static void    os_nettls(Os *, Net *);
+// Send bytes, which it copies: not again until NET_SENT.
+static void    os_netsend(Os *, Net *, Str);
+// No more is sent: TLS's goodbye if it has TLS, and TCP's end. It goes on
+// receiving.
+static void    os_netshut(Os *, Net *);
+static void    os_netroom(Os *, Net *, i64 more);  // it may post so much more
+// Say goodbye, if that can be done at once, close it and let it go. Its
+// records may still arrive after.
+static void    os_netclose(Os *, Net *);
+
+// Open files, for plugins' WASI: read and written at offsets, from any
+// thread, one call at a time for each. One removed or renamed since is
+// still open, on Windows too. A handle is -1 for none.
+enum : i32 {              // os_fileopen's how
+    OF_READ   = 1 << 0,
+    OF_WRITE  = 1 << 1,
+    OF_CREATE = 1 << 2, // made if missing
+    OF_NEW    = 1 << 3, // with OF_CREATE: made, never one that exists
+    OF_TRUNC  = 1 << 4, // emptied
+};
+enum : i32 {
+    FILE_OK,
+    FILE_ENOTFOUND,       // it, or its folder, is missing
+    FILE_EEXIST,
+    FILE_ETYPE,           // a folder, a link, or no regular file
+    FILE_EDENIED,         // by the system
+    FILE_ENOTEMPTY,       // a folder that is not empty
+    FILE_EIO,
+};
+struct FileOpen {
+    iz  fd;
+    i32 err;
+};
+static FileOpen os_fileopen(Os *, Arena, Real, i32 how);
+// Bytes read at off, short only at the end, or -1.
+static iz      os_fileread(Os *, iz fd, i64 off, u8 *buf, iz len);
+// All of it written at off, or at the end as it is then for -1.
+static b32     os_filewrite(Os *, iz fd, i64 off, Str);
+static Stat    os_filestat(Os *, iz fd);           // STAT_MISSING on failure
+static b32     os_filesize(Os *, iz fd, i64 len);  // cut or grown with zeros
+static b32     os_filesync(Os *, iz fd);           // flush to stable storage
+static void    os_fileclose(Os *, iz fd);
+
+// Links as themselves: of the path, the last part alone may be one, and
+// it is what they act on, never what it leads to (Windows: symlinks and
+// junctions). The rest return FILE_*.
+static Stat    os_lstat(Os *, Arena, Real);
+static Str     os_readlink(Os *, Arena *, Real);    // null if it is none
+static i32     os_unlink(Os *, Arena, Real);        // a file or a link
+static i32     os_rmdir(Os *, Arena, Real);         // an empty folder
+// Over an existing file or link, or a folder over an empty one.
+static i32     os_rename(Os *, Arena, Real from, Real to);
+// As os_listall, but a link is listed as one (Dirent.link), wherever it
+// leads and if it leads nowhere.
+static Listing os_listlinks(Os *, Arena *, Real, iz max, void (*beat)(void *) = 0,
+                            void *ctx = 0);
 
 // (M3) Absolute path with every symlink resolved (Windows: links and
 // junctions, where the system can tell; else only made absolute). Null
