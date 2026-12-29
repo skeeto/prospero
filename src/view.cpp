@@ -2746,6 +2746,7 @@ static ImgWhere *msgimages(View *v, i32 i, ImgWhere *w)
     w->host = v->imghost;
     w->win  = v->imgwin;
     w->base = v->imgbaselen<0 ? msgcwd(v, i) : Str{v->imgbase, v->imgbaselen};
+    w->seq  = v->msgs[i].prov ? 0 : v->msgs[i].seq;
     // No folder, or none on its host, as a container's /work on Windows
     return w->base.len && pathroot(w->base, w->win)>0 ? w : 0;
 }

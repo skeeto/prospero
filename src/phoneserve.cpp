@@ -31,7 +31,9 @@
 //                                   or without sid only what is shared
 //   POST /do      {"do","sid",...}  what a phone may do (phonedo), and
 //                                   the engine's reply: {"ok","err"?}
-//   POST /file    {"sid","name"}    an image of the session's
+//   POST /file    {"sid","name"}    an image of the session's, or
+//                 {"sid","seq",     one of its folder root that message
+//                  "src","root"}    seq links, by src (srvlinked)
 //
 // A GET gets a file of the page that asks all this (phoneweb.cpp).
 //
@@ -106,6 +108,8 @@ enum : iz {
     SRV_FULL   = (iz)512<<10,  // unread by its phone, a stream is behind
     SRV_CHUNK  = (iz)256<<10,  // of a log
     SRV_IMAGE  = (iz)64<<20,
+    SRV_PICTURE = (iz)32<<20,  // one that a message links
+    SRV_SRC    = (iz)1<<10,    // its link, as long as the window takes one
 };
 
 enum : i32 {
@@ -424,6 +428,13 @@ struct PhoneConn {
     Str     path;
     i64     size;
     PageFile file;
+
+    // A picture that a message links (srvpicture): src, in record seq, a
+    // path from the folder root. The engine reads it, part by part
+    Str     src;
+    Str     root;
+    i64     seq;
+    i64     mtime;
 };
 
 struct PhoneServer {
@@ -847,6 +858,190 @@ static void srvpage(PhoneServer *sv, PhoneConn *p, Arena scratch, HttpAsk *r)
     srvimage(sv, p, scratch);
 }
 
+// An image's type, by how it begins, if it's one that browsers show.
+static Str imagetype(Str head)
+{
+    return startswith(head, "\x89PNG\r\n\x1a\n") ? Str("image/png") :
+           startswith(head, "\xff\xd8\xff")      ? Str("image/jpeg") :
+           startswith(head, "GIF8")              ? Str("image/gif") :
+           startswith(head, "RIFF") && startswith(cuthead(head, head.len<8 ? head.len : 8), "WEBP")
+                                                 ? Str("image/webp") :
+           startswith(head, "BM")                ? Str("image/bmp") : Str{};
+}
+
+// Whether a message's Markdown has src as a link's destination, or an
+// image's: whole, after what comes before one, [a](src, [a]: src or
+// src=src, maybe with blanks, < or a quote between, and before what ends it,
+// backslashes before punctuation aside. A mere mention isn't one.
+static b32 linksto(Str text, Str src)
+{
+    b32 opens = 0;
+    for (iz i = 0; src.len && i < text.len; i++) {
+        u8 c = text[i];
+        if (c>' ' && c!='<' && c!='"' && c!='\'') {
+            opens = c=='(' || c==':' ? i>0 && text[i-1]==']' :
+                    c=='=' && i>=3 && equalfold(takehead(cuthead(text, i-3), 3), "src");
+        }
+        if (!opens) {
+            continue;
+        }
+        iz k = i + 1;
+        iz n = 0;
+        for (; n<src.len && k<text.len; n++, k++) {
+            b32 esc = text[k]=='\\' && k+1<text.len && text[k+1]>' ' && text[k+1]<0x7f &&
+                      !alnum(text[k+1]);
+            k += esc && text[k+1]==src[n];
+            if (text[k] != src[n]) {
+                break;
+            }
+        }
+        u8 e = k<text.len ? text[k] : ' ';
+        if (n==src.len && (e==')' || e=='>' || e=='"' || e=='\'' || e<=' ')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Whether record rec is a message that links src.
+static b32 reclinks(EvRec *rec, Str src)
+{
+    if (rec->ev==EV_USER || rec->ev==EV_NOTICE) {
+        return linksto(jsonstr(jsonget(rec->root, "text")), src);
+    } else if (rec->ev != EV_ASSISTANT) {
+        return 0;
+    }
+    for (Json *b = jsonget(rec->root, "blocks")->child; b; b = b->next) {
+        if (jsonstr(jsonget(b, "t"))=="text" && linksto(jsonstr(jsonget(b, "text")), src)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Whether the session's log has what a picture's request says: that the
+// session works in root, or did before it moved, and that message seq
+// links src. A phone gets no other file, whoever it is.
+static b32 srvlinked(PhoneServer *sv, PhoneConn *p, Arena scratch)
+{
+    Str sid  = sidstr(&p->sid);
+    Str path = srvlogpath(sv, p, &scratch);
+    b32 root = 0;
+    i64 off  = 0;
+    for (iz max = SRV_CHUNK;;) {
+        Arena a = scratch;
+        if (!fits(&a, max+4096)) {
+            return 0;
+        }
+        Read rd   = os_readat(sv->os, &a, path, off, max);
+        iz   used = 0;
+        if (rd.err != READ_OK) {
+            return 0;
+        }
+        for (Str rest = rd.data;;) {
+            Cut c = cut(rest, '\n');
+            if (!c.ok) {
+                break;
+            }
+            i64 seq = lineseq(c.head, sid);
+            if (!root || seq==p->seq) {
+                Arena t = a;
+                if (!fits(&t, 40*c.head.len)) {
+                    return 0;
+                }
+                EvRec rec = evparse(&t, c.head);
+                if (rec.ev == EV_SESSION) {
+                    root = jsonstr(jsonget(rec.root, "cwd"))==p->root ||
+                           jsonstr(jsonget(rec.root, "moved_from"))==p->root;
+                }
+                if (seq == p->seq) {
+                    return root && reclinks(&rec, p->src);
+                } else if (!root) {
+                    return 0;  // the first is the session's own
+                }
+            }
+            used += c.head.len + 1;
+            rest  = c.tail;
+        }
+        off += used;
+        if (!used && rd.data.len<max) {
+            return 0;  // its end
+        }
+        max = used ? (iz)SRV_CHUNK : 4*max;  // a line longer than that
+    }
+}
+
+// Ask the engine for the next part of a picture: its workers read it, as
+// a folder's disk may not answer. It follows no link below root.
+static void srvread(PhoneServer *sv, PhoneConn *p, Arena scratch)
+{
+    i64   id = ++sv->nextcmd;
+    Buf   b(&scratch, 1024 + 6*(p->path.len + p->root.len));
+    EvOut w = cmdbegin(&b, CMD_FSREAD, id);
+    putstrkey(&w.json, "path", p->path);
+    putstrkey(&w.json, "root", p->root);
+    putintkey(&w.json, "off", p->off);
+    putintkey(&w.json, "max", FILES_PART);
+    p->cmd    = srvcommand(sv, id, evend(&w)) ? id : 0;
+    sv->slow |= !p->cmd;  // the engine is busy: again in a moment (srvtick)
+}
+
+static Str const srvnopic = "no message of the session shows such a picture";
+
+static void srvpicture(PhoneServer *sv, PhoneConn *p, Arena scratch)
+{
+    if (!srvlinked(sv, p, scratch)) {
+        srverror(sv, p, scratch, 404, srvnopic);
+        return;
+    }
+    FilePath to = filepath(&scratch, fileref(&scratch, p->src), p->root, {}, HOST_WINDOWS, 1);
+    if (!to.path.len) {
+        srverror(sv, p, scratch, 404, to.err);
+        return;
+    }
+    p->path = clone(&p->perm, to.path);
+    srvread(sv, p, scratch);
+}
+
+// A part of a picture came, or why it didn't. One that changes on the
+// way ends too soon, as its phone sees.
+static void srvpart(PhoneServer *sv, PhoneConn *p, Arena scratch, b32 ok, Str err, Json *j)
+{
+    b32      first = p->step == SRV_WAITS;
+    Unbase64 u     = unbase64(&scratch, jsonstr(jsonget(j, "data")));
+    i64      size  = jsonint(jsonget(j, "size"), -1);
+    i64      mtime = jsonint(jsonget(j, "mtime"), 0);
+    if (first) {
+        Str type = ok && u.ok ? imagetype(u.data) : Str{};
+        if (!ok || !type.len || size>SRV_PICTURE) {
+            srverror(sv, p, scratch, ok ? 415 : 404,
+                     !ok ? err : type.len ? Str("over 32 MiB, it is too big to show")
+                                          : Str("not an image that browsers show"));
+            return;
+        }
+        p->size   = size;
+        p->mtime  = mtime;
+        p->step   = SRV_FILE;
+        p->by     = 0;
+        p->tookat = os_ticks(sv->os);
+        Buf b(&scratch, 512);
+        httpreplyhead(&b, 200, type, size);
+        srvwrite(sv, p, finish(&b));
+    }
+    if (!ok || !u.ok || !u.data.len || size!=p->size || mtime!=p->mtime ||
+            u.data.len>p->size-p->off) {
+        p->dead = 1;
+        return;
+    }
+    srvwrite(sv, p, u.data);
+    p->off += u.data.len;
+    if (p->off == p->size) {
+        srvfinish(sv, p);
+    } else {
+        sv->slow = 1;  // the next once its phone keeps up (srvtick)
+    }
+}
+
 static void srvfile(PhoneServer *sv, PhoneConn *p, Arena scratch)
 {
     Str  dir  = join(&scratch, sv->sessions, sidstr(&p->sid));
@@ -897,12 +1092,17 @@ static void srvreplied(PhoneServer *sv, Arena scratch, i64 id, Str line)
             if (!ok) {
                 srvend(sv, p, scratch, why, err);
             }
-        } else if ((p->step==SRV_WAITS || p->step==SRV_STREAM) && p->cmd==id) {
+        } else if ((p->step==SRV_WAITS || p->step==SRV_STREAM || p->step==SRV_FILE) &&
+                   p->cmd==id) {
             p->cmd = 0;
-            if (p->what==REQ_DO && (ok || !closing)) {
+            if (p->what==REQ_FILE && p->path.len && p->src.len) {
+                srvpart(sv, p, scratch, ok && !closing, err, j);
+            } else if (p->what==REQ_DO && (ok || !closing)) {
                 srvresult(sv, p, scratch, ok, err, jsonget(j, "text"));
             } else if (p->what==REQ_STREAM && ok && !closing) {
                 srvopened(sv, p, scratch, j, id);
+            } else if (p->what==REQ_FILE && ok && p->src.len) {
+                srvpicture(sv, p, scratch);
             } else if (p->what==REQ_FILE && ok) {
                 srvfile(sv, p, scratch);
             } else if (p->step == SRV_STREAM) {
@@ -997,11 +1197,22 @@ static void srvrequest(PhoneServer *sv, PhoneConn *p, Arena scratch)
         return;
     } else if (p->what == REQ_FILE) {
         Str name = jsonstr(jsonget(j, "name"));
-        if (!validout(name) && !validimage(name)) {
+        Str src  = jsonstr(jsonget(j, "src"));
+        Str root = jsonstr(jsonget(j, "root"));
+        if (src.len) {
+            if (src.len>SRV_SRC || !root.len || root.len>4*SRV_SRC) {
+                srverror(sv, p, scratch, 404, srvnopic);
+                return;
+            }
+            p->src  = clone(&p->perm, src);
+            p->root = clone(&p->perm, root);
+            p->seq  = jsonint(jsonget(j, "seq"), 0);
+        } else if (!validout(name) && !validimage(name)) {
             srverror(sv, p, scratch, 404, "no such image in the session");
             return;
+        } else {
+            p->path = clone(&p->perm, name);
         }
-        p->path = clone(&p->perm, name);
     } else {
         // A phone's oldest makes room: its page may have left it behind
         PhoneConn *old = 0;
@@ -1411,6 +1622,12 @@ static void srvtick(PhoneServer *sv, Region *mem)
                 p->seencmd = srvseen(sv, p, scratch, 0);
                 p->seenat  = now + sv->keep;
             }
+        } else if (p->src.len && p->path.len && (p->step==SRV_WAITS || p->step==SRV_FILE)) {
+            b32 behind = srvfull(sv, p, SRV_FULL/2);
+            sv->slow |= behind;
+            if (!p->cmd && !behind) {
+                srvread(sv, p, scratch);
+            }
         } else if (p->step == SRV_FILE) {
             srvimage(sv, p, scratch);
         }
@@ -1787,6 +2004,43 @@ static void phonesopen(Session *s, Arena scratch, i64 id)
     mailpost(ph->sv->in, PHONES_STATE, (u64)id, {}, 0);
 }
 
+// What came of a read for the server, which waits no longer than a while
+// if its mailbox has no room for it.
+static void phonesfiled(Engine *e, Arena scratch, i64 id, Str line, Str err)
+{
+    PhoneServer *sv = e->phones ? e->phones->sv : 0;
+    if (err.len || !line.len) {
+        line = replyline(&scratch, {}, os_time(e->os), id, 0,
+                         err.len ? err : Str("cannot read the file"));
+    }
+    if (sv) {
+        mailpost(sv->in, PHONES_REPLY, (u64)id, line, 0);
+    }
+}
+
+// The server's fs.read, which a worker does as any other (fscmd), but the
+// reply is the server's.
+static void phonesfile(Engine *e, Arena scratch, i64 id, Json *j, Str line)
+{
+    Str   mark = fsmarkpath(e, &scratch, jsonstr(jsonget(j, "path")));
+    FsPut put  = {};
+    put.id    = id;
+    put.kind  = FSK_PHONE;
+    put.run   = fsengine;
+    put.arg   = line;
+    put.paths = {&mark, 1, 1};
+    Str why = "Prospero is closing";
+    if (!e->quitting) {
+        FsPool *fs = enginefs(e);
+        put.ctx = &e->fsenv;
+        why     = {};
+        if (fsput(fs, &put, &why, scratch)) {
+            return;
+        }
+    }
+    phonesfiled(e, scratch, id, {}, why);
+}
+
 // A command of the server's. One by the name of another that was done is
 // that one, sent again as its reply was lost, and gets that. Not so a
 // message, whose name the session knows for good (phonesends).
@@ -1796,6 +2050,10 @@ static void phonescommand(Engine *e, Arena scratch, i64 id, Str line)
     {
         Arena a     = scratch;
         Json *j     = jsonparse(&a, line).root;
+        if (jsonstr(jsonget(j, "cmd")) == "fs.read") {
+            phonesfile(e, a, id, j, line);  // srvread's: a phone's own isn't one (phonedo)
+            return;
+        }
         Str   once  = jsonstr(jsonget(j, "once"));
         b32   says  = jsonget(j, "text")->type != JSON_MISSING;
         ph->cmdname = once.len && !says ? phonesentname(phoneof(j), once) : 0;

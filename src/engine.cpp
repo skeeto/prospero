@@ -34872,6 +34872,7 @@ enum : i32 {
     FSK_LIST,
     FSK_FIND,    // debug's (debughost.cpp)
     FSK_SOURCE,
+    FSK_PHONE,   // FSK_READ for the phones' server (phonesfile)
 };
 
 // A worker's entry: the command as fscmd made it, parsed and run.
@@ -34883,7 +34884,8 @@ static void fsengine(FsCall *c)
         return;
     }
     switch (c->kind) {
-    case FSK_READ: c->out = fsdoread(c, d.root); break;
+    case FSK_READ:
+    case FSK_PHONE: c->out = fsdoread(c, d.root); break;
     case FSK_STAT: c->out = fsdostat(c, d.root); break;
     case FSK_LIST: c->out = fsdolist(c, d.root); break;
     case FSK_FIND: c->out = fsdofind(c, d.root); break;
@@ -34913,10 +34915,16 @@ static void fspost(Engine *e, Arena scratch, i64 id, Str line, Str err)
     }
 }
 
+static void phonesfiled(Engine *, Arena, i64 id, Str line, Str err);  // phoneserve.cpp
+
 // A job's end, on the engine thread: its reply line, else why it did
 // not run or was given up.
 static void fsreply(void *owner, FsJob *job, Arena scratch)
 {
+    if (job->put.kind == FSK_PHONE) {
+        phonesfiled((Engine *)owner, scratch, job->put.id, job->out, job->err);
+        return;
+    }
     fspost((Engine *)owner, scratch, job->put.id, job->out, job->err);
 }
 

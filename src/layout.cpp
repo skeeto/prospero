@@ -53,11 +53,14 @@ struct ImgBox {
 
 // Where a document's images are: the host they are on (a uid, 0 for
 // this computer), the folder relative paths are from, inside which
-// they load unasked, and whether its paths are Windows'.
+// they load unasked, and whether its paths are Windows'. And its
+// message's record, 0 for one not in the log yet, by which a phone asks
+// for them.
 struct ImgWhere {
     u64 host;
     Str base;
     b32 win;
+    i64 seq;
 };
 
 struct Measure {

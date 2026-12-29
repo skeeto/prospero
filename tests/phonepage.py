@@ -1039,6 +1039,39 @@ def images(r):
 
 
 @case
+def linked(r):
+    """A picture that the agent's message links shows in its place, and
+    whole when tapped, but none from outside the session's folder. It comes
+    again when another draws, and when the connection was lost."""
+    p = r.p
+    plots = r.t.host.join(r.t.work, "plots")
+    r.t.host.mkdir(plots)
+    r.t.host.write(r.t.host.join(plots, "a b.png"), png(900, 600, PINK))
+    r.t.host.write(r.t.host.join(r.t.base, "far.png"), png(300, 200, ASK))
+    sid = r.session("Say hello")
+    r.pair()
+    r.rests(sid)
+    r.say("Draw it")
+    r.rests(sid, turns=2)
+    b = p.area(PINK, "the picture")
+    r.check(abs(b["w"]/b["h"] - 1.5) < 0.05 and WIDE*0.8 < b["w"] < WIDE, f"as wide as the page: {b}")
+    r.check(p.look(ASK)["box"] is None, "none from outside")
+    r.check(p.look(BAD)["box"], "it says that one isn't there")
+    time.sleep(0.6)
+    p.touch(b["x"] + b["w"]/2, b["y"] + b["h"]/2)
+    p.until("!$('viewer').hidden && [...$('viewer').querySelectorAll('img')].some("
+            "i => i.complete && i.naturalWidth === 900)", "it is shown whole")
+    p.tap("#unview")
+    p.until("$('viewer').hidden", "it is closed")
+    r.fails()
+    p.area(PINK, "it, drawn by another")
+    r.px.fails["/file"] = ["drop", 502]
+    r.fails()
+    p.area(PINK, "it, once it comes through")
+    r.check(not r.px.fails["/file"], "at the third try")
+
+
+@case
 def brief(r):
     """Messages only has each turn's work as a line, which a tap opens. The
     session keeps it on this phone, and no other session has it."""

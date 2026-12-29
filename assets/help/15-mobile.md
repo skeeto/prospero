@@ -84,7 +84,10 @@ in the window. The device keeps it for each session, and the window
 doesn't follow.
 
 A mobile device can't start sessions or share them, switch modes or
-models, change settings, use a terminal, or open your files.
+models, change settings, use a terminal, or open your files. The one
+exception is a picture that a message of the session links, as in
+`![The plot](plot.png)`: it shows, and a tap shows it whole, if it lies
+in the session's folder.
 
 **The dialog says what else to think of** before you share: what the
 session's agent may do without asking that goes beyond its sandbox, such

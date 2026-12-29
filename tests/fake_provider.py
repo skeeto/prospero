@@ -3949,6 +3949,9 @@ def sc_page(model, n, req):
             yield from text(model, f"{i+1} ")
             yield S.sleep(0.05)
         yield from finish(model)
+    elif said == "Draw it":
+        yield from answer(model, "Here:\n\n![The plot](plots/a%20b.png)\n\nand, outside,\n\n"
+                                 "![Another](../far.png)\n\nand ![none](none.png).", 10)
     elif said == "Read outside":
         yield from tool(model, n, "read", {"path": "../notes.txt"})
     elif said == "Read far":
@@ -3965,6 +3968,13 @@ def sc_page(model, n, req):
         yield from tool(model, n, "write", {"path": "../asked.txt", "content": "outside\n"})
     else:
         yield from answer(model, "Hello!")
+
+
+def sc_phone_picture(model, n, req):
+    # Links to pictures, of which a phone may have some
+    yield from answer(model, "".join(f"![It]({x})\n\n" for x in (
+        "a.png", "sub/b%20c.webp", "<sub/b c.webp>", "big.png", "my\\_e.gif", "link.png",
+        "folder/a.png", "../out.png", "text.png", "none.png", "empty.png")), 60)
 
 
 def sc_phone_closed_b(model, n, req):

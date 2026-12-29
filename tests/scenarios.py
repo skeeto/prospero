@@ -41216,6 +41216,81 @@ def phone_file(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=40)
+def phone_picture(t):
+    """A picture that a message of a shared session links, by the message
+    and the link, if it lies in the session's folder, with no link on the
+    way there: no other file, whatever the phone says."""
+    port = phoneconf(t)
+    h = t.headless()
+    at = lambda *x: t.host.join(t.work, *x)
+    big = PNG + bytes(random.randrange(256) for _ in range(1 << 10)) * 3000
+    webp, gif = b"RIFF\x20\0\0\0WEBPVP8 more", b"GIF89a and more"
+    try:
+        t.host.mkdir(at("sub"))
+        for name, data in (("a.png", PNG), (("sub", "b c.webp"), webp), ("big.png", big),
+                           ("my_e.gif", gif), ("other.png", PNG), ("text.png", "no image"),
+                           ("empty.png", ""), (("..", "out.png"), PNG)):
+            t.host.write(at(*(name if isinstance(name, tuple) else (name,))), data)
+        sid, other = sharesess(t, h), sharesess(t, h)
+        share(t, h, sid)
+        p = paired(t, h, port)
+        for x in (sid, other):
+            h.send("prompt", sid=x, text="Show a.png (other.png)")
+            ended(h, x, 1)
+        seq = h.all("assistant", sid)[-1]["seq"]
+        user = h.all("user", sid)[-1]["seq"]
+        root = next(e for e in logged(t, sid) if e["ev"] == "session")["cwd"]
+
+        def body(src, **kw):
+            return {"sid": sid, "seq": seq, "src": src, "root": root, **kw}
+
+        for src, want, mime in (("a.png", PNG, "png"), ("sub/b%20c.webp", webp, "webp"),
+                                ("sub/b c.webp", webp, "webp"), ("big.png", big, "png"),
+                                ("my_e.gif", gif, "gif")):
+            status, head, data = p.ask("POST", "/file", body(src))
+            t.check(status == 200 and data == want and head["content-type"] == "image/" + mime,
+                    f"{src}: {status} {head} {len(data)}")
+        # Several at once, each its own
+        ds = []
+        for _ in range(4):
+            raw = json.dumps(body("big.png")).encode()
+            ds.append(p.dial())
+            ds[-1].send(p.head("POST", "/file", len(raw)) + raw)
+        for d in ds:
+            t.check(d.answered(10) and fake_phone.parsed(d.got)[2] == big, "whole")
+            d.close()
+
+        up = t.host.join(t.work, "..")
+        for b in (body("other.png"), body("ig.png"), body("a.pn"), body("a.png", seq=user),
+                  body("a.png", seq=seq+1), body("a.png", seq=0), body("a.png", seq="x"),
+                  body("a.png", root=up), body("a.png", root="/"), body("a.png", root=""),
+                  body("a.png", root=None), body("out.png", root=t.base), body("x"*5000),
+                  body("other.png", seq=user, root=t.base), body(at("a.png")),
+                  body("../out.png"), body("none.png")):
+            r = p.post("/file", b)
+            t.check(r["status"] == 404 and r["err"], f"{b}: {r}")
+        for src in ("text.png", "empty.png"):
+            r = p.post("/file", body(src))
+            t.check(r["status"] == 415 and "not an image" in r["err"], f"{src}: {r}")
+        if isinstance(t.host, LocalHost) and not t.host.windows:
+            os.symlink(at("..", "out.png"), at("link.png"))
+            os.symlink(at("sub"), at("folder"))
+            t.host.write(at("sub", "a.png"), PNG)
+            for src in ("link.png", "folder/a.png"):
+                r = p.post("/file", body(src))
+                t.check(r["status"] == 404 and "through a link" in r["err"], f"{src}: {r}")
+        r = p.post("/file", body("a.png", sid=other, seq=h.all("assistant", other)[-1]["seq"]))
+        t.check(r["status"] == 403 and "isn't shared" in r["err"], f"{r}")
+        r = p.do("fs.read", sid, path=at("other.png"))
+        t.check(r["status"] == 400, f"no command of a phone's: {r}")
+        share(t, h, sid, 0)
+        t.check(p.post("/file", body("a.png"))["status"] == 403, "nor once it isn't shared")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=30)
 def phone_page(t):
     """The page's files go to whoever asks for them at the url, no key

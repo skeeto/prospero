@@ -384,6 +384,13 @@ EXPORT void web_image(i32 w, i32 h, i32 n)
     pageimagedone(web.g, ok ? web.room : 0, w, h, ok ? Str{} : Str{web.room, n});
 }
 
+// Likewise a picture, whose id is that, of an image iw by ih.
+EXPORT void web_linked(f64 id, i32 w, i32 h, i32 iw, i32 ih, i32 n)
+{
+    b32 ok = w>0 && h>0;
+    pagepicturedone(web.g, (i64)id, ok ? web.room : 0, w, h, iw, ih, ok ? Str{} : Str{web.room, n});
+}
+
 EXPORT void web_touch(i32 what, i32 id, f64 x, f64 y, f64 t)
 {
     pagetouch(web.g, what, id, x, y, t);

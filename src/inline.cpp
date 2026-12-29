@@ -43,6 +43,12 @@
 // is, its job parsing its spec again and loading the rows it reads
 // (chart.cpp's chartload), which are kept in place of a file's bytes.
 //
+// The page for phones has the script fetch an image, by its message's
+// record and its source, and decode and shrink it (pagepicture). It asks
+// once the message is in the log, for those in its folder alone, and has
+// an entry for each message that shows one, as the file may have changed
+// between two. None is checked again.
+//
 // This is free and unencumbered software released into the public domain.
 
 enum : i32 {  // InlineAt.kind
@@ -317,7 +323,7 @@ static InlineAt inlineat(Gui *g, Arena *a, ImgWhere *at, Str src)
         return r;
     }
     r.path = path;
-    r.key  = inlinekey(at->host, path);
+    r.key  = inlinekey(PHONEPAGE ? (u64)at->seq : at->host, path);
     r.kind = fileimgname(path) ? INLAT_IMAGE :
              path.len>4 && equalfold(cuthead(path, path.len-4), ".svg") ? INLAT_SVG :
              INLAT_OTHER;
@@ -362,7 +368,13 @@ static InlineShow inlineshow(Gui *g, Arena *a, ImgWhere *at, Str src, f32 width)
     } else if (!e) {
         // Shown on a click once: through links, wherever its text is
         iz rootlen = inlineallowed(g, r.at.key) ? -1 : r.at.rootlen;
-        e = inlinemake(g, r.at.key, at->host, r.at.path, rootlen);
+        e = PHONEPAGE && !at->seq ? 0 : inlinemake(g, r.at.key, at->host, r.at.path, rootlen);
+        if (e && PHONEPAGE) {
+            e->spec = os_reserve(g->os, INLINE_PATHMAX + 4096);
+            Arena k = e->spec ? newarena(e->spec) : Arena{};
+            e->code = e->spec ? clone(&k, src) : Str{};
+            e->seq  = at->seq;
+        }
         if (!e) {
             g->inl.missed = 1;  // laid out again once one is made
             return r;  // no room: its alt text
@@ -533,11 +545,26 @@ static void inlineput(Gui *g, InlineImg *e, b32 read)
 }
 
 static void inlinerequest(Gui *g, InlineImg *e);
+static void pagepicture(Gui *, InlineImg *);  // phonepage.cpp
 
 // Start what a wanted entry needs: its read; a check, stale; or its
 // texture made again for this frame's box.
 static void inlinestart(Gui *g, InlineImg *e, b32 check, b32 again)
 {
+    if (PHONEPAGE) {
+        e->r = os_reserve(g->os, 4096);
+        if (!e->r || !e->code.len) {
+            if (e->r) os_release(g->os, e->r);
+            e->r = 0;
+            inlinefailed(g, e, "There is no memory to show it");
+            return;
+        }
+        e->id     = ++g->nextid;
+        e->pooled = 1;
+        g->inl.jobs++;
+        pagepicture(g, e);
+        return;
+    }
     GfsImage *j = e->chart ? chartjob(g, e) : inlinejob(g, e);
     if (!j) {
         e->state = INL_FAILED;
@@ -777,6 +804,33 @@ static void chartmade(Gui *g, InlineImg *e, GfsImage *j)
     e->state = INL_READY;
     g->inl.bytes += e->data.len;
     inlinemoved(g);  // a new version: its chart prepared again
+    scheddirty(&g->sched);
+}
+
+// The script has a picture that pagepicture asked for: rgba, tw by th, of
+// an image w by h, or err says why not.
+static void pagepicturedone(Gui *g, i64 id, u8 *rgba, i32 tw, i32 th, i32 w, i32 h, Str err)
+{
+    InlineImg *e = 0;
+    for (i32 i = 0; id && !e && i < INLINE_SLOTS; i++) {
+        e = g->inl.imgs[i].id==id ? &g->inl.imgs[i] : 0;
+    }
+    if (!e) {
+        return;
+    }
+    inlineabandon(g, e);
+    if (rgba) {
+        GfsImage j = {};
+        j.rgba = rgba;
+        j.tw   = tw;
+        j.th   = th;
+        j.w    = w;
+        j.h    = h;
+        j.d    = imagedensity(inlinepath(e), {});
+        inlinemade(g, e, &j);
+    } else {
+        inlinefailed(g, e, err.len ? err : Str("it can't be shown"));
+    }
     scheddirty(&g->sched);
 }
 
@@ -1024,6 +1078,10 @@ static i32 inlineneeds(Gui *g, InlineImg *e, i64 now, i64 *wake)
             return INLN_NONE;  // rows, no texture
         }
         ImgFit f = inlinefitroom(e, &e->room);
+        if (PHONEPAGE) {
+            // Fetched again only for much more room, as the phone is turned
+            return f.tw>e->tw+e->tw/4 && e->tw<e->w ? INLN_AGAIN : INLN_NONE;
+        }
         return f.tw!=e->tw || f.th!=e->th ? INLN_AGAIN : INLN_NONE;
     }
     return INLN_NONE;
@@ -1064,7 +1122,7 @@ static void inlinepump(Gui *g)
     }
     for (i32 i = 0; i < INLINE_SLOTS; i++) {
         InlineImg *e = &m->imgs[i];
-        if (e->r && !e->pooled && e->id && !reqheld(g, e->id)) {
+        if (!PHONEPAGE && e->r && !e->pooled && e->id && !reqheld(g, e->id)) {
             inlinerequest(g, e);
         }
         if (e->state!=INL_NEW || e->r) {
@@ -1134,7 +1192,9 @@ static f32 inlinesnap(f32 v, f32 fb)
 static Str inlinenote(Arena *a, InlineShow *sh)
 {
     switch (sh->kind) {
-    case INLS_OUTSIDE: return "Image outside the working folder:";
+    case INLS_OUTSIDE:
+        return PHONEPAGE ? Str("Outside its folder: see it at the computer")
+                         : Str("Image outside the working folder:");
     case INLS_SVG:     return "An SVG image, not drawn here";
     case INLS_OTHER:   return "Not an image this can show";
     case INLS_FAILED:  break;
@@ -1149,6 +1209,8 @@ static Str inlinenote(Arena *a, InlineShow *sh)
     }
     return finish(&b);
 }
+
+static void pagepicturewhole(Gui *, InlineImg *);  // phonepage.cpp
 
 static Str inlinetip(Arena *a, InlineImg *e)
 {
@@ -1241,6 +1303,14 @@ static void drawinline(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         }
         itemtip("%s", cstr0(&a, inlinetip(&a, e)));
+        if (PHONEPAGE) {
+            if (open) {
+                pagepicturewhole(g, e);
+            }
+            ImGui::PopID();
+            ImGui::PopID();
+            return;
+        }
         if (open) {
             navjump(g);
             filelinkgo(g, s, e->host, sh.at.path, at->win, 0, 0, {});
@@ -1284,7 +1354,9 @@ static void drawinline(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter
     u32         col  = fade(sh.kind==INLS_FAILED ? pal->bad : pal->dim, alpha);
     sp->SetCurrentChannel(dl, CH_TEXT);
     dl->AddText(font, size, at0, col, note.cdata, note.cdata+note.len);
-    if ((sh.kind!=INLS_OUTSIDE && sh.kind!=INLS_SVG) || still) {
+    if (PHONEPAGE) {
+        return;
+    } else if ((sh.kind!=INLS_OUTSIDE && sh.kind!=INLS_SVG) || still) {
         return;
     }
     // Its button after it: Show, or an SVG's Open in browser

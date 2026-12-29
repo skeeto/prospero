@@ -23,7 +23,10 @@
 //   {"place":{"seq","nth","off","dy"}}  where the user is, to come back
 //                                   to: seq 0 is the end
 //   {"image":{"name","w","h"}}      wants it, no larger (pageimagedone)
-//   {"zoom":{"name"}}               the user would see it whole
+//   {"picture":{"id","seq","src",   wants one that message seq links, no
+//               "root","w","h"}}      larger (pagepicturedone)
+//   {"zoom":{"name"}}               the user would see an image whole, or
+//   {"zoom":{"seq","src","root"}}   a picture
 //   {"link":{"url"}}                a link was tapped
 //   {"hint":{"text"}}               why nothing came of a tap
 //   {"press":{...}}                 a long press: what is there to copy
@@ -232,6 +235,40 @@ static void pageimage(Gui *g, Str name)
     putstr(&w, name);
     putintkey(&w, "w", (i64)((f32)IMG_THUMBW * g->scale));
     putintkey(&w, "h", (i64)((f32)IMG_THUMBH * g->scale));
+    pagesend(g, &w);
+}
+
+// The words by which the server finds a picture (srvlinked).
+static void pagelinked(Gui *g, JsonOut *w, InlineImg *e)
+{
+    putintkey(w, "seq", e->seq);
+    putkey(w, "src");
+    putstr(w, e->code);
+    putkey(w, "root");
+    putstr(w, takehead(inlinepath(e), e->rootlen));
+}
+
+// A picture that a message links, for its box, likewise (inline.cpp).
+static void pagepicture(Gui *g, InlineImg *e)
+{
+    Arena   a = newarena(g->cmdr);
+    Buf     b(&a, 512 + 6*(e->code.len + e->pathlen));
+    JsonOut w = {&b};
+    pagemsg(&w, "picture");
+    putintkey(&w, "id", e->id);
+    pagelinked(g, &w, e);
+    putintkey(&w, "w", (i64)e->room.maxw);
+    putintkey(&w, "h", (i64)e->room.maxh);
+    pagesend(g, &w);
+}
+
+static void pagepicturewhole(Gui *g, InlineImg *e)
+{
+    Arena   a = newarena(g->cmdr);
+    Buf     b(&a, 512 + 6*(e->code.len + e->pathlen));
+    JsonOut w = {&b};
+    pagemsg(&w, "zoom");
+    pagelinked(g, &w, e);
     pagesend(g, &w);
 }
 
@@ -1238,6 +1275,7 @@ static void pageframe(Gui *g)
     p->last = s->now;
     ImGui::NewFrame();
     pagewindow(g);
+    inlinepump(g);
     ImGui::Render();
 
     u32 busy = uiscan();

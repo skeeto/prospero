@@ -5343,7 +5343,7 @@ static void drawmsgtext(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitte
             mathitems(g, scratch, d, pl, origin, 0);
             ImGui::PopID();
         }
-        if (at && d->blocks[pl->block].type==DOC_IMAGE && !PHONEPAGE) {
+        if (at && d->blocks[pl->block].type==DOC_IMAGE) {
             drawinline(g, scratch, dl, sp, s, at, d, i, pl, origin, sel, alpha, 0);
         } else if (d->blocks[pl->block].chart) {
             drawchart(g, scratch, dl, sp, s, at, v, d, i, pl, origin, sel, mk, alpha, 0);
@@ -5395,7 +5395,7 @@ static f32 drawtail(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *s
             if (d->maths) {
                 mathitems(g, scratch, d, pl, origin, 1);
             }
-            if (d->blocks[pl->block].type==DOC_IMAGE && !PHONEPAGE) {
+            if (d->blocks[pl->block].type==DOC_IMAGE) {
                 ImgWhere where = {};
                 ImgWhere *at   = msgimages(ta->v, i, &where);
                 drawinline(g, scratch, dl, sp, 0, at, d, i, pl, origin, none, alpha, 1);
@@ -7254,7 +7254,9 @@ static void drawmessages(Gui *g)
     ImGuiStyle &st = ImGui::GetStyle();
 
     // Its images, each message's from its own folder, on its host
-    if (g->sess && !PHONEPAGE) {
+    if (PHONEPAGE) {
+        viewimages(v, 1, 0, isdrive(v->cwd), {});
+    } else if (g->sess) {
         GuiHost *h = g->sess->host;
         viewimages(v, 1, h->kind==GH_REMOTE ? h->uid : 0, hostwin(h), {});
     }

@@ -73,6 +73,13 @@ mobile device allows nothing for good. What you have allowed for good at
 the computer stays allowed, but for the desktop and subagents on other
 hosts, which ask again while a mobile device may steer the session.
 
+Of your files it gets none but the pictures that the session's messages
+link, `![The plot](plot.png)`. The server looks into the log for the
+message, so the link must be there, and the file must be a PNG, JPEG,
+GIF, WebP or BMP image of at most 32 MiB in the session's folder, with no
+symbolic link on the way there from it. One outside shows only at the
+computer.
+
 Where there is no sandbox, in Bypass mode or with commands outside it, a
 mobile device only reads, stops, denies, and ends the sharing.
 

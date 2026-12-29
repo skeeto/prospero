@@ -1176,7 +1176,7 @@ function newcore(bytes) {
   canvas.setAttribute('role', 'img');
   canvas.setAttribute('aria-label', 'Transcript');
   const c = cur.core = {
-    sid: cur.sid, seq: 0, got: 0, bytes, all: false, canvas, wants: null,
+    sid: cur.sid, seq: 0, got: 0, bytes, all: false, canvas, wants: {},
     started: false, waited: 0, ended: false,
   };
   cur.state = null;
@@ -1294,11 +1294,12 @@ function heard(c, m) {
       cur.place = j.place;
       keepsoon();
     }
-    if (j.image) {
-      c.wants = j.image;
-      picture(c);
+    for (const k of ['image', 'picture']) {
+      if (!j[k]) continue;
+      c.wants[k] = j[k];
+      picture(c, k);
     }
-    if (j.zoom) viewimage(j.zoom.name);
+    if (j.zoom) viewimage(j.zoom);
     if (j.link) linksheet(j.link.url);
     if (j.hint) toast(sentence(j.hint.text));
     if (j.press) presssheet(c, j.press);
@@ -1460,32 +1461,34 @@ function listen(c) {
 }
 
 
-// Images: thumbnails for the transcript, and one large
+// Images: thumbnails for the transcript, pictures that its messages link,
+// and one large. Which one, for /file: by its name, or as it is linked
+const which = ({name, seq, src, root}) => ({name, seq, src, root});
 
-async function picture(c) {
-  const want = c.wants;
+async function picture(c, k) {
+  const want = c.wants[k];
   if (!want || !con.live || want.busy || c.ended) return;
   want.busy = true;
   let m = null;
   try {
-    m = await ask('file', {sid: c.sid, name: want.name}, 120000, async r => {
+    m = await ask('file', {sid: c.sid, ...which(want)}, 120000, async r => {
       if (r.ok) return {image: await r.blob()};
       const e = await refusal(r);
       return e.end === 'lost' || e.end === 'unpaired' ? null : {image: null, why: e.text};
     });
   } catch (e) {}
   want.busy = false;
-  if (c.wants !== want) return;
+  if (c.wants[k] !== want) return;
   want.tries = (want.tries || 0) + 1;
   if (!m && want.tries < 6) {
-    setTimeout(picture, 1000*2**want.tries, c);  // or as the connection is there again
+    setTimeout(picture, 1000*2**want.tries, c, k);  // or as the connection is there again
     return;
   }
-  c.wants = null;
-  c.post({...(m || {image: null, why: 'it didn\'t load'}), w: want.w, h: want.h});
+  c.wants[k] = null;
+  c.post({...(m || {image: null, why: 'it didn\'t load'}), id: want.id, w: want.w, h: want.h});
 }
 function pictures() {
-  if (cur.core) picture(cur.core);
+  if (cur.core) for (const k in cur.core.wants) picture(cur.core, k);
 }
 
 // One over the whole page. What make comes to: the element, its size, and
@@ -1524,14 +1527,14 @@ async function view(make, how = '') {
   }
 }
 
-const viewimage = name => view(async () => {
-  const blob = await ask('file', {sid: cur.sid, name}, 120000, async r => {
+const viewimage = image => view(async () => {
+  const blob = await ask('file', {sid: cur.sid, ...which(image)}, 120000, async r => {
     if (!r.ok) throw Error((await refusal(r)).text);
     return r.blob();
   }).catch(e => { throw e.name === 'Error' ? e : Error(gone().text); });
   const src = URL.createObjectURL(blob);
   const last = () => URL.revokeObjectURL(src);
-  const e = el('img', {alt: name, src, draggable: false});
+  const e = el('img', {alt: image.name || image.src, src, draggable: false});
   try {
     await e.decode();
   } catch (x) {

@@ -206,13 +206,15 @@ function core(post) {
 
   // The browser decodes images, and makes them small
   async function image(m) {
-    let w = 0, h = 0, bytes = null;
+    let w = 0, h = 0, W = 0, H = 0, bytes = null;
     try {
       if (!m.image) throw Error(m.why);
       const b = await createImageBitmap(m.image);
-      const k = Math.min(1, m.w/b.width, m.h/b.height);
-      w = Math.max(1, Math.round(b.width*k));
-      h = Math.max(1, Math.round(b.height*k));
+      W = b.width;
+      H = b.height;
+      const k = Math.min(1, m.w/W, m.h/H);
+      w = Math.max(1, Math.round(W*k));
+      h = Math.max(1, Math.round(H*k));
       const to = sheet(w, h);
       to.imageSmoothingQuality = 'high';
       to.drawImage(b, 0, 0, w, h);
@@ -223,7 +225,8 @@ function core(post) {
       bytes = utf8.encode(m.why || 'this browser can\'t show it');
     }
     guard(() => {
-      M._web_image(w, h, put(bytes));
+      if (m.id) M._web_linked(m.id, w, h, W, H, put(bytes));
+      else M._web_image(w, h, put(bytes));
       kick();
     })();
   }

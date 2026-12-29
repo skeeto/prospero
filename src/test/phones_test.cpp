@@ -370,6 +370,57 @@ static void test_phonedo(Test *t)
     }
 }
 
+static void test_linksto(Test *t)
+{
+    static struct {
+        Str text;
+        Str src;
+        b32 want;
+    } const tests[] = {
+        {"![A](a.png)", "a.png", 1},
+        {"See [it](a.png).", "a.png", 1},
+        {"![A]( a.png \"A title\")", "a.png", 1},
+        {"![A](<a b.png>)", "a b.png", 1},
+        {"![A]( <a b.png> )", "a b.png", 1},
+        {"![A][1]\n\n[1]: a.png\n", "a.png", 1},
+        {"![A][1]\n\n[1]:\n  <a.png>", "a.png", 1},
+        {"[1]: a.png", "a.png", 1},
+        {"<img width=3 src=\"a.png\">", "a.png", 1},
+        {"<img SRC='a.png'/>", "a.png", 1},
+        {"<img src=a.png>", "a.png", 1},
+        {"![A](my\\_a.png)", "my_a.png", 1},
+        {"![A](d\\e.png)", "d\\e.png", 1},
+        {"![A](d\\_e.png)", "d\\_e.png", 1},
+        {"![A](x.png) ![B](a.png)", "a.png", 1},
+        {"![A](a.png)", "a.pn", 0},
+        {"![A](a.png)", ".png", 0},
+        {"![A](d/a.png)", "a.png", 0},
+        {"![A](a.png.txt)", "a.png", 0},
+        {"![A](a.png)", "", 0},
+        {"![A](a.png", "a.png", 1},  // as if a line ended there
+        {"![A](a.pn", "a.png", 0},
+        {"![A](a.png\\", "a.png", 0},
+        {"I wrote a.png for you", "a.png", 0},
+        {"I wrote (a.png) for you", "a.png", 0},
+        {"It is: a.png", "a.png", 0},
+        {"x = \"a.png\"", "a.png", 0},
+        {"`a.png`", "a.png", 0},
+        {"a.png", "a.png", 0},
+        {"](", "a", 0},
+        {"", "a.png", 0},
+    };
+    for (i32 i = 0; i < countof(tests); i++) {
+        expect(t, tests[i].text, linksto(tests[i].text, tests[i].src) ? Str("yes") : Str("no"),
+               tests[i].want ? Str("yes") : Str("no"));
+    }
+    expect(t, "png", imagetype("\x89PNG\r\n\x1a\nmore"), "image/png");
+    expect(t, "webp", imagetype("RIFF1234WEBPVP8 "), "image/webp");
+    expect(t, "wave", imagetype("RIFF1234WAVEfmt "), "");
+    expect(t, "riff", imagetype("RIFF1"), "");
+    expect(t, "html", imagetype("<html>"), "");
+    expect(t, "nothing", imagetype({}), "");
+}
+
 static void test_lineseq(Test *t)
 {
     static struct {
@@ -412,5 +463,6 @@ static void test_phones(Test *t)
     test_phonekeys(t);
     test_phonefiles(t);
     test_phonedo(t);
+    test_linksto(t);
     test_lineseq(t);
 }

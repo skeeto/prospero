@@ -1799,7 +1799,8 @@ enum : i32 {
 };
 
 enum : iz {
-    INLINE_BUDGET = sizeof(void *)==8 ? (iz)128<<20 : (iz)32<<20,  // files and textures
+    INLINE_BUDGET = sizeof(void *)==8 ? (iz)128<<20 :  // files and textures
+                    PHONEPAGE         ? (iz)16<<20  : (iz)32<<20,
     INLINE_MEM    = (iz)1 << 20,  // the hook's scratch, for resolving paths
 };
 
@@ -1923,7 +1924,8 @@ struct InlineImg {
     b32         chart;
     i32         lang;    // chartlang's
     Region     *spec;
-    Str         code;    // in spec
+    Str         code;    // in spec. An image's source, on the page for phones,
+    i64         seq;     //   which asks for it by its message's record
     ChartTable *table;   // in raw, once read
     u32         ver;     // its table's, new with each (Charts.vers)
 };
@@ -38039,7 +38041,7 @@ static void loadfonts(Gui *g)
     g->measure.advance = fontadvance;
     g->measure.font    = fontmetrics;
     g->measure.ctx     = f;
-    g->measure.image   = PHONEPAGE ? 0 : inlinebox;
+    g->measure.image   = inlinebox;
     g->measure.chart   = chartboxhook;
     g->measure.imgctx  = g;
 }
