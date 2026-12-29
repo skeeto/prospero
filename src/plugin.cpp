@@ -63,7 +63,8 @@
 //
 // Connections. A plugin's TCP connections (net_*) belong to its instance,
 // not to a call: what comes between two calls is kept for the next, and
-// they end with the instance (plugdiscard).
+// they end with the instance (plugdiscard). Each has a number among WASI's
+// descriptors, by which a C library's or a runtime's own calls take it.
 //
 // Every import of prospero.h is provided, and WASI preview 1's
 // (plugwasi): a module importing another is refused, its problem naming
@@ -155,7 +156,7 @@ enum : i64 {
     PLUG_HTTPBUF   = 16 << 20,  // a response's body held unread, at most
     PLUG_CONNECTMS = 15000,     // a request's time to connect
     PLUG_CONNS     = 8,         // connections an instance may have open
-    PLUG_FILES     = 64,        // files and folders it may have open (WASI),
+    PLUG_FILES     = 64,        // files and folders it may have open (WASI), with these,
     PLUG_FOLDERS   = 128,       // besides those it finds open, these at most
     PLUG_FDS       = 3 + PLUG_FOLDERS + PLUG_FILES,
     PLUG_AHEAD     = 64 << 10,  // bytes read of one at least, kept for the next read
@@ -163,6 +164,7 @@ enum : i64 {
     PLUG_NETNAME   = 512,       // its room for its host and port, as logged
     PLUG_NETOWED   = 4 << 10,   // bytes read before it is told that they are
     PLUG_NETWRITE  = 16 << 20,  // bytes a write may have
+    PLUG_NETLINGER = 5 * 1000000,   // os_ticks one that closes waits for a write
     PLUG_SECRETS   = 32,        // secret settings, at most
     PLUG_GIFTMAX   = 8 << 20,   // a delivered module's bytes, as a relayed
                                 // response holds them (RELAY_HOLD)
@@ -262,6 +264,7 @@ struct PlugResult {
 };
 
 struct PlugFile;
+struct PlugConn;
 
 // An instance, in a store of its own.
 struct PlugInst {
@@ -312,15 +315,18 @@ enum : i32 {
     PN_READ,        // some bytes
     PN_LINE,        // a line, or as many bytes as it takes (want)
     PN_WRITE,       // what it writes to be out
+    PN_DRAIN,       // what an earlier write left to be sent to be out
+    PN_POLL,        // any of those with polls to be ready for them
 };
 
 struct PlugWait {
     i32     kind;
     b32     done;    // over: result (and out) say how
-    i64     until;   // PW_SLEEP: os_ticks; PW_NET: a read's limit, 0 for none
+    i64     until;   // PW_SLEEP: os_ticks; PW_NET: its own limit, 0 for none
+    i64     since;   // WASI's poll: when it began, in os_ticks
     i64     job;     // PW_FILE, PW_AGENT: its id; PW_HTTP, PW_NET: the handle
     i32     op;      // PW_NET: PN_*
-    i32     want;    // PN_LINE: the bytes that end it without a newline
+    i32     want;    // PN_READ: the bytes that end it; PN_LINE: without a newline
     Region *region;  // PW_FILE: the job's, the plugin's to release, if not
                      // null; PW_AGENT: the request's, the PlugAgent first
     i32     result;  // done: the import's result
@@ -345,8 +351,10 @@ struct PlugFs {
 // A file or folder that an instance has open, by a number of WASI's
 // (PlugInst.fds), in a region of its own, which outlives the instance
 // while a job is out on it. A folder is but its path, looked up again in
-// each call; a file is open on the platform.
+// each call; a file is open on the platform. A connection's is in its
+// PlugConn, with nothing here but its flags and rights.
 struct PlugFile {
+    PlugConn *conn;     // null for a file or a folder
     Region   *region;
     PlugFile *next;     // among those closing
     i32       refs;     // its number, and a job out on it
@@ -439,7 +447,9 @@ enum : i32 {
 // then what came and isn't read. Its records come by id (plugnetrecord),
 // in a call or between two.
 struct PlugConn {
-    u64     id;      // its records': 0 for a free handle
+    u64     id;      // its records': 0 for a free one
+    i32     fd;      // its handle, a number among the instance's descriptors
+    PlugFile file;   // what has that number (PlugInst.fds)
     Net    *os;      // null once it ended
     Region *region;
     Str     show;    // HOST:PORT, as logged
@@ -447,13 +457,23 @@ struct PlugConn {
     b32     up;      // it is there, with TLS if that was asked for at first
     b32     wants;   // TLS was asked for, at first or later,
     b32     tls;     // and it has it
+    b32     sending; // the platform has bytes to send, and takes no others
     b32     cutoff;  // a write was cut off, so it takes no more
+    b32     shut;    // it was shut down for writing (WASI's sock_shutdown),
+    b32     deaf;    // and for reading: what comes is dropped
+    i32     polls;   // PN_POLL: what is waited for of it (POLL_*)
     b32     ended;   // no more comes: err says how it ended
     i32     err;     // 0, or an import's error, once what's held is read
     u8     *buf;     // PLUG_NETBUF bytes: [off, len) came and isn't read
     iz      off;
     iz      len;
     i64     owed;    // bytes read whose room it hasn't been given back
+};
+
+// What a connection may be ready for.
+enum : i32 {
+    POLL_READ  = 1 << 0,
+    POLL_WRITE = 1 << 1,
 };
 
 // An instance, and the call running in it: the plugin's main instance,
@@ -510,7 +530,7 @@ struct PlugSlot {
     i64            idle;        // a worker's: os_ticks it went idle
     i32            requests;    // the call's to HTTP, sent, and connections
     PlugHttp       http[PLUG_HANDLES];  // the call's, handle i+1 as http[i]
-    PlugConn       conns[PLUG_CONNS];   // the instance's, handle i+1 as conns[i]
+    PlugConn       conns[PLUG_CONNS];   // the instance's
     u8            *stdio;       // WASI's descriptors 1 and 2: the lines they
                                 // began, PLUG_LINEMAX bytes each, from perm
     i32            stdiolen[2];
@@ -2738,11 +2758,21 @@ static int plug_httpclose(swashm_Call *c)
 // anyone's, put in to pass for the server's under TLS. So it ends the
 // connection: what is held as TLS is asked for, what comes from then until
 // it is there, and, by the platform, what hadn't been received.
+//
+// Descriptors. A handle is a number of WASI's, where reading and writing,
+// shutting down and polling one are, on the same bytes and by the same
+// waits (see "WASI's connections"). Only there may a write end before its
+// bytes are out (WASI_NONBLOCK): so what follows it here waits for them
+// first (PN_DRAIN).
+
+static i32  plugfdcount(PlugInst *in);
+static void plugfdconn(PlugSlot *s, PlugConn *n);
 
 // The connection a plugin's number names, if open, else null.
 static PlugConn *plugconn(PlugSlot *s, i32 handle)
 {
-    return handle>=1 && handle<=PLUG_CONNS && s->conns[handle-1].id ? &s->conns[handle-1] : 0;
+    PlugFile *f = s->inst && handle>=0 && handle<PLUG_FDS ? s->inst->fds[handle] : 0;
+    return f ? f->conn : 0;
 }
 
 // Closed and let go by the platform, if it hasn't been.
@@ -2754,12 +2784,13 @@ static void plugconnstop(Plugin *p, PlugConn *n)
     }
 }
 
-static void plugconnclose(Plugin *p, PlugConn *n)
+static void plugconnclose(PlugSlot *s, PlugConn *n)
 {
-    plugconnstop(p, n);
+    plugconnstop(s->p, n);
     if (n->region) {
-        os_release(p->os, n->region);
+        os_release(s->p->os, n->region);
     }
+    s->inst->fds[n->fd] = 0;
     *n = {};
 }
 
@@ -2768,7 +2799,7 @@ static void plugconnsend(PlugSlot *s)
 {
     for (i32 i = 0; i < PLUG_CONNS; i++) {
         if (s->conns[i].id) {
-            plugconnclose(s->p, &s->conns[i]);
+            plugconnclose(s, &s->conns[i]);
         }
     }
 }
@@ -2790,6 +2821,33 @@ static void plugnetroom(Plugin *p, PlugConn *n)
         os_netroom(p->os, n->os, n->owed);
     }
     n->owed = 0;
+}
+
+// The first len bytes held have been read.
+static void plugnettake(Plugin *p, PlugConn *n, iz len)
+{
+    n->off  += len;
+    n->owed += len;
+    if (n->off == n->len) {
+        n->off = n->len = 0;
+    }
+    if (n->owed >= PLUG_NETOWED) {
+        plugnetroom(p, n);
+    }
+}
+
+static void plugnetsend(Plugin *p, PlugConn *n, Str s)
+{
+    n->sending = 1;
+    os_netsend(p->os, n->os, s);
+}
+
+// Whether reading or writing (POLL_*) would not wait: also as it fails, or
+// is at the end.
+static b32 plugnetready(PlugConn *n, i32 polls)
+{
+    return (polls&POLL_READ  && (n->len>n->off || n->ended || n->deaf)) ||
+           (polls&POLL_WRITE && (!n->sending || n->ended || n->cutoff || n->shut));
 }
 
 // A host as os_net takes one: a name, or an IP address, IPv6's without
@@ -2838,46 +2896,51 @@ static b32 plugnetrecord(Plugin *list, Arena scratch, u32 type, u64 id, Str data
     }
     Plugin   *p  = s->p;
     PlugWait *w  = &s->wait;
-    i32       op = w->kind==PW_NET && w->job==k+1 && !w->done ? w->op : (i32)PN_NONE;
+    b32       in = w->kind==PW_NET && !w->done;
+    i32       op = in && w->job==n->fd ? w->op : (i32)PN_NONE;
+    // What a wait gets as no more comes: what waits to go on finds it so
+    i32       no = op==PN_READ || op==PN_LINE || op==PN_DRAIN ? 0 : PLUG_EIO;
 
     if (type == NET_UP) {
         n->up  = 1;
         n->tls = n->wants;
         if (op==PN_OPEN || op==PN_TLS) {
-            plugwaitdone(s, op==PN_OPEN ? k+1 : 0);
+            plugwaitdone(s, op==PN_OPEN ? n->fd : 0);
         }
 
     } else if (type == NET_DATA) {
-        iz held = n->len - n->off;
-        if (n->wants && !n->tls) {
-            plugconnfail(p, n, "net_tls: ", " sent more before its TLS began, which could be "
-                                            "anyone's, so it is closed");
+        iz  held = n->len - n->off;
+        b32 slip = n->wants && !n->tls;
+        if (slip || data.len>PLUG_NETBUF-held) {
+            plugconnfail(p, n, slip ? Str("net_tls: ") : Str{},
+                         slip ? Str(" sent more before its TLS began, which could be anyone's, "
+                                    "so it is closed")
+                              : Str(" gave more than there was room for (a bug)"));
             if (op) {
-                plugwaitdone(s, PLUG_EIO);
+                plugwaitdone(s, slip ? PLUG_EIO : no);
             }
-            return 1;
-        } else if (data.len > PLUG_NETBUF-held) {
-            plugconnfail(p, n, "", " gave more than there was room for (a bug)");
-            if (op) {
-                plugwaitdone(s, op==PN_READ || op==PN_LINE ? 0 : PLUG_EIO);
+        } else if (n->deaf) {
+            n->owed += data.len;
+            plugnetroom(p, n);
+        } else {
+            if (data.len > PLUG_NETBUF-n->len) {
+                __builtin_memmove(n->buf, n->buf + n->off, (uz)held);
+                n->off = 0;
+                n->len = held;
             }
-            return 1;
-        }
-        if (data.len > PLUG_NETBUF-n->len) {
-            __builtin_memmove(n->buf, n->buf + n->off, (uz)held);
-            n->off = 0;
-            n->len = held;
-        }
-        copybytes(n->buf + n->len, data.data, data.len);
-        n->len += data.len;
-        held   += data.len;
-        // What was held has no newline, or it wouldn't wait for a line
-        if (op==PN_READ || (op==PN_LINE && (held>=w->want || find(data, "\n")>=0))) {
-            plugwaitdone(s, 0);
+            copybytes(n->buf + n->len, data.data, data.len);
+            n->len += data.len;
+            held   += data.len;
+            // What was held has no newline, or it wouldn't wait for a line
+            if (((op==PN_READ || op==PN_LINE) && held>=w->want) ||
+                (op==PN_LINE && find(data, "\n")>=0)) {
+                plugwaitdone(s, 0);
+            }
         }
 
     } else if (type == NET_SENT) {
-        if (op == PN_WRITE) {
+        n->sending = 0;
+        if (op==PN_WRITE || op==PN_DRAIN) {
             plugwaitdone(s, 0);
         }
 
@@ -2901,8 +2964,11 @@ static b32 plugnetrecord(Plugin *list, Arena scratch, u32 type, u64 id, Str data
                          why);
         }
         if (op) {
-            plugwaitdone(s, op==PN_READ || op==PN_LINE ? 0 : PLUG_EIO);
+            plugwaitdone(s, no);
         }
+    }
+    if (in && !w->done && w->op==PN_POLL && plugnetready(n, n->polls)) {
+        plugwaitdone(s, 0);
     }
     return 1;
 }
@@ -2921,7 +2987,8 @@ static int plugnetwait(PlugSlot *s, i32 op, i32 handle, i64 until = 0, i32 want 
 
 // net_open, net_tls or net_write called again, its wait over: its result.
 // An opening that failed or was cut off leaves nothing open, nor does a
-// TLS, and after a write that was, nobody knows how much of it is out.
+// TLS, and after a write that was, nobody knows how much of it is out. One
+// that was still waiting to begin left it as it is.
 static int plugnetended(swashm_Call *c)
 {
     PlugSlot *s = (PlugSlot *)c->user;
@@ -2929,12 +2996,39 @@ static int plugnetended(swashm_Call *c)
     PlugConn *n = plugconn(s, (i32)w->job);
     if (w->result<0 && n && w->op==PN_WRITE) {
         n->cutoff = 1;
-    } else if (w->result<0 && n) {
-        plugconnclose(s->p, n);
+    } else if (w->result<0 && n && w->op!=PN_DRAIN) {
+        plugconnclose(s, n);
     }
     c->slots[0] = (u32)w->result;
     *w = {};
     return SWASHM_OK;
+}
+
+// Whether an import called again waited for an earlier write alone, and now
+// goes on as if called for the first time.
+static b32 plugnetdrained(PlugSlot *s)
+{
+    PlugWait *w = &s->wait;
+    b32       r = w->kind==PW_NET && w->op==PN_DRAIN && w->result>=0;
+    if (r) {
+        *w = {};
+    }
+    return r;
+}
+
+// Whether the call waits, before it closes a connection, for a write that
+// has ended but isn't out, as closing would drop it. Not for long, nor where
+// it may not. Called again, it doesn't.
+static b32 plugnetlinger(PlugSlot *s, PlugConn *n)
+{
+    if (s->wait.kind) {
+        s->wait = {};
+        return 0;
+    } else if (!n->sending || n->cutoff || n->ended || plugnowait(s)) {
+        return 0;
+    }
+    plugnetwait(s, PN_DRAIN, n->fd, os_ticks(s->p->os) + PLUG_NETLINGER);
+    return 1;
 }
 
 static int plug_netopen(swashm_Call *c)
@@ -2981,6 +3075,9 @@ static int plug_netopen(swashm_Call *c)
     } else if (k == PLUG_CONNS) {
         err = PLUG_ELIMIT;
         why = ": an instance may have 8 open at once";
+    } else if (plugfdcount(s->inst) == PLUG_FILES) {
+        err = PLUG_ELIMIT;
+        why = ": an instance may have 64 files and connections open at once";
     } else if (s->phase==PH_SERVICE && s->requests==PLUG_SVREQS) {
         err = PLUG_ELIMIT;
         why = ": a call of its service may open 100, its HTTP requests among them";
@@ -3015,6 +3112,7 @@ static int plug_netopen(swashm_Call *c)
     n->plain  = !!(flags & PLUG_PLAIN);
     n->wants  = !!(flags & PLUG_TLS);
     n->id     = (u64)1<<62 | ++p->net->serial;
+    plugfdconn(s, n);
     pluglogf(p, PLOG_HOST, "net_open: connecting to ", n->show,
              n->wants ? Str(", with TLS") :
              n->plain ? Str(", never with TLS: secrets go there in the clear")
@@ -3033,19 +3131,20 @@ static int plug_netopen(swashm_Call *c)
         Arena a = s->work;
         Str   e = webredact(&a, os_lasterr(p->os, &a), p->conf.secretvalues);
         pluglogf(p, PLOG_HOST, "net_open: ", n->show, " failed: ", e);
-        plugconnclose(p, n);
+        plugconnclose(s, n);
         c->slots[0] = (u32)PLUG_EIO;
         return SWASHM_OK;
     }
     s->requests++;
-    return plugnetwait(s, PN_OPEN, k+1);
+    return plugnetwait(s, PN_OPEN, n->fd);
 }
 
 static int plug_nettls(swashm_Call *c)
 {
     PlugSlot *s = (PlugSlot *)c->user;
     Plugin   *p = s->p;
-    if (s->wait.kind) {
+    if (s->wait.kind && !plugnetdrained(s)) {
+        s->wait.op = PN_TLS;  // cut off before it began, it is closed too
         return plugnetended(c);
     } else if (swashm_charge(c, 256)) {
         return SWASHM_OUTOFFUEL;
@@ -3067,17 +3166,21 @@ static int plug_nettls(swashm_Call *c)
         err = PLUG_EIO;
         why = " sent more before TLS than the plugin read, which could be anyone's, so it "
               "is closed";
-    } else if (n->ended || n->cutoff) {
+    } else if (n->ended || n->cutoff || n->shut || n->deaf) {
         err = PLUG_EIO;
-        why = n->ended ? Str(" had ended") : Str(" had a write cut off, so it is closed");
+        why = n->ended  ? Str(" had ended") :
+              n->cutoff ? Str(" had a write cut off, so it is closed")
+                        : Str(" was shut down, so it is closed");
     }
     if (err) {
         if (why.len) {
             pluglogf(p, PLOG_HOST, "net_tls: ", n->show, why);
         }
-        plugconnclose(p, n);
+        plugconnclose(s, n);
         c->slots[0] = (u32)err;
         return SWASHM_OK;
+    } else if (n->sending) {
+        return plugnetwait(s, PN_DRAIN, n->fd);
     }
     plugnetroom(p, n);
     n->wants = 1;
@@ -3129,23 +3232,16 @@ static int plugnetread(swashm_Call *c, b32 line)
     }
     if (got) {
         copybytes(dst, n->buf + n->off, got);
-        n->off  += got;
-        n->owed += got;
-        if (n->off == n->len) {
-            n->off = n->len = 0;
-        }
-        if (n->owed >= PLUG_NETOWED) {
-            plugnetroom(s->p, n);
-        }
+        plugnettake(s->p, n, got);
         c->slots[0] = (u32)got;
         return SWASHM_OK;
-    } else if (n->ended || !ms) {
-        c->slots[0] = (u32)(n->ended ? n->err : (i32)PLUG_ETIMEOUT);
+    } else if (n->ended || n->deaf || !ms) {
+        c->slots[0] = (u32)(n->deaf ? 0 : n->ended ? n->err : (i32)PLUG_ETIMEOUT);
         return SWASHM_OK;
     }
     plugnetroom(s->p, n);  // all of it, as what it waits for may need it
     i64 until = ms<0 ? 0 : os_ticks(s->p->os) + (i64)ms*(PLUG_TICKS/1000);
-    return plugnetwait(s, line ? PN_LINE : PN_READ, PLUGARG(c, 0), until, (i32)most);
+    return plugnetwait(s, line ? PN_LINE : PN_READ, PLUGARG(c, 0), until, line ? (i32)most : 1);
 }
 
 static int plug_netread(swashm_Call *c) { return plugnetread(c, 0); }
@@ -3207,7 +3303,7 @@ static int plug_netwrite(swashm_Call *c)
 {
     PlugSlot *s = (PlugSlot *)c->user;
     Plugin   *p = s->p;
-    if (s->wait.kind) {
+    if (s->wait.kind && !plugnetdrained(s)) {
         return plugnetended(c);
     }
     i32 t   = 0;
@@ -3237,9 +3333,13 @@ static int plug_netwrite(swashm_Call *c)
         o.why = flags & PLUG_FILL
               ? Str(" has no TLS, so a secret is held back from it")
               : Str(" has no TLS, so what PROSPERO_BASE64 encodes is held back from it");
-    } else if (n->ended || n->cutoff) {
+    } else if (n->ended || n->cutoff || n->shut) {
         o.err = PLUG_EIO;
-        o.why = n->ended ? Str(" had ended") : Str(" had a write cut off, so it takes no more");
+        o.why = n->ended  ? Str(" had ended") :
+                n->cutoff ? Str(" had a write cut off, so it takes no more")
+                          : Str(" was shut down for writing, so it takes no more");
+    } else if (len && n->sending) {
+        return plugnetwait(s, PN_DRAIN, n->fd);
     } else {
         o = plugnetfill(&a, &p->conf, {src, len}, flags);
     }
@@ -3250,8 +3350,8 @@ static int plug_netwrite(swashm_Call *c)
         c->slots[0] = (u32)o.err;
         return SWASHM_OK;
     }
-    os_netsend(p->os, n->os, o.out);
-    return plugnetwait(s, PN_WRITE, PLUGARG(c, 0));
+    plugnetsend(p, n, o.out);
+    return plugnetwait(s, PN_WRITE, n->fd);
 }
 
 static int plug_netclose(swashm_Call *c)
@@ -3261,8 +3361,10 @@ static int plug_netclose(swashm_Call *c)
         return SWASHM_OUTOFFUEL;
     }
     PlugConn *n = plugconn(s, PLUGARG(c, 0));
-    if (n) {
-        plugconnclose(s->p, n);
+    if (n && plugnetlinger(s, n)) {
+        return SWASHM_YIELDED;
+    } else if (n) {
+        plugconnclose(s, n);
     }
     return SWASHM_OK;
 }
@@ -3827,12 +3929,14 @@ static void plugunpause(PlugSlot *s, i64 now)
 // log's, at info and warn. The clocks, random bytes and sleeping (in
 // poll_oneoff) work; the arguments and the environment are empty; and
 // proc_exit ends the call, as failed. Files are WASI's too, in the
-// folders fs_* reaches (see "WASI's files"). The rest give ENOSYS, or
-// EBADF for a descriptor that isn't open. A pointer outside memory traps,
-// as in Prospero's own imports.
+// folders fs_* reaches (see "WASI's files"), and so are net_open's
+// connections (see "WASI's connections"). The rest give ENOSYS, or EBADF
+// for a descriptor that isn't open. A pointer outside memory traps, as in
+// Prospero's own imports.
 
 enum : i32 {
     WASI_EACCES    = 2,
+    WASI_EAGAIN    = 6,
     WASI_EBADF     = 8,
     WASI_EBUSY     = 10,
     WASI_ECANCELED = 11,
@@ -3850,8 +3954,10 @@ enum : i32 {
     WASI_ENOSYS    = 52,
     WASI_ENOTDIR   = 54,
     WASI_ENOTEMPTY = 55,
+    WASI_ENOTSOCK  = 57,
     WASI_ENOTSUP   = 58,
     WASI_EOVERFLOW = 61,
+    WASI_EPIPE     = 64,
     WASI_ESPIPE    = 70,
     WASI_ETIMEDOUT = 73,
     WASI_ENOTCAPABLE = 76,
@@ -3863,6 +3969,7 @@ enum : i32 {
     WASI_CHARDEV   = 2,        // a descriptor's type, or a path's
     WASI_DIR       = 3,
     WASI_FILE      = 4,
+    WASI_STREAM    = 6,        // a connection
     WASI_LINK      = 7,
     WASI_CLOCK     = 0,        // a subscription's type, and its event's
     WASI_FDREAD    = 1,
@@ -3886,6 +3993,10 @@ enum : i32 {
     WASI_RSYNC     = 1 << 3,
     WASI_SYNC      = 1 << 4,
     WASI_FLAGS     = (1<<5) - 1,
+    WASI_PEEK      = 1 << 0,   // sock_recv's
+    WASI_WAITALL   = 1 << 1,
+    WASI_SHUTREAD  = 1 << 0,   // sock_shutdown's
+    WASI_SHUTWRITE = 1 << 1,
 };
 
 // A descriptor's rights: what each function needs, by WASI's bits.
@@ -3901,6 +4012,8 @@ enum : u64 {
                                     // open, readdir, readlink, path_filestat_get
     WASI_RIGHTSMAKE = 1<<9 | 1<<10 | 1<<16 | 1<<17 | 1<<25 | 1<<26,  // mkdir, create,
                                     // rename from and to, rmdir, unlink
+    WASI_RIGHTSCONN = WASI_RIGHTREAD | WASI_RIGHTWRITE | WASI_RIGHTPOLL | 1<<3 | 1<<21 |
+                      1<<28,        // set_flags, filestat_get, shutdown
 };
 
 static u32 plugget32(u8 *d)
@@ -4389,7 +4502,7 @@ static i32 plugfdnew(PlugInst *in, PlugFile *f)
     return -1;
 }
 
-// How many it has opened, of PLUG_FILES.
+// How many it has opened, of PLUG_FILES, with its connections.
 static i32 plugfdcount(PlugInst *in)
 {
     i32 n = 0;
@@ -4482,10 +4595,32 @@ static PlugFile *plugfd(PlugSlot *s, i32 fd)
     return fd>=0 && fd<PLUG_FDS ? in->fds[fd] : 0;
 }
 
+// Give a connection its number, there being fewer than PLUG_FILES open. The
+// folders come first, in a row, as a C library looks for them only once it
+// opens a file: past the room for them all while those in "/" may be to come.
+static void plugfdconn(PlugSlot *s, PlugConn *n)
+{
+    PlugInst *in = s->inst;
+    if (s->p->useswasi) {
+        plugfd(s, 0);
+    }
+    i32 fd = in->folders && !in->roots ? 3+PLUG_FOLDERS : 3;
+    for (; in->fds[fd]; fd++) {}
+    n->fd          = fd;
+    n->file.conn   = n;
+    n->file.fd     = -1;
+    n->file.rights = WASI_RIGHTSCONN;
+    in->fds[fd]    = &n->file;
+}
+
 // A number has nothing open any more, or the terminal again.
 static void plugfdclose(PlugSlot *s, i32 fd)
 {
     PlugFile *f = s->inst->fds[fd];
+    if (f->conn) {
+        plugconnclose(s, f->conn);
+        return;
+    }
     s->inst->fds[fd] = 0;
     plugfilefree(s->p->fs, f);
     plugfilesclose(s->p->fs);
@@ -4993,13 +5128,14 @@ static int wasi_filestat(swashm_Call *c)
     PlugFile *f = plugfd(s, fd);
     if (!f && !wasistdio(fd)) {
         return wasierr(c, WASI_EBADF);
-    } else if (swashm_charge(c, f ? 64 : 16)) {
+    } else if (swashm_charge(c, f && !f->conn ? 64 : 16)) {
         return SWASHM_OUTOFFUEL;
-    } else if (!f) {
+    } else if (!f || f->conn) {
         for (i32 i = 0; i < WASI_FILESTAT; i++) {
             out[i] = 0;
         }
-        out[16] = WASI_CHARDEV;
+        plugput64(out+8, f ? (i64)(f->conn->id<<2>>2) : 0);
+        out[16] = f ? WASI_STREAM : WASI_CHARDEV;
         c->slots[0] = 0;
         return SWASHM_OK;
     } else if (s->wait.kind) {
@@ -5063,7 +5199,7 @@ static int wasi_fdstat(swashm_Call *c)
         out[i] = 0;
     }
     if (f) {
-        out[0] = f->dir ? WASI_DIR : WASI_FILE;
+        out[0] = f->conn ? WASI_STREAM : f->dir ? WASI_DIR : WASI_FILE;
         out[2] = (u8)f->flags;
         plugput64(out+8, (i64)f->rights);
         plugput64(out+16, (i64)f->inherit);
@@ -5096,7 +5232,10 @@ static int wasi_fdclose(swashm_Call *c)
     PlugSlot *s  = (PlugSlot *)c->user;
     i32       fd = PLUGARG(c, 0);
     PlugFile *f  = plugfd(s, fd);
-    int       r  = wasierr(c, f || wasistdio(fd) ? 0 : WASI_EBADF);
+    if (f && f->conn && plugnetlinger(s, f->conn)) {
+        return SWASHM_YIELDED;
+    }
+    int r = wasierr(c, f || wasistdio(fd) ? 0 : WASI_EBADF);
     if (f && r==SWASHM_OK) {
         plugfdclose(s, fd);
     }
@@ -5114,13 +5253,19 @@ static int wasi_renumber(swashm_Call *c)
     PlugFile *old  = plugfd(s, to);
     i32       err  = (!f && !wasistdio(from)) || (!old && !wasistdio(to)) ? WASI_EBADF :
                      !f                                                  ? WASI_ENOTSUP : 0;
-    int       r    = wasierr(c, err);
+    if (!err && from!=to && old && old->conn && plugnetlinger(s, old->conn)) {
+        return SWASHM_YIELDED;
+    }
+    int r = wasierr(c, err);
     if (!err && from!=to && r==SWASHM_OK) {
         if (old) {
             plugfdclose(s, to);
         }
         s->inst->fds[to]   = f;
         s->inst->fds[from] = 0;
+        if (f->conn) {
+            f->conn->fd = to;
+        }
     }
     return r;
 }
@@ -5135,8 +5280,8 @@ static int wasi_fdseek(swashm_Call *c)
     i64       off = (i64)c->slots[1];
     i32       how = PLUGARG(c, 2);
     PlugFile *f   = plugfd(s, fd);
-    if (!f) {
-        return wasierr(c, wasistdio(fd) ? WASI_ESPIPE : WASI_EBADF);
+    if (!f || f->conn) {
+        return wasierr(c, f || wasistdio(fd) ? WASI_ESPIPE : WASI_EBADF);
     }
     u8 *out = plugmem(c, c->slots[3], 8, &t);
     if (!out) {
@@ -5174,8 +5319,9 @@ static int wasi_fdtell(swashm_Call *c)
     i32       t  = 0;
     i32       fd = PLUGARG(c, 0);
     PlugFile *f  = plugfd((PlugSlot *)c->user, fd);
-    if (!f || f->dir) {
-        return wasierr(c, !f && wasistdio(fd) ? WASI_ESPIPE : WASI_EBADF);
+    if (!f || f->conn || f->dir) {
+        b32 pipe = f ? f->conn!=0 : wasistdio(fd);
+        return wasierr(c, pipe ? WASI_ESPIPE : WASI_EBADF);
     }
     u8 *out = plugmem(c, c->slots[1], 8, &t);
     if (!out) {
@@ -5199,6 +5345,9 @@ static Str wasiahead(PlugSlot *s, PlugFile *f, i64 off, iz want)
     Str r = {f->ahead + at, f->aheadlen - (iz)at};
     return r.len>=want ? takehead(r, want) : f->aheadend ? r : Str{};
 }
+
+static int wasirecv(swashm_Call *c, PlugConn *n, WasiBufs b, u8 *got, i32 flags);
+static int wasisend(swashm_Call *c, PlugConn *n, WasiBufs b, u8 *put);
 
 // fd_read, and fd_pread, which has its offset, and leaves the file's alone.
 static int wasiread(swashm_Call *c, b32 at)
@@ -5225,6 +5374,8 @@ static int wasiread(swashm_Call *c, b32 at)
     WasiBufs b = wasibufs(c, c->slots[1], c->slots[2], &t);
     if (t) {
         return t;
+    } else if (f->conn) {
+        return at ? wasierr(c, WASI_ESPIPE) : wasirecv(c, f->conn, b, got, 0);
     }
     i64 off  = at ? (i64)c->slots[3] : f->pos;
     iz  want = (iz)(b.len<PLUG_FSMAX ? b.len : (i64)PLUG_FSMAX);
@@ -5314,6 +5465,8 @@ static int wasiwrite(swashm_Call *c, b32 at)
         return t;
     } else if (!f) {
         return wasiwritelog(c, fd, b, put);
+    } else if (f->conn) {
+        return at ? wasierr(c, WASI_ESPIPE) : wasisend(c, f->conn, b, put);
     }
     b32 append = !at && f->flags&WASI_APPEND;
     i64 off    = at ? (i64)c->slots[3] : f->pos;
@@ -5433,6 +5586,8 @@ static int wasi_fdsync(swashm_Call *c)
     PlugFile *f  = plugfd(s, fd);
     if (!f) {
         return wasinofile(c, fd);
+    } else if (f->conn) {
+        return wasierr(c, WASI_EINVAL);
     } else if (f->dir) {
         return wasierr(c, 0);  // there is nothing to wait for
     } else if (s->wait.kind) {
@@ -5458,6 +5613,8 @@ static int wasiresize(swashm_Call *c, b32 grow)
     u64       max = (u64)-1 >> 1;
     if (!f) {
         return wasinofile(c, fd);
+    } else if (f->conn) {
+        return wasierr(c, WASI_EINVAL);
     } else if (s->wait.kind) {
         return wasiover(c);
     } else if (f->dir || !(f->rights & WASI_RIGHTWRITE)) {
@@ -5483,57 +5640,255 @@ static int wasi_advise(swashm_Call *c)  // which nothing heeds
 {
     i32       fd = PLUGARG(c, 0);
     PlugFile *f  = plugfd((PlugSlot *)c->user, fd);
-    return !f ? wasinofile(c, fd) : wasierr(c, (u32)PLUGARG(c, 3)>5 ? WASI_EINVAL : 0);
+    return !f ? wasinofile(c, fd) :
+           wasierr(c, f->conn ? WASI_ESPIPE : (u32)PLUGARG(c, 3)>5 ? WASI_EINVAL : 0);
 }
 
-// When a subscription is ready, in os_ticks: a clock's time, or -1 for
-// at once, as a descriptor is, with its event's error.
-static i64 wasiready(PlugSlot *s, u8 *sub, i64 now, i32 *err)
+// WASI's connections
+//
+// Those of net_open, as descriptors: what net_line or net_read left is what
+// fd_read reads next, and the other way around. They wait as those do, and
+// a call cut off loses nothing by it, but for a write that waits to be out,
+// after which the connection takes no more. A write has no flags, so that
+// no secret goes out by it.
+//
+// Without waiting (WASI_NONBLOCK), a read of nothing and a write while an
+// earlier one isn't out give EAGAIN. Such a write takes PLUG_NETBUF bytes at
+// most, and has ended before they are out: closing waits for them
+// (plugnetlinger), and how that went is told by what is done next.
+
+// fd_read, and sock_recv with its flags: at most PLUG_NETBUF bytes, once
+// there are some, or with WASI_WAITALL so many.
+static int wasirecv(swashm_Call *c, PlugConn *n, WasiBufs b, u8 *got, i32 flags)
 {
-    Os *os = s->p->os;
-    u32 fd = plugget32(sub+16);  // or the clock
-    b32 is = sub[8]!=WASI_CLOCK && plugfd(s, (i32)fd);
+    PlugSlot *s    = (PlugSlot *)c->user;
+    PlugWait *w    = &s->wait;
+    iz        held = n->len - n->off;
+    iz        most = b.len<PLUG_NETBUF ? (iz)b.len : (iz)PLUG_NETBUF;
+    iz        want = !most || flags&WASI_WAITALL ? most : 1;
+    iz        len  = held<most ? held : most;
+    b32       over = n->ended || n->deaf;
+    if (swashm_charge(c, 16 + b.n + len/16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    i32 err = wasierrno(w->kind && w->result<0 ? w->result : plugnowait(s));
+    *w = {};
+    if (!err && held<want && !over) {
+        if (!(n->file.flags & WASI_NONBLOCK)) {
+            plugnetroom(s->p, n);  // all of it, as what it waits for may need it
+            return plugnetwait(s, PN_READ, n->fd, 0, (i32)want);
+        }
+        err = held ? 0 : WASI_EAGAIN;
+    } else if (!err && most && !held && !n->deaf) {
+        err = wasierrno(n->err);  // its end, or how it broke
+    }
+    if (!err) {
+        wasicopy(c, b, n->buf + n->off, len, 0);
+        if (!(flags & WASI_PEEK)) {
+            plugnettake(s->p, n, len);
+        }
+        plugput32(got, (u32)len);
+    }
+    c->slots[0] = (u32)err;
+    return SWASHM_OK;
+}
+
+// fd_write and sock_send: all of it, but past PLUG_NETWRITE, or PLUG_NETBUF
+// without waiting, it is short.
+static int wasisend(swashm_Call *c, PlugConn *n, WasiBufs b, u8 *put)
+{
+    PlugSlot *s     = (PlugSlot *)c->user;
+    PlugWait *w     = &s->wait;
+    b32       waits = !(n->file.flags & WASI_NONBLOCK);
+    i64       most  = waits ? PLUG_NETWRITE : PLUG_NETBUF;
+    iz        len   = (iz)(b.len<most ? b.len : most);
+    b32       again = w->kind && !plugnetdrained(s);
+    if (swashm_charge(c, 16 + (again ? 0 : b.n + len/16))) {
+        return SWASHM_OUTOFFUEL;
+    }
+    Arena a   = s->work;
+    i32   err = wasierrno(again ? w->result : plugnowait(s));
+    if (again) {
+        n->cutoff |= err && w->op==PN_WRITE;
+        *w = {};
+    } else if (!err && (n->ended || n->shut)) {
+        err = WASI_EPIPE;
+    } else if (!err && n->cutoff) {
+        err = WASI_EIO;
+    } else if (!err && len && n->sending) {
+        if (waits) {
+            return plugnetwait(s, PN_DRAIN, n->fd);
+        }
+        err = WASI_EAGAIN;
+    } else if (!err && !fits(&a, len)) {
+        err = WASI_ENOMEM;
+    } else if (!err && len) {
+        Str out = {allocbytes(&a, len), len};
+        wasicopy(c, b, out.data, len, 1);
+        plugnetsend(s->p, n, out);
+        if (waits) {
+            return plugnetwait(s, PN_WRITE, n->fd);
+        }
+    }
+    if (!err) {
+        plugput32(put, (u32)len);
+    }
+    c->slots[0] = (u32)err;
+    return SWASHM_OK;
+}
+
+// sock_*'s connection, or null with why it has none.
+static PlugConn *wasisock(swashm_Call *c, i32 *err)
+{
+    i32       fd = PLUGARG(c, 0);
+    PlugFile *f  = plugfd((PlugSlot *)c->user, fd);
+    *err = f || wasistdio(fd) ? WASI_ENOTSOCK : WASI_EBADF;
+    return f ? f->conn : 0;
+}
+
+static int wasi_sockrecv(swashm_Call *c)
+{
+    i32       t     = 0;
+    i32       err   = 0;
+    i32       flags = PLUGARG(c, 3);
+    PlugConn *n     = wasisock(c, &err);
+    if (!n) {
+        return wasierr(c, err);
+    }
+    u8      *got = plugmem(c, c->slots[4], 4, &t);
+    u8      *how = got ? plugmem(c, c->slots[5], 2, &t) : 0;
+    WasiBufs b   = how ? wasibufs(c, c->slots[1], c->slots[2], &t) : WasiBufs{};
+    if (t) {
+        return t;
+    } else if (flags & ~(WASI_PEEK|WASI_WAITALL)) {
+        return wasierr(c, WASI_EINVAL);
+    }
+    how[0] = how[1] = 0;  // none was cut short, as a stream has no messages
+    return wasirecv(c, n, b, got, flags);
+}
+
+static int wasi_socksend(swashm_Call *c)
+{
+    i32       t   = 0;
+    i32       err = 0;
+    PlugConn *n   = wasisock(c, &err);
+    if (!n) {
+        return wasierr(c, err);
+    }
+    u8      *put = plugmem(c, c->slots[4], 4, &t);
+    WasiBufs b   = put ? wasibufs(c, c->slots[1], c->slots[2], &t) : WasiBufs{};
+    return t             ? t :
+           PLUGARG(c, 3) ? wasierr(c, WASI_EINVAL)  // it has no flags
+                         : wasisend(c, n, b, put);
+}
+
+// For writing, the server reads its end once what was written is out. For
+// reading, what is held is dropped with what still comes, and reads are at
+// the end.
+static int wasi_sockshut(swashm_Call *c)
+{
+    PlugSlot *s   = (PlugSlot *)c->user;
+    i32       err = 0;
+    i32       how = PLUGARG(c, 1);
+    PlugConn *n   = wasisock(c, &err);
+    err = !n ? err : !how || how&~(WASI_SHUTREAD|WASI_SHUTWRITE) ? WASI_EINVAL : 0;
+    int r = wasierr(c, err);
+    if (err || r!=SWASHM_OK) {
+        return r;
+    }
+    if (how&WASI_SHUTWRITE && !n->shut) {
+        n->shut = 1;
+        if (n->os) {
+            os_netshut(s->p->os, n->os);
+        }
+    }
+    if (how & WASI_SHUTREAD) {
+        n->deaf = 1;
+        plugnettake(s->p, n, n->len - n->off);
+        plugnetroom(s->p, n);
+    }
+    return SWASHM_OK;
+}
+
+enum : i64 { WASI_NEVER = (i64)1 << 62 };  // a subscription's that only a record ends
+
+// When a subscription is ready, in os_ticks: a clock's time, from since on
+// if it is relative; -1 for at once, with its event's error, as a file is,
+// and a connection that is ready, or in a call that is cancelled, where what
+// is done with it next says so; else WASI_NEVER.
+static i64 wasiready(PlugSlot *s, u8 *sub, i64 since, i64 now, i32 *err)
+{
+    Os       *os = s->p->os;
+    u32       fd = plugget32(sub+16);  // or the clock
+    PlugFile *f  = sub[8]!=WASI_CLOCK ? plugfd(s, (i32)fd) : 0;
     *err = 0;
     switch (sub[8]) {
-    case WASI_FDREAD:  *err = is || fd==0 ? 0 : WASI_EBADF;           return -1;
-    case WASI_FDWRITE: *err = is || fd==1 || fd==2 ? 0 : WASI_EBADF;  return -1;
-    case WASI_CLOCK:   break;
-    default:           *err = WASI_EINVAL;                      return -1;
+    case WASI_FDREAD:
+    case WASI_FDWRITE:
+        if (f && f->conn && !s->cancel) {
+            i32 what = sub[8]==WASI_FDREAD ? POLL_READ : POLL_WRITE;
+            return plugnetready(f->conn, what) ? -1 : (i64)WASI_NEVER;
+        }
+        *err = f || (sub[8]==WASI_FDREAD ? !fd : fd==1 || fd==2) ? 0 : WASI_EBADF;
+        return -1;
+    case WASI_CLOCK:
+        break;
+    default:
+        *err = WASI_EINVAL;
+        return -1;
     }
     u64 ns    = plugget64(sub+24);
     i64 per   = 1000000000 / PLUG_TICKS;
     i64 ticks = (i64)(ns/(u64)per) + (ns%(u64)per != 0);
     b32 abs   = sub[40] & WASI_ABSTIME;
     if (fd == WASI_MONOTONIC) {
-        return abs ? ticks : now + ticks;
+        return abs ? ticks : since + ticks;
     } else if (fd == WASI_REALTIME) {
         i64 ms = (i64)(ns/1000000) - os_time(os);  // until then
-        return abs ? now + ms*(PLUG_TICKS/1000) : now + ticks;
+        return abs ? now + ms*(PLUG_TICKS/1000) : since + ticks;
     }
     *err = WASI_EINVAL;
     return -1;
 }
 
-// The clocks are waited for, as the sleep import waits, the soonest's
-// time; descriptors that are open are ready at once, others give EBADF
-// events.
-// The events are written as it begins: those ready at once, else those
-// due when its wait ends. A call cancelled has them at once, its wait
-// cut short, and one that may not wait gets ENOTSUP.
+// An event of a subscription that is ready. Of a connection it has the bytes
+// that can be read, or how many a write takes, and whether it ended.
+static void wasievent(PlugSlot *s, u8 *ev, u8 *sub, i32 err)
+{
+    for (i32 k = 0; k < WASI_EVSIZE; k++) {
+        ev[k] = 0;
+    }
+    copybytes(ev, sub, 8);  // its userdata
+    ev[8]  = (u8)err;
+    ev[9]  = (u8)(err >> 8);
+    ev[10] = sub[8];
+    if (err || sub[8]==WASI_CLOCK) {
+        return;
+    }
+    PlugFile *f    = plugfd(s, (i32)plugget32(sub+16));
+    PlugConn *n    = f ? f->conn : 0;
+    b32       read = sub[8] == WASI_FDREAD;
+    if (n) {
+        plugput64(ev+16, read ? n->len-n->off : n->sending ? 0 : (i64)PLUG_NETBUF);
+    }
+    ev[24] = (u8)((n ? n->ended : !f && read) ? WASI_HANGUP : 0);
+}
+
+// Connections are waited for, and clocks, as the sleep import waits, the
+// soonest's time; other descriptors that are open are ready at once, and
+// those that aren't give EBADF events. The events are those ready at once,
+// else those that are when the wait ends, at which it is called again. A
+// call cancelled has some at once, its wait cut short: the connections', or
+// else the soonest clock's. One that may not wait gets ENOTSUP.
 static int wasi_poll(swashm_Call *c)
 {
-    PlugSlot *s = (PlugSlot *)c->user;
-    PlugWait *w = &s->wait;
-    if (w->kind) {
-        *w = {};  // called again: its wait is over, its events written
-        c->slots[0] = 0;
-        return SWASHM_OK;
-    }
-    i32 t   = 0;
-    u8 *nev = plugmem(c, c->slots[3], 4, &t);
-    u8 *in  = nev ? plugguestn(c, c->slots[0], c->slots[2], WASI_SUBSIZE, &t) : 0;
-    u8 *out = in ? plugguestn(c, c->slots[1], c->slots[2], WASI_EVSIZE, &t) : 0;
-    i32 n   = PLUGARG(c, 2);
+    PlugSlot *s   = (PlugSlot *)c->user;
+    PlugWait *w   = &s->wait;
+    i32       t   = 0;
+    u8       *nev = plugmem(c, c->slots[3], 4, &t);
+    u8       *in  = nev ? plugguestn(c, c->slots[0], c->slots[2], WASI_SUBSIZE, &t) : 0;
+    u8       *out = in ? plugguestn(c, c->slots[1], c->slots[2], WASI_EVSIZE, &t) : 0;
+    i32       n   = PLUGARG(c, 2);
     if (t || !nev) {
         return t;
     } else if (!n) {
@@ -5542,48 +5897,54 @@ static int wasi_poll(swashm_Call *c)
         return SWASHM_OUTOFFUEL;
     }
 
-    Os *os   = s->p->os;
-    i64 now  = os_ticks(os);
-    i64 soon = -1;
+    b32 again = !!w->kind;
+    i64 now   = os_ticks(s->p->os);
+    i64 since = again ? w->since : now;
+    i64 soon  = WASI_NEVER;
+    *w = {};
     for (i32 i = 0; i < n; i++) {
         i32 err = 0;
-        i64 at  = wasiready(s, in + i*WASI_SUBSIZE, now, &err);
-        at   = at<now ? now : at;
-        soon = soon<0 || at<soon ? at : soon;
+        i64 at  = wasiready(s, in + i*WASI_SUBSIZE, since, now, &err);
+        soon = at<soon ? at : soon;
     }
-    i32 nowait = soon>now ? plugnowait(s) : 0;
+    soon = soon<now ? now : soon;
+
+    i32 nowait = soon>now && !again ? plugnowait(s) : 0;
     if (nowait == PLUG_EBADCALL) {
         c->slots[0] = WASI_ENOTSUP;
         return SWASHM_OK;
+    } else if (soon>now && !again && !nowait) {
+        i32 conns = 0;
+        for (i32 i = 0; i < PLUG_CONNS; i++) {
+            s->conns[i].polls = 0;
+        }
+        for (i32 i = 0; i < n; i++) {
+            u8       *sub = in + i*WASI_SUBSIZE;
+            PlugConn *k   = sub[8]!=WASI_CLOCK ? plugconn(s, (i32)plugget32(sub+16)) : 0;
+            if (k) {
+                k->polls |= sub[8]==WASI_FDREAD ? POLL_READ : POLL_WRITE;
+                conns++;
+            }
+        }
+        w->kind  = conns ? PW_NET : PW_SLEEP;
+        w->op    = conns ? PN_POLL : PN_NONE;
+        w->until = soon==WASI_NEVER ? 0 : soon;
+        w->since = now;
+        return SWASHM_YIELDED;
     }
 
     i32 count = 0;
     for (i32 i = 0; i < n; i++) {
         u8 *sub = in + i*WASI_SUBSIZE;
         i32 err = 0;
-        i64 at  = wasiready(s, sub, now, &err);
-        if (at <= soon) {
-            u8 *ev = out + count*WASI_EVSIZE;
+        if (wasiready(s, sub, since, now, &err) <= soon) {
+            wasievent(s, out + count*WASI_EVSIZE, sub, err);
             count++;
-            for (i32 k = 0; k < WASI_EVSIZE; k++) {
-                ev[k] = 0;
-            }
-            copybytes(ev, sub, 8);  // its userdata
-            ev[8]  = (u8)err;
-            ev[9]  = (u8)(err >> 8);
-            ev[10] = sub[8];
-            ev[24] = (u8)(sub[8]==WASI_FDREAD && !err && !plugfd(s, (i32)plugget32(sub+16))
-                           ? WASI_HANGUP : 0);
         }
     }
     plugput32(nev, (u32)count);
     c->slots[0] = 0;
-    if (soon<=now || nowait) {
-        return SWASHM_OK;
-    }
-    w->kind  = PW_SLEEP;
-    w->until = soon;
-    return SWASHM_YIELDED;
+    return SWASHM_OK;
 }
 
 // The call fails, the instance with it, as a program that exited.
@@ -5704,9 +6065,9 @@ static PlugAbi plugwasi[] = {
     {"random_get",              {PI,PI},                      2, PI, wasi_random},
     {"sched_yield",             {},                           0, PI, wasi_none},
     {"sock_accept",             {PI,PI,PI},                   3, PI, wasi_nosys},
-    {"sock_recv",               {PI,PI,PI,PI,PI,PI},          6, PI, wasi_nosys},
-    {"sock_send",               {PI,PI,PI,PI,PI},             5, PI, wasi_nosys},
-    {"sock_shutdown",           {PI,PI},                      2, PI, wasi_nosys},
+    {"sock_recv",               {PI,PI,PI,PI,PI,PI},          6, PI, wasi_sockrecv},
+    {"sock_send",               {PI,PI,PI,PI,PI},             5, PI, wasi_socksend},
+    {"sock_shutdown",           {PI,PI},                      2, PI, wasi_sockshut},
 };
 
 // Emscripten's, from env, which its libc leaves for JavaScript where
@@ -7101,7 +7462,7 @@ static void plughalt(PlugSlot *s, i32 kind, i32 call = DBG_INNER)
 }
 
 // The stop is over. The time it took is none of the HTTP requests' of
-// the calls it held, nor of their reads' of connections, but of one paused
+// the calls it held, nor of their waits for connections, but of one paused
 // as the user is asked, which all of it is (plugunpause).
 static void plugunhalt(Plugin *p, i64 now)
 {
@@ -7122,6 +7483,7 @@ static void plugunhalt(Plugin *p, i64 now)
                 t->deadline = t->id && t->deadline ? t->deadline + d : t->deadline;
             }
             s->wait.until += s->wait.kind==PW_NET && s->wait.until ? d : 0;
+            s->wait.since += s->wait.kind==PW_NET ? d : 0;
         }
     }
 }

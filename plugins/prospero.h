@@ -317,8 +317,8 @@
 // newline (or at the call's end), 1 KiB at most. clock_time_get gives
 // the realtime clock (to the millisecond) and the monotonic one (to the
 // microsecond), not the CPU clocks; random_get works; poll_oneoff waits
-// for clocks, as sleep does, and gives open descriptors ready at once;
-// arguments and the environment are empty; proc_exit fails the call, as
+// for clocks, as sleep does, and for connections, and gives other open
+// descriptors ready at once; arguments and the environment are empty; proc_exit fails the call, as
 // a trap does ("it exited, with code N"). The rest return ENOSYS, or
 // EBADF for a descriptor that isn't open. Prospero runs no _start: a WASI
 // command (one built as a program, not a reactor) loads, with a log line
@@ -343,6 +343,26 @@
 // folders opened, until the instance ends. A call cancelled gets ECANCELED,
 // and a file whose operation was given up meanwhile gives EBUSY until that
 // is over. Links can't be made, nor times set (ENOTSUP).
+//
+// WASI's connections. A handle of prospero_net_open's is a descriptor too, a
+// stream socket's, which a language's own library reads and writes: in C
+// read, write, recv, send, poll, select, shutdown, close, and fdopen for
+// fgets and fprintf; Rust's TcpStream::from_raw_fd; Go's net.FileConn. Both
+// ways may be mixed: what one leaves to be read, the other reads next. But
+// libraries read ahead, so begin TLS (prospero_net_tls) before the first
+// fdopen or the like. A write goes out as it is, no {{NAME}} filled in: a
+// login is prospero_net_write's.
+//
+// It waits as prospero_net_* do, until the call's limit, which gives
+// ECANCELED and loses nothing that came; and where a call may not wait, what
+// would returns ENOTSUP. With O_NONBLOCK, it is EAGAIN instead, and a write
+// takes 64 KiB at most and returns before that is sent, the next one EAGAIN
+// until it is; a close then waits up to 5 seconds for it. poll_oneoff waits
+// for any of several, and a clock, and tells how much there is to read, and
+// a hangup. A read at its end returns 0, and one after it broke EIO; a write
+// after its end, or after shutdown, EPIPE. No connection is accepted
+// (ENOSYS), and WASI has no call for a socket's options or its addresses.
+// Connections and files are 64 together.
 //
 // Emscripten. A module built with emcc -sSTANDALONE_WASM loads too.
 // Its libc imports from "env" the syscalls WASI lacks, __syscall_NAME
@@ -697,7 +717,8 @@ enum {
 // error, which leaves nothing open: PROSPERO_EIO when the network, TLS or
 // the certificate fails (the plugin's log says why), PROSPERO_ELIMIT past
 // 8, PROSPERO_EINVAL for a bad host, port or flags. In prospero_service it
-// counts as one of the call's 100 requests.
+// counts as one of the call's 100 requests. The handle is a descriptor of
+// WASI's as well (see WASI's connections).
 PROSPERO_IMPORT_(net_open)
 int prospero_net_open(char *host, int hostlen, int port, int flags);
 

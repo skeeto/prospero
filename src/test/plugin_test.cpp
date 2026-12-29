@@ -1954,7 +1954,7 @@ static Str ptnetlater(PtNet *r, i64 ms)
     return ptnetrun(r);
 }
 
-// A tool's worker with connection 1 open, as flags say.
+// A tool's worker with a connection open, 3, as flags say.
 static PtNet *ptnetopen(Arena *a, i32 flags)
 {
     PtNet *r = ptnet(a);
@@ -2000,14 +2000,14 @@ static void testplugnettls(Test *t)
         Net   *n = r->os->net;
         Str    d = cases[i].name;
         b32  out = cases[i].fill == "write 0";
-        Str  got = ptnetdo(r, "write 1 1 PASS {{password}}\\r\\n");
+        Str  got = ptnetdo(r, "write 3 1 PASS {{password}}\\r\\n");
         expect(t, concat(a, d, ".fill"), out ? ptnetpost(r, NET_SENT) : got, cases[i].fill);
         expect(t, concat(a, d, ".fill.sent"), n->sent,
                out ? Str("PASS " PTSECRET "\r\n") : Str{});
-        got = ptnetdo(r, "write 1 2 token");
+        got = ptnetdo(r, "write 3 2 token");
         expect(t, concat(a, d, ".b64"), out ? ptnetpost(r, NET_SENT) : got, cases[i].b64);
         expect(t, concat(a, d, ".b64.sent"), n->sent, out ? Str("dG9rZW4=") : Str{});
-        got = ptnetdo(r, "write 1 3 \\0me\\0{{password}}");
+        got = ptnetdo(r, "write 3 3 \\0me\\0{{password}}");
         expect(t, concat(a, d, ".both"), out ? ptnetpost(r, NET_SENT) : got, cases[i].fill);
         expect(t, concat(a, d, ".both.sent"), n->sent,
                out ? base64(a, Str("\0me\0" PTSECRET)) : Str{});
@@ -2018,20 +2018,20 @@ static void testplugnettls(Test *t)
                "no TLS, so what PROSPERO_BASE64 encodes is held back from it"),
                out ? Str("0") : Str("1"));
         // What names a secret, but not to have it put in, goes as it is
-        ptnetdo(r, "write 1 0 {{password}}");
+        ptnetdo(r, "write 3 0 {{password}}");
         expect(t, concat(a, d, ".asis"), ptnetpost(r, NET_SENT), "write 0");
         expect(t, concat(a, d, ".asis.sent"), n->sent, "{{password}}");
 
-        got = ptnetdo(r, "tls 1");
+        got = ptnetdo(r, "tls 3");
         expect(t, concat(a, d, ".tls"), out ? got : ptnetpost(r, NET_UP), cases[i].tls);
         expect(t, concat(a, d, ".begun"), istr(a, n->begun), out ? Str("0") : Str("1"));
         expect(t, concat(a, d, ".closed"), concat(a, istr(a, n->closes), ptnetconns(r)),
                out ? Str("10") : Str("01"));
         if (!out) {
-            ptnetdo(r, "write 1 3 \\0me\\0{{password}}");
+            ptnetdo(r, "write 3 3 \\0me\\0{{password}}");
             expect(t, "none.later", ptnetpost(r, NET_SENT), "write 0");
             expect(t, "none.later.sent", n->sent, base64(a, Str("\0me\0" PTSECRET)));
-            expect(t, "none.twice", ptnetdo(r, "tls 1;read 1 9 0"), "tls -6\nread -2");
+            expect(t, "none.twice", ptnetdo(r, "tls 3;read 3 9 0"), "tls -6\nread -2");
             expect(t, "none.twice.said", ptnetlogged(r, "has TLS already"), "1");
         }
         expect(t, concat(a, d, ".leak"), ptnetlogged(r, PTSECRET), "0");
@@ -2052,7 +2052,7 @@ static void testplugnettls(Test *t)
         Arena  b = perm;
         Arena *a = &b;
         PtNet *r = ptnetopen(a, 0);
-        ptnetdo(r, "line 1 100 -1;tls 1;close 1");
+        ptnetdo(r, "line 3 100 -1;tls 3;close 3");
         expect(t, "slip.with", ptnetpost(r, NET_DATA, "a1 OK\r\nx"),
                "line 7: a1 OK\\r\\n\ntls -8\nclose 0");
         expect(t, "slip.with.ends", concat(a, istr(a, r->os->net->begun),
@@ -2061,45 +2061,45 @@ static void testplugnettls(Test *t)
                "before TLS than the plugin read, which could be anyone's, so it is closed"), "1");
 
         // Bytes that come between the call and its TLS
-        ptnetdo(r, "open mail.test.example 143 0;line 1 100 -1;tls 1");
+        ptnetdo(r, "open mail.test.example 143 0;line 3 100 -1;tls 3");
         ptnetpost(r, NET_UP);
         ptnetpost(r, NET_DATA, "a1 OK\r\n");
         expect(t, "slip.after.begun", istr(a, r->os->net->begun), "1");
         expect(t, "slip.after", ptnetpost(r, NET_DATA, "x"),
-               "open 1\nline 7: a1 OK\\r\\n\ntls -8");
+               "open 3\nline 7: a1 OK\\r\\n\ntls -8");
         expect(t, "slip.after.ends", concat(a, istr(a, r->os->net->closes), ptnetconns(r)), "10");
         expect(t, "slip.after.said", ptnetlogged(r, "net_tls: mail.test.example:143 sent more "
                "before its TLS began"), "1");
         ptnetpost(r, NET_UP);  // the thread's, posted meanwhile
-        expect(t, "slip.after.gone", ptnetdo(r, "write 1 1 {{password}}"), "write -2");
+        expect(t, "slip.after.gone", ptnetdo(r, "write 3 1 {{password}}"), "write -2");
 
         // The same where nobody waits for it any more, cut off: a login of
         // the next call must not go out
-        ptnetdo(r, "open mail.test.example 143 0;tls 1");
+        ptnetdo(r, "open mail.test.example 143 0;tls 3");
         ptnetpost(r, NET_UP);
         plugforget(r->p, "s1", r->serial);
         ptnetpost(r, NET_UP);
         expect(t, "tls.cut", concat(a, istr(a, r->os->net->closes), ptnetconns(r)), "10");
 
         // It fails: closed, and the log says why, with no secret in it
-        ptnetdo(r, "open mail.test.example 143 0;tls 1;read 1 1 0");
+        ptnetdo(r, "open mail.test.example 143 0;tls 3;read 3 1 0");
         ptnetpost(r, NET_UP);
         expect(t, "tls.fails", ptnetend(r, HTTP_ETRUST, "the certificate is for " PTSECRET),
-               "open 1\ntls -8\nread -2");
+               "open 3\ntls -8\nread -2");
         expect(t, "tls.fails.said", ptnetlogged(r, "net_tls: mail.test.example:143 failed: the "
                "certificate is for [secret]"), "1");
         expect(t, "tls.fails.ends", concat(a, istr(a, r->os->net->closes), ptnetconns(r)), "10");
-        ptnetdo(r, "open mail.test.example 143 0;tls 1");
+        ptnetdo(r, "open mail.test.example 143 0;tls 3");
         ptnetpost(r, NET_UP);
-        expect(t, "tls.ended", ptnetend(r, HTTP_OK), "open 1\ntls -8");
+        expect(t, "tls.ended", ptnetend(r, HTTP_OK), "open 3\ntls -8");
         expect(t, "tls.ended.said", ptnetlogged(r, "failed: the server ended it"), "1");
 
         // One whose write was cut off can't begin it, as that may go on
-        ptnetdo(r, "open mail.test.example 143 0;write 1 0 STARTTLS");
+        ptnetdo(r, "open mail.test.example 143 0;write 3 0 STARTTLS");
         ptnetpost(r, NET_UP);
         plugforget(r->p, "s1", r->serial);
         ptnetrun(r);
-        expect(t, "tls.cutoff", ptnetdo(r, "tls 1"), "tls -8");
+        expect(t, "tls.cutoff", ptnetdo(r, "tls 3"), "tls -8");
         expect(t, "tls.cutoff.begun", istr(a, r->os->net->begun), "0");
         plugfree(r->p);
     }
@@ -2109,24 +2109,24 @@ static void testplugnettls(Test *t)
         Arena  b = perm;
         Arena *a = &b;
         PtNet *r = ptnetopen(a, PLUG_TLS);
-        expect(t, "fill.unset", ptnetdo(r, "write 1 1 {{password}}{{unset}}"), "write -4");
+        expect(t, "fill.unset", ptnetdo(r, "write 3 1 {{password}}{{unset}}"), "write -4");
         expect(t, "fill.unset.said", ptnetlogged(r, "isn't sent {{unset}}, a secret that isn't "
                                                     "set"), "1");
-        expect(t, "fill.unknown", ptnetdo(r, "write 1 1 {{other}}"), "write -6");
+        expect(t, "fill.unknown", ptnetdo(r, "write 3 1 {{other}}"), "write -6");
         expect(t, "fill.unknown.said", ptnetlogged(r, "isn't sent {{other}}, which isn't one of "
                                                       "the plugin's secrets"), "1");
-        expect(t, "fill.open", ptnetdo(r, "write 1 1 {{password"), "write -6");
-        expect(t, "fill.flags", ptnetdo(r, "write 1 4 x"), "write -6");
+        expect(t, "fill.open", ptnetdo(r, "write 3 1 {{password"), "write -6");
+        expect(t, "fill.flags", ptnetdo(r, "write 3 4 x"), "write -6");
         expect(t, "fill.none", istr(a, r->os->net->sends), "0");
-        ptnetdo(r, "write 1 1 {{password}}, {{password}}");
+        ptnetdo(r, "write 3 1 {{password}}, {{password}}");
         expect(t, "fill.twice", r->os->net->sent, PTSECRET ", " PTSECRET);
         ptnetpost(r, NET_SENT);
         // A large one, whose work is given back as it waits
-        ptnetdo(r, "big 1 900001 3");
+        ptnetdo(r, "big 3 900001 3");
         expect(t, "fill.large", istr(a, r->os->net->sent.len), "1200004");
         ptnetpost(r, NET_SENT);
         // One that a server repeats comes to the plugin, but not to the log
-        ptnetdo(r, "line 1 100 -1");
+        ptnetdo(r, "line 3 100 -1");
         expect(t, "fill.echo", ptnetpost(r, NET_DATA, PTSECRET " BAD\n"),
                "line 20: " PTSECRET " BAD\\n");
         ptnetend(r, HTTP_EIO, "broken by " PTSECRET);
@@ -2166,10 +2166,10 @@ static void testplugnet(Test *t)
         expect(t, "net.asked", finish(&s), "mail.test.example 993 1 15000 65536 1 7 1");
         expect(t, "net.said", ptnetlogged(r, "net_open: connecting to mail.test.example:993, "
                                              "with TLS"), "1");
-        expect(t, "net.opened", ptnetpost(r, NET_UP), "open 1");
+        expect(t, "net.opened", ptnetpost(r, NET_UP), "open 3");
         expect(t, "net.stays", concat(a, istr(a, n->closes), ptnetconns(r)), "01");
         ptnetdo(r, "open ::1 143 2");
-        expect(t, "net.second", ptnetpost(r, NET_UP), "open 2");
+        expect(t, "net.second", ptnetpost(r, NET_UP), "open 4");
         expect(t, "net.v6", ptnetlogged(r, "net_open: connecting to [::1]:143, never with TLS: "
                                            "secrets go there in the clear"), "1");
         expect(t, "net.serial", istr(a, r->net.serial), "8");
@@ -2178,7 +2178,7 @@ static void testplugnet(Test *t)
         expect(t, "net.other", istr(a, plugnetrecord(r->p, r->x, NET_DATA, 99, "x")), "0");
 
         // Its handles are free again once closed, by either side's doing
-        expect(t, "net.close", ptnetdo(r, "close 1;close 1;close 0;close 9;close -1;read 1 9 0"),
+        expect(t, "net.close", ptnetdo(r, "close 3;close 3;close 0;close 9;close -1;read 3 9 0"),
                "close 0\nclose 0\nclose 0\nclose 0\nclose 0\nread -2");
         expect(t, "net.close.once", istr(a, n->closes), "1");
         ptnetdo(r, "open mail.test.example 143 0");
@@ -2230,7 +2230,7 @@ static void testplugnet(Test *t)
         for (iz i = 0; i < countof(good); i++) {
             ptnetdo(r, concat(a, "open ", good[i]));
             expect(t, concat(a, "takes: ", good[i]), ptnetpost(r, NET_UP),
-                   concat(a, "open ", istr(a, i+1)));
+                   concat(a, "open ", istr(a, i+3)));
         }
 
         // 8 at most
@@ -2240,12 +2240,12 @@ static void testplugnet(Test *t)
         }
         expect(t, "refuse.eight", ptnetdo(r, "open mail.test 143 0"), "open -7");
         expect(t, "refuse.eight.said", ptnetlogged(r, "an instance may have 8 open"), "1");
-        ptnetdo(r, "close 3;open mail.test 143 0");
-        expect(t, "refuse.eight.free", ptnetpost(r, NET_UP), "close 0\nopen 3");
+        ptnetdo(r, "close 5;open mail.test 143 0");
+        expect(t, "refuse.eight.free", ptnetpost(r, NET_UP), "close 0\nopen 5");
 
         // Without a network
         PlugNet none = {};
-        ptnetdo(r, "close 1");
+        ptnetdo(r, "close 3");
         r->p->net = &none;
         plugsubmit(r->p, PJ_TOOL, pttoolin(a, "tn_do", "{\"text\":\"open mail.test 143 0\"}"),
                    0, "s1", ++r->serial);
@@ -2276,33 +2276,33 @@ static void testplugnet(Test *t)
         Arena  b = perm;
         Arena *a = &b;
         PtNet *r = ptnetopen(a, 0);
-        expect(t, "read.none", ptnetdo(r, "read 1 100 0;line 1 100 0"), "read -9\nline -9");
-        ptnetdo(r, "read 1 100 -1");
+        expect(t, "read.none", ptnetdo(r, "read 3 100 0;line 3 100 0"), "read -9\nline -9");
+        ptnetdo(r, "read 3 100 -1");
         expect(t, "read.some", ptnetpost(r, NET_DATA, "hello"), "read 5: hello");
-        ptnetdo(r, "read 1 100 500");
+        ptnetdo(r, "read 3 100 500");
         expect(t, "read.due", istr(a, plugdue(r->p) - r->os->now), "500000");
         expect(t, "read.early", ptnetlater(r, 499), "(waits for connection)");
         expect(t, "read.late", ptnetlater(r, 1), "read -9");
-        ptnetdo(r, "line 1 100 500");
+        ptnetdo(r, "line 3 100 500");
         expect(t, "line.part", ptnetpost(r, NET_DATA, "a lin"), "(waits for connection)");
         expect(t, "line.late", ptnetlater(r, 500), "line -9");
-        ptnetdo(r, "line 1 100 500");  // whose limit isn't moved by a part of one
+        ptnetdo(r, "line 3 100 500");  // whose limit isn't moved by a part of one
         ptnetlater(r, 300);
         expect(t, "line.more", ptnetpost(r, NET_DATA, "e"), "(waits for connection)");
         expect(t, "line.more.late", ptnetlater(r, 200), "line -9");
-        ptnetdo(r, "line 1 100 -1;line 1 100 0;read 1 3 0;read 1 100 0");
+        ptnetdo(r, "line 3 100 -1;line 3 100 0;read 3 3 0;read 3 100 0");
         expect(t, "line.whole", ptnetpost(r, NET_DATA, "\r\nand more"),
                "line 8: a line\\r\\n\nline -9\nread 3: and\nread 5:  more");
-        expect(t, "line.none", ptnetdo(r, "line 1 100 0"), "line -9");
+        expect(t, "line.none", ptnetdo(r, "line 3 100 0"), "line -9");
         // One longer than cap comes in pieces, also as it comes
-        ptnetdo(r, "line 1 4 -1;line 1 4 -1;line 1 4 -1");
+        ptnetdo(r, "line 3 4 -1;line 3 4 -1;line 3 4 -1");
         ptnetpost(r, NET_DATA, "abc");
         ptnetpost(r, NET_DATA, "def");
         expect(t, "line.pieces", ptnetpost(r, NET_DATA, "\nx\ny"),
                "line 4: abcd\nline 3: ef\\n\nline 2: x\\n");
-        expect(t, "line.exact", ptnetdo(r, "read 1 1 0;read 1 0 0;line 1 0 -1;read 2 1 0"),
+        expect(t, "line.exact", ptnetdo(r, "read 3 1 0;read 3 0 0;line 3 0 -1;read 4 1 0"),
                "read 1: y\nread -6\nline -6\nread -2");
-        ptnetdo(r, "line 1 4 -1;read 1 1 0");
+        ptnetdo(r, "line 3 4 -1;read 3 1 0");
         expect(t, "line.fits", ptnetpost(r, NET_DATA, "abc\n"), "line 4: abc\\n\nread -9");
 
         // Its end: what is held first, a line's without its newline, then 0
@@ -2311,26 +2311,26 @@ static void testplugnet(Test *t)
         ptnetend(r, HTTP_OK);
         expect(t, "end.closes", concat(a, istr(a, r->os->net->closes), ptnetconns(r)), "11");
         ptnetpost(r, NET_DATA, "late");  // what comes after the end is none of it
-        expect(t, "end.read", ptnetdo(r, "line 1 100 -1;line 1 100 -1;line 1 100 -1;"
-                                         "read 1 100 -1;write 1 0 x"),
+        expect(t, "end.read", ptnetdo(r, "line 3 100 -1;line 3 100 -1;line 3 100 -1;"
+                                         "read 3 100 -1;write 3 0 x"),
                "line 4: one\\n\nline 3: two\nline 0\nread 0\nwrite -8");
         expect(t, "end.quiet", ptnetlogged(r, "broke"), "0");
         expect(t, "end.write.said", ptnetlogged(r, "net_write: mail.test.example:143 had ended"),
                "1");
-        expect(t, "end.tls", ptnetdo(r, "tls 1"), "tls -8");
+        expect(t, "end.tls", ptnetdo(r, "tls 3"), "tls -8");
         expect(t, "end.tls.said", ptnetlogged(r, "net_tls: mail.test.example:143 had ended"),
                "1");
-        ptnetdo(r, "close 1;open mail.test 143 1;read 1 100 -1;read 1 100 -1;read 1 9 0");
+        ptnetdo(r, "close 3;open mail.test 143 1;read 3 100 -1;read 3 100 -1;read 3 9 0");
         ptnetpost(r, NET_UP);
         ptnetpost(r, NET_DATA, "cut sho");
         expect(t, "end.broke", ptnetend(r, HTTP_EIO, "reset"),
-               "close 0\nopen 1\nread 7: cut sho\nread -8\nread -8");
+               "close 0\nopen 3\nread 7: cut sho\nread -8\nread -8");
         expect(t, "end.broke.said", ptnetlogged(r, "mail.test:143 broke: reset"), "1");
         // One that ends as a line waits gives what came of it
-        ptnetdo(r, "close 1;open mail.test 143 1;line 1 100 -1;line 1 100 -1");
+        ptnetdo(r, "close 3;open mail.test 143 1;line 3 100 -1;line 3 100 -1");
         ptnetpost(r, NET_UP);
         ptnetpost(r, NET_DATA, "half");
-        expect(t, "end.line", ptnetend(r, HTTP_OK), "close 0\nopen 1\nline 4: half\nline 0");
+        expect(t, "end.line", ptnetend(r, HTTP_OK), "close 0\nopen 3\nline 4: half\nline 0");
         plugfree(r->p);
     }
 
@@ -2339,15 +2339,15 @@ static void testplugnet(Test *t)
         Arena  b = perm;
         Arena *a = &b;
         PtNet *r = ptnetopen(a, 0);
-        ptnetdo(r, "write 1 0 a\\0b\\r\\n;read 1 100 0");
+        ptnetdo(r, "write 3 0 a\\0b\\r\\n;read 3 100 0");
         expect(t, "write.sent", r->os->net->sent, Str("a\0b\r\n"));
         expect(t, "write.waits", ptnetpost(r, NET_DATA, "x"), "(waits for connection)");
         expect(t, "write.done", ptnetpost(r, NET_SENT), "write 0\nread 1: x");
-        expect(t, "write.empty", ptnetdo(r, "big 1 0 0"), "big 0");
+        expect(t, "write.empty", ptnetdo(r, "big 3 0 0"), "big 0");
         expect(t, "write.empty.none", istr(a, r->os->net->sends), "1");
-        expect(t, "write.toobig", ptnetdo(r, "big 1 16777217 0"), "big -7");
-        expect(t, "write.nohandle", ptnetdo(r, "write 2 0 x;tls 2"), "write -2\ntls -2");
-        ptnetdo(r, "write 1 0 x;write 1 0 y");
+        expect(t, "write.toobig", ptnetdo(r, "big 3 16777217 0"), "big -7");
+        expect(t, "write.nohandle", ptnetdo(r, "write 4 0 x;tls 4"), "write -2\ntls -2");
+        ptnetdo(r, "write 3 0 x;write 3 0 y");
         expect(t, "write.broke", ptnetend(r, HTTP_OK), "write -8\nwrite -8");
         expect(t, "write.broke.said", ptnetlogged(r, "net_write: mail.test.example:143 ended it "
                                                      "before it was sent"), "1");
@@ -2368,10 +2368,10 @@ static void testplugnet(Test *t)
         }
         expect(t, "between", ptnetpost(r, NET_DATA, "one\n"), "(nothing)");
         ptnetpost(r, NET_DATA, "two\n");
-        expect(t, "between.read", ptnetdo(r, "line 1 100 0;line 1 100 0"),
+        expect(t, "between.read", ptnetdo(r, "line 3 100 0;line 3 100 0"),
                "line 4: one\\n\nline 4: two\\n");
         expect(t, "room.later", istr(a, n->room), istr(a, PLUG_NETBUF));  // too little to tell
-        ptnetdo(r, "line 1 100000 -1;line 1 100000 -1");
+        ptnetdo(r, "line 3 100000 -1;line 3 100000 -1");
         expect(t, "room.waits", istr(a, n->room), istr(a, PLUG_NETBUF + 8));
         ptnetpost(r, NET_DATA, takehead(big, 40000));
         ptnetpost(r, NET_DATA, takehead(big, 25535));
@@ -2384,21 +2384,21 @@ static void testplugnet(Test *t)
         // comes goes after it
         ptnetpost(r, NET_DATA, takehead(big, PLUG_NETBUF-1));
         ptnetpost(r, NET_DATA, "y");
-        expect(t, "full.half", ptnetdo(r, "read 1 60000 0"), "read 60000: ...x");
+        expect(t, "full.half", ptnetdo(r, "read 3 60000 0"), "read 60000: ...x");
         ptnetpost(r, NET_DATA, takehead(big, 59999));
         ptnetpost(r, NET_DATA, "z");
-        expect(t, "full.moved", ptnetdo(r, "read 1 5536 0;read 1 100000 0;read 1 1 0"),
+        expect(t, "full.moved", ptnetdo(r, "read 3 5536 0;read 3 100000 0;read 3 1 0"),
                "read 5536: ...y\nread 60000: ...z\nread -9");
         expect(t, "full.told", istr(a, n->room), istr(a, PLUG_NETBUF + 8 + 65538 + 125536));
         ptnetpost(r, NET_DATA, big);
         expect(t, "over", ptnetpost(r, NET_DATA, "x"), "(nothing)");
         expect(t, "over.closed", istr(a, n->closes), "1");
-        expect(t, "over.kept", ptnetdo(r, "read 1 100000 0;read 1 1 0"),
+        expect(t, "over.kept", ptnetdo(r, "read 3 100000 0;read 3 1 0"),
                "read 65536: ...x\nread -8");
-        ptnetdo(r, "close 1;open mail.test 143 0;write 1 0 x");
+        ptnetdo(r, "close 3;open mail.test 143 0;write 3 0 x");
         ptnetpost(r, NET_UP);
         ptnetpost(r, NET_DATA, big);
-        expect(t, "over.writes", ptnetpost(r, NET_DATA, "x"), "close 0\nopen 1\nwrite -8");
+        expect(t, "over.writes", ptnetpost(r, NET_DATA, "x"), "close 0\nopen 3\nwrite -8");
         plugfree(r->p);
     }
 
@@ -2410,11 +2410,11 @@ static void testplugnet(Test *t)
         Arena  b = perm;
         Arena *a = &b;
         PtNet *r = ptnet(a, "service",
-                         "open mail.test 143 0;write 1 0 a;line 1 100 -1|"
-                         "line 1 100 -1;write 1 0 IDLE|"
-                         "line 1 100 -1;write 1 0 x;tls 1|"
-                         "open a.test 143 0;read 1 1 0|"
-                         "open b.test 143 0;tls 1;read 1 1 0|");
+                         "open mail.test 143 0;write 3 0 a;line 3 100 -1|"
+                         "line 3 100 -1;write 3 0 IDLE|"
+                         "line 3 100 -1;write 3 0 x;tls 3|"
+                         "open a.test 143 0;read 3 1 0|"
+                         "open b.test 143 0;tls 3;read 3 1 0|");
         ptnetrun(r);
         Net *n = r->os->net;
         ptnetpost(r, NET_UP);
@@ -2422,7 +2422,7 @@ static void testplugnet(Test *t)
         expect(t, "serve.waits", ptstatus(a, r->p, "/service/waiting"), "\"connection\"");
         ptnetpost(r, NET_DATA, "ha");
         ptnetlater(r, 120000);
-        expect(t, "serve.cut", ptnetlogged(r, "service 1: open 1 write 0 line -10"), "1");
+        expect(t, "serve.cut", ptnetlogged(r, "service 1: open 3 write 0 line -10"), "1");
         expect(t, "serve.goes", concat(a, istr(a, n->closes), ptserves(a, r->p)), "01/0 running");
         expect(t, "serve.quiet", ptnetlogged(r, "too long"), "0");
         ptnetpost(r, NET_DATA, "lf\nmore\n");
@@ -2442,7 +2442,7 @@ static void testplugnet(Test *t)
         expect(t, "serve.open.none", ptnetconns(r), "1");
         ptnetpost(r, NET_UP);
         ptnetlater(r, 120000);  // as TLS begins
-        expect(t, "serve.tls", ptnetlogged(r, "service 5: open 1 tls -10 read -10"), "1");
+        expect(t, "serve.tls", ptnetlogged(r, "service 5: open 3 tls -10 read -10"), "1");
         expect(t, "serve.tls.none", concat(a, istr(a, r->os->net->closes), ptnetconns(r)), "10");
         expect(t, "serve.fine", ptstatus(a, r->p, "/service/failed"), "0");
         plugfree(r->p);
@@ -2461,17 +2461,17 @@ static void testplugnet(Test *t)
         // and what came as a read was cut off isn't lost
         ptnetdo(r, "open mail.test 143 0");
         ptnetpost(r, NET_UP);
-        ptnetdo(r, "read 1 100 -1");
+        ptnetdo(r, "read 3 100 -1");
         plugforget(r->p, "s1", r->serial);
         plugnetrecord(r->p, r->x, NET_DATA, r->os->net->id, "kept");
         ptnetrun(r);
-        ptnetdo(r, "read 1 100 -1");
+        ptnetdo(r, "read 3 100 -1");
         expect(t, "cut.kept", r->seen.reply, "read 4: kept");
-        ptnetdo(r, "read 1 100 -1");
+        ptnetdo(r, "read 3 100 -1");
         plugnetrecord(r->p, r->x, NET_DATA, r->os->net->id, "too");
         plugforget(r->p, "s1", r->serial);  // after it came, before it ran
         ptnetrun(r);
-        expect(t, "cut.too", ptnetdo(r, "read 1 100 0"), "read 3: too");
+        expect(t, "cut.too", ptnetdo(r, "read 3 100 0"), "read 3: too");
         plugfree(r->p);
     }
 
@@ -2481,7 +2481,7 @@ static void testplugnet(Test *t)
         Arena *a    = &b;
         Str    text = {};
         for (i32 i = 0; i <= PLUG_SVREQS; i++) {
-            text = concat(a, text, i ? Str(";close 1;open a.test 1 0") : Str("open a.test 1 0"));
+            text = concat(a, text, i ? Str(";close 3;open a.test 1 0") : Str("open a.test 1 0"));
         }
         PtNet *r = ptnet(a, "service", concat(a, text, "|open b.test 1 0"));
         ptnetrun(r);
@@ -2519,8 +2519,8 @@ static void testplugnet(Test *t)
         expect(t, "ends.unload", concat(a, istr(a, n->closes), ptnetconns(r)), "10");
         plugfree(r->p);
 
-        r = ptnet(a, "service", "open mail.test 143 0;return 5000|read 1 9 0;return -8|"
-                                "read 1 9 0;return 60000");
+        r = ptnet(a, "service", "open mail.test 143 0;return 5000|read 3 9 0;return -8|"
+                                "read 3 9 0;return 60000");
         ptnetrun(r);
         ptnetpost(r, NET_UP);
         n = r->os->net;
@@ -2540,7 +2540,7 @@ static void testplugnet(Test *t)
         ptnetrun(r);
         ptnetpost(r, NET_UP);
         Net *n = r->os->net;
-        expect(t, "reload.had", ptnetlogged(r, "main init: open 1"), "1");
+        expect(t, "reload.had", ptnetlogged(r, "main init: open 3"), "1");
         PlugConf c = r->p->conf;
         Plugin  *q = r->p;
         plugtry(r->p, r->x, &c);
@@ -2566,16 +2566,16 @@ static void testplugnet(Test *t)
     {
         Arena  b = perm;
         Arena *a = &b;
-        PtNet *r = ptnet(a, "fini", "open mail.test 143 0;read 1 1 0;write 1 0 x;tls 1;read 1 1 0");
+        PtNet *r = ptnet(a, "fini", "open mail.test 143 0;read 3 1 0;write 3 0 x;tls 3;read 3 1 0");
         plugsubmit(r->p, PJ_JUDGE, ptjudge(a, "shell", "{\"command\":\"open mail.test 143 0\"}",
                                            "/w"), 0, "s1", 1);
         ptnetrun(r);
         expect(t, "judge.status", ptstatus(a, r->p, "/waiting"), "\"connection\"");
         ptnetpost(r, NET_UP);
-        expect(t, "judge.open", ptnetlogged(r, "judged: open 1"), "1");
+        expect(t, "judge.open", ptnetlogged(r, "judged: open 3"), "1");
         ptnetpost(r, NET_DATA, "here");
         plugsubmit(r->p, PJ_SEARCHENC,
-                   "{\"query\":\"open mail.test 143 0;read 1 1 0;write 1 0 x\"}", 0, "s1", 2);
+                   "{\"query\":\"open mail.test 143 0;read 3 1 0;write 3 0 x\"}", 0, "s1", 2);
         ptnetrun(r);
         expect(t, "codec", ptnetlogged(r, "encode: open -11 read -11 write -11"), "1");
         expect(t, "codec.open", istr(a, r->os->net->closes), "0");
@@ -2636,7 +2636,7 @@ static void testplugwasi(Test *t)
                "setsize=52 settimes=52 pread=52 pread7=8 pwrite=52 readdir=8 "
                "renumber=58 sync=52 mkdir=8 pathstat=8 pathtimes=8 link=8 "
                "open=8 readlink=8 rmdir=8 rename=8 symlink=8 unlink=8 "
-               "raise=52 yield=0 accept=52 recv=52 send=52 shutdown=52 ");
+               "raise=52 yield=0 accept=52 recv=8 send=8 shutdown=8 ");
         expect(t, "wasi.poll", ptcall(p, a, x, &net, "wasi", "{\"mode\":\"poll\"}"),
                "3 events, result 0: 2 0 2 0, 3 0 1 1, 4 8 1 0; none: 28; a past "
                "clock: 0 1");
@@ -3032,7 +3032,7 @@ static void testplugfiles(Test *t)
                    "prestat 100000"),
                concat(&a, concat(&a, concat(&a, concat(&a, "prestat 0 1 /", name(own)), name(w)),
                                  name(rd)), "\nprestat 8\nprestat 8\nprestat 8\nprestat 8"));
-        expect(t, "folders.uses", ptstatus(&a, r->p, "/uses"), "[\"files\",\"sleep\",\"wasi\"]");
+        expect(t, "folders.uses", ptstatus(&a, r->p, "/uses"), "[\"files\",\"sleep\",\"net\",\"wasi\"]");
         expect(t, "folders.paths", ptfilesdo(r,
                    "open 3 new.txt 0 1 w 0;write 7 mine;close 7;"
                    "open 4 new.txt 0 0 r 0;read 7 9;"
@@ -3659,6 +3659,473 @@ static void testplugfiles(Test *t)
         expect(t, "name.relative", wasiname(&a, "..\\x", 1), "../x");
     }
 }
+
+// A record of the latest connection of testfiles, and what it then does.
+static Str ptconnpost(PtFiles *r, u32 type, Str data = {})
+{
+    plugnetrecord(r->p, r->x, type, r->os->net->id, data);
+    return ptfilesrun(r);
+}
+
+static Str ptconnend(PtFiles *r, i32 err)
+{
+    return ptconnpost(r, NET_END, {(u8 *)&err, 4});
+}
+
+// testfiles with a connection open, as number 7.
+static PtFiles *ptconn(Arena *a)
+{
+    PtFiles *r = ptfiles(a);
+    ptfilesdo(r, "net 143 0");
+    ptconnpost(r, NET_UP);
+    return r;
+}
+
+static Str ptcancelled(PtFiles *r)
+{
+    plugcancel(&r->p->slots[1], {});
+    return ptfilesrun(r);
+}
+
+// WASI's connections: those of net_open as descriptors.
+static void testplugconns(Test *t)
+{
+    Arena perm = t->perm;  // none of it kept past these tests
+
+    // Their numbers: after the folders, though none was looked for yet, among
+    // the files', and past the room for those of "/" while these may be to come
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        expect(t, "number.waits", ptfilesdo(r, "net 143 0;prestat 6;prestat 7;"
+                                               "open 5 a.txt 0 0 r 0"), "(waits for connection)");
+        expect(t, "number.after", ptconnpost(r, NET_UP),
+               concat(&a, concat(&a, HOST_WINDOWS ? Str("net 0 7\nprestat 0 5 ")
+                                                  : Str("net 0 7\nprestat 0 2 "),
+                                 ptguest(&a, "/r")),
+                      "\nprestat 8\nopen 0 8"));
+        ptfilesdo(r, "close 7;net 143 0");
+        expect(t, "number.again", ptconnpost(r, NET_UP), "close 0\nnet 0 7");
+        ptfilesdo(r, "nclose 8;read 8 9;nclose 7;close 7;net 143 0");
+        expect(t, "number.files", ptconnpost(r, NET_UP),
+               "nclose 0\nread 0 hello\nnclose 0\nclose 8\nnet 0 7");
+        ptfilesdo(r, "nread 8 9 0;nwrite 8 0 x;tls 8;nread 3 9 0;nread 1 9 0;nread 999 9 0");
+        expect(t, "number.notnet", r->seen.reply,
+               "nread -2\nnwrite -2\ntls -2\nnread -2\nnread -2\nnread -2");
+        plugfree(r->p);
+    }
+    if (!HOST_WINDOWS) {
+        Arena    a      = perm;
+        Str      root[] = {"/"};
+        PtFiles *r      = ptfiles(&a, {root, 1, 1}, {});
+        os_mkdirs(r->os, r->x, "/");
+        ptfilesdo(r, "net 143 0;prestat 5;prestat 131;net 143 0");
+        ptconnpost(r, NET_UP);
+        expect(t, "number.roots", ptconnpost(r, NET_UP),
+               "net 0 131\nprestat 0 4 /out\nprestat 8\nnet 0 9");
+        plugfree(r->p);
+    }
+
+    // 64 of files and connections, 8 of these
+    {
+        Arena    a = perm;
+        PtFiles *r = ptconn(&a);
+        Buf      b(&a, 4096);
+        for (i32 i = 0; i < 64; i++) {
+            print(&b, "open 5 a.txt 0 0 r 0;");
+        }
+        ptfilesdo(r, finish(&b));
+        expect(t, "limit.files", taketail(r->seen.reply, 18), "\nopen 0 70\nopen 33");
+        expect(t, "limit.net", ptfilesdo(r, "net 143 0"), "net -7");
+        expect(t, "limit.net.said", ptlogged(&a, r->p, "an instance may have 64 files and "
+                                                       "connections open at once"), "1");
+        ptfilesdo(r, "close 9;net 143 0");
+        expect(t, "limit.freed", ptconnpost(r, NET_UP), "close 0\nnet 0 9");
+        plugfree(r->p);
+    }
+
+    // What one is, and what it isn't
+    {
+        Arena    a = perm;
+        PtFiles *r = ptconn(&a);
+        expect(t, "is.stat", ptfilesdo(r, "fdstat 7;stat 7;flags 7 5;fdstat 7;flags 7 64"),
+               "fdstat 0 6 0 404750410 0\nstat 0 6 0 0\nflags 0\nfdstat 0 6 5 404750410 0\n"
+               "flags 28");
+        expect(t, "is.nofile",
+               ptfilesdo(r, "seek 7 0 1;tell 7;pread 7 1 0;pwrite 7 x 0;advise 7 0;alloc 7 0 9;"
+                            "size 7 9;sync 7;dsync 7;rights 7;times 7;dir 7 99 0;open 7 a 0 0 r 0;"
+                            "pstat 7 a 0;mkdir 7 a"),
+               "seek 70\ntell 70\npread 70\npwrite 70\nadvise 70\nalloc 28\n"
+               "size 28\nsync 28\ndsync 28\nrights 58\ntimes 58\ndir 54\nopen 54\n"
+               "pstat 54\nmkdir 54");
+        ptfilesdo(r, "open 5 a.txt 0 0 r 0;recv 8 9 0;send 8 x 0;shut 8 2;recv 5 9 0;recv 0 9 0;"
+                     "send 1 x 0;recv 9 9 0;send 9 x 0;shut 9 2;accept 7");
+        expect(t, "is.nosocket", r->seen.reply,
+               "open 0 8\nrecv 57\nsend 57\nshut 57\nrecv 57\nrecv 57\n"
+               "send 57\nrecv 8\nsend 8\nshut 8\naccept 52");
+        plugfree(r->p);
+    }
+
+    // Reads: of what net_line left, into several buffers, peeked at, and for
+    // as many bytes as asked; and what they leave is net_read's
+    {
+        Arena    a = perm;
+        PtFiles *r = ptconn(&a);
+        expect(t, "read.waits", ptfilesdo(r, "nline 7 99 -1;readv 7 2 3;recv 7 2 1;recv 7 2 0;"
+                                             "nread 7 99 0;read 7 9"), "(waits for connection)");
+        ptconnpost(r, NET_DATA, "go\nabcdefghij");
+        expect(t, "read.more", ptconnpost(r, NET_DATA, "kl"),
+               "nline 0 3 go\\n\nreadv 0 ab|cde\nrecv 0 fg\nrecv 0 fg\nnread 0 3 hij\nread 0 kl");
+        ptfilesdo(r, "recv 7 5 3;recv 7 5 2;read 7 0;recv 7 1 4");
+        expect(t, "all.part", ptconnpost(r, NET_DATA, "abcd"), "(waits for connection)");
+        expect(t, "all.whole", ptconnpost(r, NET_DATA, "ef"),
+               "recv 0 abcde\nrecv 0 abcde\nread 0 \nrecv 28");
+        ptfilesdo(r, "recv 7 9 2;read 7 9");
+        expect(t, "all.end", ptconnend(r, HTTP_OK), "recv 0 f\nread 0 ");
+        expect(t, "end.stays", ptfilesdo(r, "read 7 9;recv 7 9 1;nread 7 9 0;write 7 x;send 7 x 0;"
+                                            "close 7;read 7 9"),
+               "read 0 \nrecv 0 \nnread 0 0 \nwrite 64\nsend 64\nclose 0\nread 8");
+        ptfilesdo(r, "net 143 0;read 7 9;read 7 9;polls r7 w7");
+        ptconnpost(r, NET_UP);
+        ptconnpost(r, NET_DATA, "cut sh");
+        expect(t, "end.broke", ptconnend(r, HTTP_EIO),
+               "net 0 7\nread 0 cut sh\nread 29\npolls 0 r7=0/0/1 w7=0/65536/1");
+        expect(t, "end.broke.none", ptfilesdo(r, "read 7 0"), "read 0 ");
+        plugfree(r->p);
+    }
+
+    // As much as is held, whose room the platform has again
+    {
+        Arena    a   = perm;
+        PtFiles *r   = ptconn(&a);
+        Str      big = ptrepeat(&a, "x", PLUG_NETBUF);
+        ptconnpost(r, NET_DATA, big);
+        expect(t, "held.peek", ptfilesdo(r, "recv 7 100000 1;polls r7 m0"),
+               concat(&a, concat(&a, "recv 0 65536...x\npolls 0 r7=0/65536/0", ""), " m0=0/0/0"));
+        expect(t, "held.room", istr(&a, r->os->net->room), istr(&a, PLUG_NETBUF));
+        expect(t, "held.read", ptfilesdo(r, "read 7 100000"), "read 0 65536...x");
+        expect(t, "held.given", istr(&a, r->os->net->room), istr(&a, 2*PLUG_NETBUF));
+        // All of it is given back before a wait for that many
+        ptconnpost(r, NET_DATA, "ab");
+        ptfilesdo(r, "read 7 1;recv 7 65536 2");
+        expect(t, "held.all", istr(&a, r->os->net->room), istr(&a, 2*PLUG_NETBUF + 1));
+        expect(t, "held.all.read", ptconnpost(r, NET_DATA, cuthead(big, 1)),
+               "read 0 a\nrecv 0 65536...x");
+        plugfree(r->p);
+    }
+
+    // Writes: of several buffers, out before they end, and as they are
+    {
+        Arena    a = perm;
+        PtFiles *r = ptconn(&a);
+        expect(t, "write.waits", ptfilesdo(r, "writev 7 ab {{password}};send 7 x 0;send 7 x 1;"
+                                              "write 7 %"), "(waits for connection)");
+        expect(t, "write.sent", r->os->net->sent, "ab{{password}}");
+        expect(t, "write.data", ptconnpost(r, NET_DATA, "x"), "(waits for connection)");
+        ptconnpost(r, NET_SENT);
+        expect(t, "write.done", ptconnpost(r, NET_SENT),
+               "writev 0 14\nsend 0 1\nsend 28\nwrite 0 0");
+        ptfilesdo(r, "big 7 16777217");
+        expect(t, "write.short", istr(&a, r->os->net->sent.len), "16777216");
+        expect(t, "write.short.said", ptconnpost(r, NET_SENT), "big 0 16777216");
+        ptfilesdo(r, "write 7 x;write 7 y");
+        expect(t, "write.broke", ptconnend(r, HTTP_EIO), "write 29\nwrite 64");
+        plugfree(r->p);
+    }
+
+    // Without waiting: a read of nothing, and a write while one is on its way,
+    // which takes no more than so much; what else there is to do waits for it
+    {
+        Arena    a = perm;
+        PtFiles *r = ptconn(&a);
+        Net     *n = r->os->net;
+        expect(t, "nonblock.read", ptfilesdo(r, "flags 7 4;read 7 9;recv 7 9 1;recv 7 9 2;read 7 0"),
+               "flags 0\nread 6\nrecv 6\nrecv 6\nread 0 ");
+        ptconnpost(r, NET_DATA, "abc");
+        expect(t, "nonblock.some", ptfilesdo(r, "recv 7 9 2;read 7 9"), "recv 0 abc\nread 6");
+        expect(t, "nonblock.write", ptfilesdo(r, "big 7 100000;write 7 y;write 7 %;polls w7 m0"),
+               "big 0 65536\nwrite 6\nwrite 0 0\npolls 0 m0=0/0/0");
+        expect(t, "nonblock.sends", concat(&a, istr(&a, n->sends), istr(&a, n->sent.len)), "165536");
+        expect(t, "nonblock.poll", ptfilesdo(r, "polls w7;write 7 z;nwrite 7 0 end"),
+               "(waits for connection)");
+        expect(t, "nonblock.one", ptconnpost(r, NET_SENT), "(waits for connection)");
+        expect(t, "nonblock.z", n->sent, "z");
+        expect(t, "nonblock.two", ptconnpost(r, NET_SENT), "(waits for connection)");
+        expect(t, "nonblock.end", n->sent, "end");
+        expect(t, "nonblock.done", ptconnpost(r, NET_SENT),
+               "polls 0 w7=0/65536/0\nwrite 0 1\nnwrite 0");
+
+        // One that waits, after one that didn't
+        ptfilesdo(r, "write 7 a;flags 7 0;write 7 b");
+        expect(t, "nonblock.off", n->sent, "a");
+        ptconnpost(r, NET_SENT);
+        expect(t, "nonblock.off.next", n->sent, "b");
+        expect(t, "nonblock.off.done", ptconnpost(r, NET_SENT), "write 0 1\nflags 0\nwrite 0 1");
+        ptfilesdo(r, "flags 7 4;write 7 a;flags 7 0;write 7 b;write 7 c");
+        expect(t, "nonblock.ends", ptconnend(r, HTTP_OK),
+               "flags 0\nwrite 0 1\nflags 0\nwrite 64\nwrite 64");
+        expect(t, "nonblock.ended", ptfilesdo(r, "polls w7;close 7"),
+               "polls 0 w7=0/0/1\nclose 0");
+        ptfilesdo(r, "net 143 0;flags 7 4;write 7 a;polls w7");
+        ptconnpost(r, NET_UP);
+        expect(t, "nonblock.poll.data", ptconnpost(r, NET_DATA, "x"), "(waits for connection)");
+        expect(t, "nonblock.poll.sent", ptconnpost(r, NET_SENT),
+               "net 0 7\nflags 0\nwrite 0 1\npolls 0 w7=0/65536/0");
+        expect(t, "nonblock.shut", ptfilesdo(r, "write 7 a;shut 7 2;polls w7;write 7 b"),
+               "write 0 1\nshut 0\npolls 0 w7=0/0/0\nwrite 64");
+        plugfree(r->p);
+
+        // Closed or replaced only once it is out, or after 5 s
+        a = perm;
+        r = ptconn(&a);
+        ptfilesdo(r, "flags 7 4;write 7 bye;close 7");
+        expect(t, "linger", concat(&a, istr(&a, r->os->net->closes),
+                                   istr(&a, plugdue(r->p)-r->os->now)), "05000000");
+        expect(t, "linger.out", ptconnpost(r, NET_SENT), "flags 0\nwrite 0 3\nclose 0");
+        expect(t, "linger.closed", istr(&a, r->os->net->closes), "1");
+        ptfilesdo(r, "net 143 0;flags 7 4;write 7 bye;nclose 7;nread 7 9 0");
+        ptconnpost(r, NET_UP);
+        r->os->now += PLUG_NETLINGER - 1;
+        expect(t, "linger.still", ptfilesrun(r), "(waits for connection)");
+        r->os->now += 1;
+        expect(t, "linger.late", ptfilesrun(r),
+               "net 0 7\nflags 0\nwrite 0 3\nnclose 0\nnread -2");
+        expect(t, "linger.late.closed", istr(&a, r->os->net->closes), "1");
+        ptfilesdo(r, "net 143 0;flags 7 4;write 7 bye;open 5 a.txt 0 0 r 0;renumber 8 7;read 7 9");
+        expect(t, "linger.renumber", ptconnpost(r, NET_UP), "(waits for connection)");
+        expect(t, "linger.renumber.out", ptconnpost(r, NET_SENT),
+               "net 0 7\nflags 0\nwrite 0 3\nopen 0 8\nrenumber 0\nread 0 hello");
+        ptfilesdo(r, "close 7;net 143 0;flags 7 4;write 7 bye;close 7");
+        ptconnpost(r, NET_UP);
+        ptconnend(r, HTTP_EIO);
+        expect(t, "linger.ended", r->seen.reply,
+               "close 0\nnet 0 7\nflags 0\nwrite 0 3\nclose 0");
+        ptfilesdo(r, "net 143 0;flags 7 4;write 7 bye;close 7;stat 7");
+        ptconnpost(r, NET_UP);
+        expect(t, "linger.cancelled", ptcancelled(r),
+               "net 0 7\nflags 0\nwrite 0 3\nclose 0\nstat 8");
+        plugfree(r->p);
+
+        // TLS begins after it, unless something came meanwhile
+        a = perm;
+        r = ptconn(&a);
+        ptfilesdo(r, "flags 7 4;write 7 STARTTLS;tls 7");
+        expect(t, "tls.drains", istr(&a, r->os->net->begun), "0");
+        ptconnpost(r, NET_SENT);
+        expect(t, "tls.begun", istr(&a, r->os->net->begun), "1");
+        expect(t, "tls.up", ptconnpost(r, NET_UP), "flags 0\nwrite 0 8\ntls 0");
+        ptfilesdo(r, "close 7;net 143 0;flags 7 4;write 7 STARTTLS;tls 7");
+        ptconnpost(r, NET_UP);
+        ptconnpost(r, NET_DATA, "x");
+        expect(t, "tls.slip", ptconnpost(r, NET_SENT),
+               "close 0\nnet 0 7\nflags 0\nwrite 0 8\ntls -8");
+        expect(t, "tls.slip.closed", concat(&a, istr(&a, r->os->net->begun),
+                                            istr(&a, r->os->net->closes)), "01");
+        ptfilesdo(r, "net 143 0;flags 7 4;write 7 STARTTLS;tls 7");
+        ptconnpost(r, NET_UP);
+        expect(t, "tls.cancelled", ptcancelled(r), "net 0 7\nflags 0\nwrite 0 8\ntls -10");
+        expect(t, "tls.cancelled.closed", istr(&a, r->os->net->closes), "1");
+        plugfree(r->p);
+    }
+
+    // Shut down: for writing, once, and it is still read; and for reading,
+    // after which what comes is dropped, with room for more
+    {
+        Arena    a = perm;
+        PtFiles *r = ptconn(&a);
+        expect(t, "shut.how", ptfilesdo(r, "shut 7 0;shut 7 4"), "shut 28\nshut 28");
+        expect(t, "shut.not", istr(&a, r->os->net->shut), "0");
+        ptfilesdo(r, "shut 7 2;shut 7 2;write 7 x;nwrite 7 0 x;polls w7;read 7 9");
+        expect(t, "shut.asked", istr(&a, r->os->net->shut), "1");
+        expect(t, "shut.write", ptconnpost(r, NET_DATA, "bye"),
+               "shut 0\nshut 0\nwrite 64\nnwrite -8\npolls 0 w7=0/65536/0\nread 0 bye");
+        expect(t, "shut.write.said", ptlogged(&a, r->p, "mail.test:143 was shut down for writing, "
+                                                        "so it takes no more"), "1");
+        expect(t, "shut.tls", ptfilesdo(r, "tls 7;read 7 9"), "tls -8\nread 8");
+        ptfilesdo(r, "net 143 0");
+        ptconnpost(r, NET_UP);
+        ptconnpost(r, NET_DATA, "held");
+        expect(t, "shut.read", ptfilesdo(r, "shut 7 1;read 7 9;nread 7 9 -1;polls r7"),
+               "shut 0\nread 0 \nnread 0 0 \npolls 0 r7=0/0/0");
+        expect(t, "shut.read.room", istr(&a, r->os->net->room), istr(&a, PLUG_NETBUF + 4));
+        ptconnpost(r, NET_DATA, "more");
+        expect(t, "shut.dropped", ptfilesdo(r, "read 7 9;write 7 x"), "(waits for connection)");
+        expect(t, "shut.room", istr(&a, r->os->net->room), istr(&a, PLUG_NETBUF + 8));
+        expect(t, "shut.writes", ptconnpost(r, NET_SENT), "read 0 \nwrite 0 1");
+        ptconnpost(r, NET_DATA, "again");
+        expect(t, "shut.room.more", istr(&a, r->os->net->room), istr(&a, PLUG_NETBUF + 13));
+        ptconnend(r, HTTP_OK);
+        expect(t, "shut.ended", ptfilesdo(r, "shut 7 3;read 7 9"), "shut 0\nread 0 ");
+        expect(t, "shut.ended.not", istr(&a, r->os->net->shut), "0");
+        ptfilesdo(r, "close 7;net 143 0;shut 7 1;tls 7");
+        ptconnpost(r, NET_UP);
+        expect(t, "shut.deaf.tls", concat(&a, istr(&a, r->os->net->begun), r->seen.reply),
+               "0close 0\nnet 0 7\nshut 0\ntls -8");
+        ptfilesdo(r, "net 143 0;shut 7 1");
+        ptconnpost(r, NET_UP);
+        ptconnend(r, HTTP_EIO);
+        expect(t, "shut.broke", ptfilesdo(r, "read 7 9;close 7"), "read 0 \nclose 0");
+        plugfree(r->p);
+    }
+
+    // Two connections and a clock: the first that is ready, or several, and
+    // the time it takes at most
+    {
+        Arena    a   = perm;
+        PtFiles *r   = ptconn(&a);
+        u64      one = r->os->net->id;
+        ptfilesdo(r, "net 993 0");
+        ptconnpost(r, NET_UP);
+        u64 two = r->os->net->id;
+        Str all = "polls r7 r8 m500";
+        expect(t, "poll.waits", ptfilesdo(r, all), "(waits for connection)");
+        expect(t, "poll.due", istr(&a, plugdue(r->p)-r->os->now), "500000");
+        plugnetrecord(r->p, r->x, NET_DATA, two, "hello");
+        expect(t, "poll.second", ptfilesrun(r), "polls 0 r8=0/5/0");
+        expect(t, "poll.atonce", ptfilesdo(r, all), "polls 0 r8=0/5/0");
+        plugnetrecord(r->p, r->x, NET_DATA, one, "hi");
+        expect(t, "poll.both", ptfilesdo(r, all), "polls 0 r7=0/2/0 r8=0/5/0");
+        ptfilesdo(r, "read 7 9;read 8 9");
+        expect(t, "poll.write", ptfilesdo(r, "polls r7 w7 r8 m500"), "polls 0 w7=0/65536/0");
+        ptfilesdo(r, all);
+        r->os->now += 499999;
+        expect(t, "poll.early", ptfilesrun(r), "(waits for connection)");
+        r->os->now += 1;
+        expect(t, "poll.late", ptfilesrun(r), "polls 0 m500=0/0/0");
+        ptfilesdo(r, "polls r7 m500 m100 r8");
+        r->os->now += 100000;
+        expect(t, "poll.soonest", ptfilesrun(r), "polls 0 m100=0/0/0");
+        ptfilesdo(r, "polls r7 m100 m101");
+        r->os->now += 100000;
+        plugnetrecord(r->p, r->x, NET_DATA, one, "hi");
+        expect(t, "poll.late.both", ptfilesrun(r), "polls 0 r7=0/2/0 m100=0/0/0");
+        ptfilesdo(r, "read 7 9");
+        // A time of day, which the platform tells in whole ms
+        i64 day = os_time(r->os);
+        ptfilesdo(r, concat(&a, "polls r7 t", istr(&a, day+20)));
+        expect(t, "poll.day.due", istr(&a, plugdue(r->p)-r->os->now), "20000");
+        r->os->now += 20000;
+        expect(t, "poll.day", ptfilesrun(r),
+               concat(&a, concat(&a, "polls 0 t", istr(&a, day+20)), "=0/0/0"));
+        // What isn't polled ends no wait, nor what was once
+        ptfilesdo(r, "polls r8");
+        plugnetrecord(r->p, r->x, NET_DATA, one, "x");
+        expect(t, "poll.other", ptfilesrun(r), "(waits for connection)");
+        expect(t, "poll.forever", istr(&a, plugdue(r->p)-r->os->now > 60*PLUG_TICKS), "1");
+        i32 ok = HTTP_OK;
+        plugnetrecord(r->p, r->x, NET_END, two, {(u8 *)&ok, 4});
+        expect(t, "poll.hangup", ptfilesrun(r), "polls 0 r8=0/0/1");
+        expect(t, "poll.mixed", ptfilesdo(r, "polls r8 r7 r5 r99 r0 w1 m9"),
+               "polls 0 r8=0/0/1 r7=0/1/0 r5=0/0/0 r99=8/0/0 r0=0/0/1 w1=0/0/0");
+        expect(t, "poll.clock", ptfilesdo(r, "polls m500"), "(waits for sleep)");
+        plugfree(r->p);
+    }
+
+    // Cut off: nothing is lost by a read or a poll, which says that what it
+    // polled is ready, to be told so by that; a write's connection takes no more
+    {
+        Arena    a = perm;
+        PtFiles *r = ptconn(&a);
+        ptfilesdo(r, "recv 7 9 2;read 7 9;polls r7 w7 m9;polls m9;write 7 x");
+        ptconnpost(r, NET_DATA, "kept");
+        expect(t, "cancel.read", ptcancelled(r),
+               "recv 11\nread 11\npolls 0 r7=0/4/0 w7=0/65536/0\npolls 0 m9=0/0/0\nwrite 11");
+        ptfilesdo(r, "read 7 9;polls r7;read 7 9");
+        expect(t, "cancel.poll", ptcancelled(r), "read 0 kept\npolls 0 r7=0/0/0\nread 11");
+        expect(t, "cancel.goes", ptfilesdo(r, "flags 7 4;read 7 9"), "flags 0\nread 6");
+        ptfilesdo(r, "flags 7 4;write 7 a;flags 7 0;write 7 b");  // it never began
+        expect(t, "cancel.drain", ptcancelled(r), "flags 0\nwrite 0 1\nflags 0\nwrite 11");
+        ptconnpost(r, NET_SENT);
+        ptfilesdo(r, "write 7 c");
+        expect(t, "cancel.drain.goes", ptconnpost(r, NET_SENT), "write 0 1");
+        ptfilesdo(r, "write 7 d");
+        expect(t, "cancel.write", ptcancelled(r), "write 11");
+        expect(t, "cancel.write.after", ptfilesdo(r, "write 7 e;polls w7;read 7 0"),
+               "write 29\npolls 0 w7=0/0/0\nread 0 ");
+        // net_write's, before it began and then as it goes on
+        ptfilesdo(r, "close 7;net 143 0;flags 7 4;write 7 a;nwrite 7 0 b");
+        ptconnpost(r, NET_UP);
+        expect(t, "cancel.net_write", ptcancelled(r),
+               "close 0\nnet 0 7\nflags 0\nwrite 0 1\nnwrite -10");
+        expect(t, "cancel.net_write.not", r->os->net->sent, "a");
+        ptfilesdo(r, "nwrite 7 0 c");
+        ptconnpost(r, NET_SENT);
+        expect(t, "cancel.net_write.goes", r->os->net->sent, "c");
+        expect(t, "cancel.net_write.done", ptconnpost(r, NET_SENT), "nwrite 0");
+        ptfilesdo(r, "polls r7 m500");
+        expect(t, "cancel.poll.clock", ptcancelled(r), "polls 0 r7=0/0/0");
+        // Data and the end of the time at once
+        ptfilesdo(r, "close 7;net 143 0");
+        ptconnpost(r, NET_UP);
+        ptfilesdo(r, "read 7 9");
+        plugnetrecord(r->p, r->x, NET_DATA, r->os->net->id, "too");
+        expect(t, "cancel.too", ptcancelled(r), "read 11");
+        expect(t, "cancel.too.kept", ptfilesdo(r, "read 7 9"), "read 0 too");
+        plugfree(r->p);
+    }
+
+    // Under other numbers, the terminal's too, which it gives back
+    {
+        Arena    a = perm;
+        PtFiles *r = ptconn(&a);
+        ptfilesdo(r, "net 993 0;open 5 a.txt 0 0 r 0");
+        ptconnpost(r, NET_UP);
+        ptconnpost(r, NET_DATA, "in");
+        expect(t, "renumber.stdin", ptfilesdo(r, "renumber 8 0;read 0 9;read 8 9;fdstat 0;polls r0 m0"),
+               "renumber 0\nread 0 in\nread 8\nfdstat 0 6 0 404750410 0\npolls 0 m0=0/0/0");
+        ptfilesdo(r, "nread 0 9 -1;close 0;read 0 9");
+        expect(t, "renumber.record", ptconnpost(r, NET_DATA, "new"),
+               "nread 0 3 new\nclose 0\nread 0 ");
+        expect(t, "renumber.closed", istr(&a, r->os->net->closes), "1");
+        expect(t, "renumber.over", ptfilesdo(r, "renumber 9 7;read 7 9;renumber 7 7;renumber 7 1;"
+                                                "write 7 x"),
+               "renumber 0\nread 0 hello\nrenumber 0\nrenumber 0\nwrite 8");
+        i32 n = 0;
+        for (i32 i = 0; i < PLUG_CONNS; i++) {
+            n += !!r->p->slots[1].conns[i].id;
+        }
+        expect(t, "renumber.over.closed", istr(&a, n), "0");
+        ptfilesdo(r, "close 1;net 143 0;renumber 7 1;write 1 log;close 1;write 1 said%0A");
+        ptconnpost(r, NET_UP);
+        expect(t, "renumber.stdout", r->os->net->sent, "log");
+        expect(t, "renumber.stdout.back", ptconnpost(r, NET_SENT),
+               "close 0\nnet 0 7\nrenumber 0\nwrite 0 3\nclose 0\nwrite 0 5");
+        expect(t, "renumber.stdout.said", ptlogged(&a, r->p, "said"), "1");
+        ptfilesdo(r, "net 143 0;renumber 7 1;renumber 7 1");  // and with the instance
+        ptconnpost(r, NET_UP);
+        plugunload(r->p, r->x, ptdone, &r->seen);
+        expect(t, "renumber.ends", istr(&a, r->os->net->closes), "1");
+        plugfree(r->p);
+    }
+
+    // Where a call may not wait, but for what doesn't
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a, "fini", "read 7 9;recv 7 9 0;write 7 x;polls r7;polls r7 m0;"
+                                         "polls w7;fdstat 7;shut 7 2;close 7;close 8");
+        plugsubmit(r->p, PJ_SEARCHENC, "{\"query\":\"stat 5\"}", 0, "s1", 1);
+        ptfilesrun(r);
+        PlugSlot *s = &r->p->slots[0];
+        NetReq    q = {};
+        q.host = "mail.test";
+        for (i32 i = 0; i < 2; i++) {  // as an opening leaves them, one after a write
+            PlugConn *n = &s->conns[i];
+            *n         = {};
+            n->id      = 1 + i;
+            n->up      = 1;
+            n->sending = i;
+            n->os      = os_net(r->os, &q, r->x);
+            plugfdconn(s, n);
+        }
+        plugunload(r->p, r->x, ptdone, &r->seen);
+        expect(t, "fini", ptlinewith(r->p, "fini: "),
+               "fini: read 58 recv 58 write 58 polls 58 polls 0 m0=0/0/0 polls 0 w7=0/65536/0 "
+               "fdstat 0 6 0 404750410 0 shut 0 close 0 close 0");
+        expect(t, "fini.closed", istr(&a, r->os->net->closes), "1");
+        plugfree(r->p);
+    }
+}
+
 static void testplugpass(Test *t)
 {
     testplugunits(t);
@@ -3669,6 +4136,7 @@ static void testplugpass(Test *t)
     testplugnet(t);
     testplugwasi(t);
     testplugfiles(t);
+    testplugconns(t);
     testplugfetching(t);
     testplugrelay(t);
     Arena  perm = t->perm;  // none of it kept past these tests

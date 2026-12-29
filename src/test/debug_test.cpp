@@ -2552,11 +2552,11 @@ static void testdebughttp(Test *t, Arena *a, Str wasm)
     plugfree(r->p);
 }
 
-// Nor is it a read's of a connection, whose own limit moves with it; one
+// Nor is it a wait's for a connection, whose own limit moves with it; one
 // that has none gets none.
 static void testdebugconns(Test *t, Arena *a)
 {
-    Str calls[] = {"read 1 9 5000", "read 1 9 -1"};
+    Str calls[] = {"read 3 9 5000", "read 3 9 -1"};
     for (iz i = 0; i < countof(calls); i++) {
         Arena  b    = *a;
         DbRig *r    = dbrig(&b, ptnetmod);
@@ -2580,9 +2580,32 @@ static void testdebugconns(Test *t, Arena *a)
                i ? Str("0") : Str("4000000"));
         plugnetrecord(r->p, r->x, NET_DATA, r->os->net->id, "here");
         dbrun(r);
-        expect(t, "debug.net.reply", r->seen.reply, "open 1\nread 4: here");
+        expect(t, "debug.net.reply", r->seen.reply, "open 3\nread 4: here");
         plugfree(r->p);
     }
+
+    // Nor a poll's of one and two clocks, of which the first alone is due
+    Arena  b = *a;
+    DbRig *r = dbrig(&b, {pt_testfiles, countof(pt_testfiles)});
+    dbload(r);
+    r->far = 1;
+    plugsubmit(r->p, PJ_TOOL,
+               pttoolin(&b, "tf_do", "{\"text\":\"net 143 0;polls r5 m5000 m9000\"}"), 0, "s1", 1);
+    dbrun(r);
+    plugnetrecord(r->p, r->x, NET_UP, r->os->net->id, {});
+    dbrun(r);
+    r->os->now += PLUG_TICKS;
+    plugstop(r->p);
+    r->os->now += 3600*PLUG_TICKS;
+    dbrun(r);
+    dbgo(r, GO_ON);
+    dbrun(r);
+    PlugSlot *s = &r->p->slots[1];
+    expect(t, "debug.poll.left", istr(&b, s->wait.until - r->os->now), "4000000");
+    r->os->now = s->wait.until;
+    dbrun(r);
+    expect(t, "debug.poll.reply", r->seen.reply, "net 0 5\npolls 0 m5000=0/0/0");
+    plugfree(r->p);
 }
 
 // A file worker's call, to run on this thread, with so much memory.

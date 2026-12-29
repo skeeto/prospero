@@ -1,6 +1,6 @@
 // testfiles: a plugin for Prospero's tests, which calls WASI's functions on
-// files itself. What a call does is in a text of commands, each up to the
-// next semicolon, its words apart by a space. In a path or a TEXT, %XX is a
+// files and connections itself. What a call does is in a text of commands,
+// each up to the next semicolon, its words apart by a space. In a path or a TEXT, %XX is a
 // byte in hexadecimal, and % alone is no bytes at all:
 //
 //     prestat FD [LESS]        "3 /": its name's length, then the name, asked
@@ -26,6 +26,17 @@
 //     readlink FD PATH CAP     where it leads
 //     link FD PATH, symlink FD PATH, ptimes FD PATH
 //     poll FD TYPE             the event's error, type and flags
+//     polls SUB...             of several, each r or w and a FD, or m and so
+//                              many ms from now, or t and a time in ms since
+//                              the epoch: "r7=0/5/1", each event's error, bytes
+//                              and flags
+//     recv FD N FLAGS, send FD TEXT FLAGS      as read and write
+//     shut FD HOW, accept FD
+//     net PORT FLAGS           prospero_net_open to mail.test: the number
+//     tls FD, nclose FD        prospero_net_tls, prospero_net_close
+//     nread FD N MS, nline FD N MS             prospero_net_read, _line: how
+//                              many, and the bytes
+//     nwrite FD FLAGS TEXT     prospero_net_write
 //     fswrite PATH TEXT        prospero_fs_write
 //     sleep MS
 //
@@ -78,6 +89,10 @@ WASI(path_rename)             i32 path_rename(i32, u8 *, i32, i32, u8 *, i32);
 WASI(path_symlink)            i32 path_symlink(u8 *, i32, i32, u8 *, i32);
 WASI(path_unlink_file)        i32 path_unlink_file(i32, u8 *, i32);
 WASI(poll_oneoff)             i32 poll_oneoff(void *, void *, i32, i32 *);
+WASI(sock_accept)             i32 sock_accept(i32, i32, i32 *);
+WASI(sock_recv)               i32 sock_recv(i32, Iov *, i32, i32, i32 *, i32 *);
+WASI(sock_send)               i32 sock_send(i32, Iov *, i32, i32, i32 *);
+WASI(sock_shutdown)           i32 sock_shutdown(i32, i32);
 
 static Arena perm;
 static Str   finitext;
@@ -144,6 +159,50 @@ static void printbytes(Out *o, Str s)
             printu8(o, c);
         }
     }
+}
+
+static void put(u8 *p, i64 v, i32 n)
+{
+    for (i32 i = 0; i < n; i++) {
+        p[i] = (u8)(v >> (8*i));
+    }
+}
+
+// Poll what the words of args say, and print the events.
+static i32 polls(Out *o, Arena scratch, Str args)
+{
+    u8  *subs = new(&scratch, 48*32, u8);
+    u8  *evs  = new(&scratch, 32*32, u8);
+    Str *said = new(&scratch, 32, Str);
+    i32  n    = 0;
+    i32  got  = 0;
+    while (args.len) {
+        Cut c   = cut(args, ' ');
+        u8 *sub = subs + 48*n;
+        u8  k   = c.head.data[0];
+        Str num = cuthead(c.head, 1);
+        i64 v   = word(&num);
+        args    = c.tail;
+        put(sub, n, 8);
+        sub[8] = k=='r' ? 1 : k=='w' ? 2 : 0;
+        put(sub+16, sub[8] ? v : k=='m', 4);
+        put(sub+24, sub[8] ? 0 : v*1000000, 8);
+        sub[40] = k == 't';
+        said[n++] = c.head;
+    }
+    i32 err = poll_oneoff(subs, evs, n, &got);
+    for (i32 i = 0; !err && i<got; i++) {
+        u8 *ev = evs + 32*i;
+        print(o, i ? S(" ") : S(""));
+        print(o, said[get(ev, 8)]);
+        print(o, S("="));
+        printi64(o, get(ev+8, 2));
+        print(o, S("/"));
+        printi64(o, get(ev+16, 8));
+        print(o, S("/"));
+        printi64(o, get(ev+24, 2));
+    }
+    return err;
 }
 
 static void printstat(Out *o, u8 *st)
@@ -220,6 +279,17 @@ static void run(Out *o, Arena scratch, Str script)
                                     (i32)data.len, PROSPERO_REPLACE);
         } else if (equals(op, S("sleep"))) {
             err = prospero_sleep((i32)word(&args));
+        } else if (equals(op, S("polls"))) {
+            Arena b = {0};  // the events' text's, apart from its work
+            b.beg = (byte *)allocbytes(&a, 1<<12);
+            b.end = b.beg + (1<<12);
+            more  = newout(&b);
+            err   = polls(&more, a, args);
+        } else if (equals(op, S("net"))) {
+            i32 port = (i32)word(&args);
+            n   = prospero_net_open("mail.test", 9, port, (i32)word(&args));
+            err = n<0 ? n : 0;
+            v   = n;
         } else {
             i32 fd = (i32)word(&args);
             u8  b[64] = {0};
@@ -252,6 +322,40 @@ static void run(Out *o, Arena scratch, Str script)
                 err = equals(op, S("read")) ? fd_read(fd, &v1, 1, &n)
                                             : fd_pread(fd, &v1, 1, (u64)word(&args), &n);
                 out = (Str){(u8 *)v1.buf, n};
+            } else if (equals(op, S("recv"))) {
+                i32 cap = (i32)word(&args);
+                Iov v1  = {allocbytes(&a, cap+1), cap};
+                i32 how = -1;  // whose first two bytes it writes
+                err = sock_recv(fd, &v1, 1, (i32)word(&args), &n, &how);
+                err = !err && how!=-1-0xffff ? -99 : err;
+                out = (Str){(u8 *)v1.buf, n};
+            } else if (equals(op, S("send"))) {
+                Str s  = text(&a, &args);
+                Iov v1 = {s.data, (i32)s.len};
+                err = sock_send(fd, &v1, 1, (i32)word(&args), &n);
+                v   = n;
+            } else if (equals(op, S("shut"))) {
+                err = sock_shutdown(fd, (i32)word(&args));
+            } else if (equals(op, S("accept"))) {
+                err = sock_accept(fd, 0, &n);
+            } else if (equals(op, S("tls"))) {
+                err = prospero_net_tls(fd);
+            } else if (equals(op, S("nclose"))) {
+                prospero_net_close(fd);
+                err = 0;
+            } else if (equals(op, S("nread")) || equals(op, S("nline"))) {
+                i32 cap = (i32)word(&args);
+                i32 ms  = (i32)word(&args);
+                out.data = allocbytes(&a, cap+1);
+                n   = equals(op, S("nread")) ? prospero_net_read(fd, out.data, cap, ms)
+                                             : prospero_net_line(fd, out.data, cap, ms);
+                err     = n<0 ? n : 0;
+                v       = n;
+                out.len = n<0 ? 0 : n;
+            } else if (equals(op, S("nwrite"))) {
+                i32 how = (i32)word(&args);
+                Str s   = text(&a, &args);
+                err = prospero_net_write(fd, s.data, (i32)s.len, how);
             } else if (equals(op, S("readv"))) {
                 i32 one = (i32)word(&args);
                 i32 two = (i32)word(&args);

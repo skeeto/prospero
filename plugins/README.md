@@ -217,7 +217,8 @@ A plugin may also be built with a language's runtime, on WASI preview
 1 (prospero.h, "WASI"): its stdout and stderr go to the plugin's log,
 its clocks, sleeps and allocator work, and so do its files, but
 Emscripten's: `fopen`, `std::fs` and `os` reach the folders `fs_*` do,
-relative paths being in the plugin's own. `prospero_add_plugin` builds
+relative paths being in the plugin's own. Its connections are sockets
+there (below). `prospero_add_plugin` builds
 freestanding C only; build these with their own tools, and put the
 module in the plugins folder.
 
@@ -334,6 +335,51 @@ and its syscalls come from `env`, which Prospero links:
            -sWASM_LEGACY_EXCEPTIONS=0 -sALLOW_MEMORY_GROWTH \
            -sSTACK_SIZE=1MB '-Dl_system(cmd)=((cmd) ? -1 : 0)' \
            -o myplug.wasm myplug.c
+
+### Connections on WASI
+
+A plugin opens a connection with `prospero_net_open`, whatever its
+language, and the handle is a descriptor for that language's own library
+(prospero.h, "WASI's connections"). With STARTTLS, first speak through
+`prospero_net_line` and `prospero_net_write` until `prospero_net_tls`
+is done, as these libraries read ahead. Logins stay
+`prospero_net_write`'s, the only one that fills in `{{password}}`.
+
+- C with wasi-libc: `read`, `write`, `recv`, `send`, `poll`, `select`,
+  `shutdown`, `close`, and stdio:
+
+      int   h = prospero_net_open(host, hostlen, 143, 0);
+      ...                                // STARTTLS and its answer
+      if (prospero_net_tls(h)) { ... }
+      FILE *f = fdopen(h, "r+");         // only now
+      fprintf(f, "a1 NOOP\r\n");
+      fflush(f);
+      fgets(line, sizeof(line), f);
+      ...
+      fclose(f);                         // closes it
+
+- Rust: `TcpStream`, reading, writing, `set_nonblocking` and
+  `shutdown`, closed when dropped. Its timeouts and addresses fail, as
+  WASI has no call for them: `prospero_net_read` has a time limit.
+
+      use std::os::fd::FromRawFd;
+      let mut s = unsafe { TcpStream::from_raw_fd(h) };
+
+- Go: a `net.Conn`, with its deadlines, and goroutines that read and
+  write at once. It must be set not to block first, or one goroutine
+  that reads holds up all the others:
+
+      syscall.SetNonblock(int(h), true)
+      f := os.NewFile(uintptr(h), "mail")
+      c, err := net.FileConn(f)
+      f.Close()                          // c stays open
+
+  Its addresses are empty. `net` makes the module larger by a good half
+  a megabyte.
+
+None can connect by itself, with `connect` or `net.Dial`, or listen.
+Between calls nothing runs, a goroutine neither, but the connection
+stays open.
 
 ## Wasm GC: MoonBit
 
