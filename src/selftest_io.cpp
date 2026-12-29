@@ -2,6 +2,7 @@
 // $ prospero --selftest            (processes, after the M0 tests)
 // $ prospero --selftest URL        (processes and HTTP, against
 //                                  tests/fake_provider.py at URL)
+// $ prospero --selftest "net|..."  (one connection: selftestnet)
 //
 // Processes run through the agent's shell (findshell): /bin/sh, or
 // busybox sh on Windows. Without a POSIX shell, the shell-specific checks
@@ -2187,6 +2188,545 @@ static void testports(Selftest *t, Arena *perm, Arena scratch, Str dir)
     say(os, "ports done");
 }
 
+// Connections (os_net), to a port of this computer's own: what NET_*
+// records say, in their order. Such a port ends its connections by a
+// reset, and has no TLS. Servers that end them as others do, and TLS,
+// are for tests/sectrust.py.
+
+struct NetWatch {
+    u64 id;
+    i32 ups;
+    i32 sents;
+    i32 ends;
+    i32 err;    // of NET_END, and its description
+    Str why;
+    i64 endat;  // ticks
+    Buf got;    // NET_DATA
+    b32 after;  // something came after its end
+};
+
+static void netrecord(NetWatch *w, Record r, Os *os, Arena *a)
+{
+    if (r.id != w->id) {
+        return;
+    }
+    w->after |= w->ends > 0;
+    switch (r.type) {
+    case NET_UP:   w->ups++;                              break;
+    case NET_SENT: w->sents++;                            break;
+    case NET_DATA: print(&w->got, r.data);                break;
+    case NET_END:  w->ends++;
+                   w->err   = get32(r.data);
+                   w->why   = clone(a, cuthead(r.data, 4));
+                   w->endat = os_ticks(os);               break;
+    }
+}
+
+// Collect a connection's records for ms, or until it has as many of each
+// as wanted: so often up and sent, so many bytes, and its end, after which
+// it won't. The server's records, if there is one, go on to sw. Returns 1
+// if it had.
+static b32 netwatch(Selftest *t, Mailbox *mb, NetWatch *w, i32 ms, i32 ups, i32 sents, iz len,
+                    b32 end, Arena *a, Mailbox *sm = 0, ConnWatch *sw = 0)
+{
+    i64 until = os_ticks(t->os) + (i64)ms*1000;
+    while (w->ups<ups || w->sents<sents || w->got.len<len || w->ends<end) {
+        i64 left = until - os_ticks(t->os);
+        if (left<=0 || w->ends) {
+            return 0;
+        }
+        mailwait(mb, sm ? 1 : (i32)(left/1000 + 1));
+        Mail m = mailtake(mb);
+        for (Record r; (r = mailnext(&m)).ok;) {
+            netrecord(w, r, t->os, a);
+        }
+        if (sm) {
+            connwatch(t->os, sm, sw, 1, haseof);
+        }
+    }
+    return 1;
+}
+
+static b32 hasfour(ConnWatch *w) { return w->c && w->got.len>=(iz)4<<20; }
+
+struct NetTest {
+    Selftest *t;
+    Mailbox  *mb;     // the client's
+    Mailbox  *sm;     // the server's
+    i32       port;
+    u64       id;
+};
+
+// A connection to the port, up, and the server's side of it.
+static Net *nettest(NetTest *n, Arena *a, i64 room, NetWatch *w, ConnWatch *s)
+{
+    *w = {};
+    *s = {};
+    w->id  = ++n->id;
+    w->got = Buf(a, 1<<12);
+    s->got = Buf(a, 1<<12);
+    NetReq r = {};
+    r.host      = "127.0.0.1";
+    r.port      = n->port;
+    r.connectms = 5000;
+    r.room      = room;
+    r.mbox      = n->mb;
+    r.id        = w->id;
+    Net *c = os_net(n->t->os, &r, *a);
+    b32  ok = c && netwatch(n->t, n->mb, w, 5000, 1, 0, 0, 0, a) &&
+              connwatch(n->t->os, n->sm, s, 5000, hasconn);
+    check(n->t, ok, "os_net connects");
+    if (c && !ok) {
+        os_netclose(n->t->os, c);
+        c = 0;
+    }
+    return c;
+}
+
+static void testnet(Selftest *t, Arena *perm, Arena scratch)
+{
+    Os      *os = t->os;
+    NetTest  n  = {};
+    n.t  = t;
+    n.mb = newmailbox(perm, 1<<20, 0, 0);
+    n.sm = newmailbox(perm, 1<<20, 0, 0);
+    n.id = 5000;
+    Listener *l    = 0;
+    b32       used = 0;
+    for (i32 i = 0; !l && i < 20; i++) {
+        n.port = 20000 + (i32)(os_random(os)%10000);
+        l      = os_listenport(os, n.port, -1, n.sm, 7000, 8, &used);
+    }
+    if (!check(t, l!=0, "a port for os_net")) {
+        return;
+    }
+    NetWatch  *w = alloc<NetWatch>(perm);
+    ConnWatch *s = alloc<ConnWatch>(perm);
+    Arena      a = scratch;
+
+    // Both ways, no more than there is room for, then the server breaks it
+    Net *c = nettest(&n, &a, 1000, w, s);
+    if (c) {
+        os_netsend(os, c, "0123456789");
+        check(t, netwatch(t, n.mb, w, 5000, 1, 1, 0, 0, &a), "what it sends is sent");
+        check(t, connwatch(os, n.sm, s, 5000, has10) && finish(&s->got)=="0123456789",
+              "and arrives");
+        Str mega = {allocbytes(&a, 1<<20), 1<<20};
+        for (iz i = 0; i < mega.len; i++) {
+            mega[i] = (u8)(i * 7 + i/256);
+        }
+        os_connwrite(os, s->c, mega);
+        check(t, netwatch(t, n.mb, w, 5000, 1, 1, 1000, 0, &a), "as much comes as has room");
+        netwatch(t, n.mb, w, 200, 1, 1, 1001, 0, &a);
+        check(t, w->got.len==1000, "and no more");
+        os_netroom(os, c, 1<<20);
+        check(t, netwatch(t, n.mb, w, 5000, 1, 1, mega.len, 0, &a), "the rest once there is");
+        check(t, finish(&w->got)==mega, "in order and whole");
+        os_connclose(os, s->c);
+        check(t, netwatch(t, n.mb, w, 5000, 1, 1, 0, 1, &a) && w->err==HTTP_EIO && w->why.len,
+              "a server that breaks it off is an error");
+        os_netclose(os, c);
+        mailwait(n.mb, 100);
+        Mail m = mailtake(n.mb);
+        for (Record r; (r = mailnext(&m)).ok;) {
+            netrecord(w, r, os, &a);
+        }
+        check(t, !w->after && w->ups==1 && w->sents==1, "and the last record");
+    }
+
+    // Four megabytes to a server that takes them, nothing sent after, but
+    // still received
+    a = scratch;
+    c = nettest(&n, &a, 1<<16, w, s);
+    if (c) {
+        s->got = Buf(&a, 4<<20);
+        Str four = {allocbytes(&a, 4<<20), 4<<20};
+        for (iz i = 0; i < four.len; i++) {
+            four[i] = (u8)(i * 11 + i/256);
+        }
+        os_netsend(os, c, four);
+        check(t, netwatch(t, n.mb, w, 10000, 1, 1, 0, 0, &a, n.sm, s), "4 MiB are sent");
+        os_netshut(os, c);
+        check(t, connwatch(os, n.sm, s, 5000, hasfour) && finish(&s->got)==four,
+              "and arrive whole");
+        check(t, connwatch(os, n.sm, s, 5000, haseof), "the server sees os_netshut");
+        os_connwrite(os, s->c, "bye");
+        check(t, netwatch(t, n.mb, w, 5000, 1, 1, 3, 0, &a) && finish(&w->got)=="bye",
+              "whose answer still comes");
+        os_netclose(os, c);
+        os_connclose(os, s->c);
+    }
+
+    // Closed in the middle of sending, which the server doesn't take
+    a = scratch;
+    c = nettest(&n, &a, 1<<16, w, s);
+    if (c) {
+        Str big = {allocbytes(&a, 16<<20), 16<<20};
+        __builtin_memset(big.data, 'x', (uz)big.len);
+        os_netsend(os, c, big);
+        mailwait(n.mb, 200);
+        i64 t0 = os_ticks(os);
+        os_netclose(os, c);
+        i64 took = os_ticks(os) - t0;
+        check(t, took<20000, "os_netclose returns at once");
+        check(t, netwatch(t, n.mb, w, 2000, 1, 0, 0, 1, &a, n.sm, s) && !w->sents &&
+                 w->endat-t0<SEC, "and ends it, whatever is being sent");
+        os_connclose(os, s->c);
+    }
+
+    // TLS refused, as something came that the owner hasn't had
+    a = scratch;
+    c = nettest(&n, &a, 4, w, s);
+    if (c) {
+        os_connwrite(os, s->c, "OK\r\nslipped in\r\n");
+        netwatch(t, n.mb, w, 5000, 1, 0, 4, 0, &a);
+        os_nettls(os, c);
+        check(t, netwatch(t, n.mb, w, 5000, 1, 0, 4, 1, &a) && w->err==HTTP_EIO && w->ups==1 &&
+                 w->got.len==4 && w->why.len, "no TLS after bytes that nobody asked for");
+        os_netclose(os, c);
+        os_connclose(os, s->c);
+    }
+
+    // TLS with a server that has none
+    a = scratch;
+    c = nettest(&n, &a, 1<<16, w, s);
+    if (c) {
+        os_nettls(os, c);
+        connwatch(os, n.sm, s, 5000, has10);
+        check(t, s->got.len>=10 && s->got.data[0]==22, "TLS begins with a handshake");
+        os_connwrite(os, s->c, "* BAD what is that?\r\n");
+        check(t, netwatch(t, n.mb, w, 5000, 1, 0, 0, 1, &a) && w->err==HTTP_ECONNECT &&
+                 !w->got.len && w->why.len, "and ends at an answer that is none");
+        os_netclose(os, c);
+        os_connclose(os, s->c);
+    }
+
+    // One that doesn't answer: given up in time, or closed before that
+    for (i32 closed = 0; closed < 2; closed++) {
+        a  = scratch;
+        *w = {};
+        w->id  = ++n.id;
+        w->got = Buf(&a, 1<<12);
+        NetReq r = {};
+        r.host      = "localhost";
+        r.port      = n.port;
+        r.tls       = 1;
+        r.connectms = closed ? 30000 : 400;
+        r.room      = 1<<16;
+        r.mbox      = n.mb;
+        r.id        = w->id;
+        i64 t0 = os_ticks(os);
+        c = os_net(os, &r, a);
+        if (!check(t, c!=0, "os_net with TLS")) {
+            break;
+        }
+        if (closed) {
+            netwatch(t, n.mb, w, 200, 0, 0, 0, 1, &a);
+            check(t, !w->ends, "it waits for TLS");
+            t0 = os_ticks(os);
+            os_netclose(os, c);
+        }
+        check(t, netwatch(t, n.mb, w, 5000, 0, 0, 0, 1, &a) && !w->ups, "without TLS it ends");
+        i64 took = w->endat - t0;
+        check(t, closed ? took<SEC : took>=SEC*4/10 && took<2*SEC && w->err==HTTP_ECONNECT,
+              closed ? Str("as soon as it is closed") : Str("in the time it was given"));
+        if (!closed) {
+            os_netclose(os, c);
+        }
+    }
+    os_unlisten(os, l);
+
+    // Nobody there, and nowhere to go
+    Str hosts[] = {"127.0.0.1", "nobody.invalid"};
+    for (iz i = 0; i < countof(hosts); i++) {
+        a  = scratch;
+        *w = {};
+        w->id  = ++n.id;
+        NetReq r = {};
+        r.host      = hosts[i];
+        r.port      = 9;
+        r.connectms = 3000;
+        r.mbox      = n.mb;
+        r.id        = w->id;
+        c = os_net(os, &r, a);
+        check(t, c && netwatch(t, n.mb, w, 6000, 0, 0, 0, 1, &a) && w->err==HTTP_ECONNECT &&
+                 !w->ups && w->why.len, i ? Str("a host that isn't") : Str("a port refused"));
+        if (c) {
+            os_netclose(os, c);
+        }
+        r.port = 0;
+        check(t, !os_net(os, &r, a), "port 0 is none");
+    }
+    say(os, "connections done");
+}
+
+// Connections as told, for tests/sectrust.py, which has servers for them,
+// or by hand: --selftest "net|HOST|PORT|STEP|...". Words before the
+// steps:
+//
+//   tls        TLS from the start
+//   room=N     room for so many bytes, not 64 KiB
+//   many=N     so many at once, on a thread each
+//   times=N    so many one after another, on each thread
+//   close=MS   closed so long after it began, wherever it is by then, and
+//              without steps; one that isn't over at once isn't done
+//
+// Steps, each to be done within ten seconds:
+//
+//   begintls   TLS begins now
+//   line       a line comes, which is printed
+//   >TEXT      TEXT and CRLF are sent
+//   send=N     so many bytes are sent
+//   read=N     so many bytes come
+//   more=N     there is room for so many more
+//   shut       nothing more is sent
+//   end        it ends, by itself
+//   sleep=MS   or until it ends
+//
+// Prints what each step came to, up to one that isn't done, and how the
+// connection ended. Of several connections, prints each outcome once and
+// how many had it. Succeeds if every step was done.
+
+struct NetScript {
+    Str        host;
+    i32        port;
+    b32        tls;
+    i64        room;
+    i32        many;
+    i32        times;
+    i32        close;  // ms, or -1
+    Slice<Str> steps;
+};
+
+static Str netplay(Selftest *t, NetScript *s, Mailbox *mb, u64 id, b32 *done, Arena *a)
+{
+    Os *os = t->os;
+    Buf b(a, 1<<12);
+    NetWatch w = {};
+    w.id  = id;
+    w.got = Buf(a, 1<<20);
+    NetReq r = {};
+    r.host      = s->host;
+    r.port      = s->port;
+    r.tls       = s->tls;
+    r.connectms = 10000;
+    r.room      = s->room;
+    r.mbox      = mb;
+    r.id        = id;
+    Net *c   = os_net(os, &r, *a);
+    iz   off = 0;  // read so far
+    b32  ok  = c != 0;
+    i64  t0  = 0;
+    if (c && s->close>=0) {
+        netwatch(t, mb, &w, s->close, 0, 0, 0, 1, a);
+        t0 = os_ticks(os);
+    } else if (c) {
+        ok = netwatch(t, mb, &w, 20000, 1, 0, 0, 0, a);
+        print(&b, ok ? Str("up\n") : Str(""));
+    }
+    for (iz i = 0; ok && i < s->steps.len; i++) {
+        Str step = s->steps[i];
+        Cut eq   = cut(step, '=');
+        i64 num  = eq.ok ? parseint(eq.tail).val : 0;
+        if (step == "begintls") {
+            i32 ups = w.ups;
+            ok = w.got.len == off;
+            if (ok) {
+                os_nettls(os, c);
+                ok = netwatch(t, mb, &w, 20000, ups+1, 0, 0, 0, a);
+            }
+            if (w.got.len != off) {  // and the owner refuses that
+                print(&b, w.ups>ups ? Str("TLS after more came in the clear\n")
+                                    : Str("more came in the clear\n"));
+                ok = 0;
+            } else if (ok) {
+                print(&b, "up with TLS\n");
+            }
+        } else if (step == "line") {
+            i64 until = os_ticks(os) + 10*SEC;
+            Cut line  = {};
+            while (ok && !(line = cut(cuthead(finish(&w.got), off), '\n')).ok) {
+                iz have = w.got.len;
+                ok = netwatch(t, mb, &w, (i32)((until-os_ticks(os))/1000), 0, 0, have+1, 0, a);
+            }
+            if (ok) {
+                off += line.head.len + 1;
+                print(&b, "< ");
+                print(&b, trim(line.head));
+                print(&b, "\n");
+            }
+        } else if (startswith(step, ">") || eq.head=="send") {
+            Str text = {};
+            if (eq.head == "send") {
+                text = {allocbytes(a, (iz)num), (iz)num};
+                for (iz k = 0; k < text.len; k++) {
+                    text[k] = (u8)(k%64==63 ? '\n' : 'x');
+                }
+            } else {
+                text = concat(a, cuthead(step, 1), "\r\n");
+            }
+            i32 sents = w.sents;
+            os_netsend(os, c, text);
+            ok = netwatch(t, mb, &w, 10000, 0, sents+1, 0, 0, a);
+            if (ok) {
+                print(&b, "sent ");
+                print(&b, (i64)text.len);
+                print(&b, "\n");
+            }
+        } else if (eq.head == "read") {
+            ok   = netwatch(t, mb, &w, 10000, 0, 0, off+(iz)num, 0, a);
+            off += ok ? (iz)num : 0;
+            if (ok) {
+                print(&b, "read ");
+                print(&b, num);
+                print(&b, "\n");
+            }
+        } else if (eq.head == "more") {
+            os_netroom(os, c, num);
+        } else if (step == "shut") {
+            os_netshut(os, c);
+        } else if (step == "end") {
+            ok = netwatch(t, mb, &w, 10000, 0, 0, 0, 1, a);
+        } else if (eq.head == "sleep") {
+            netwatch(t, mb, &w, (i32)num, 0, 0, 0, 1, a);
+        } else {
+            ok = 0;
+        }
+        if (!ok) {
+            print(&b, "not done: ");
+            print(&b, step);
+            print(&b, "\n");
+        }
+    }
+    if (c) {
+        // What came unasked for, before its end or before it is closed
+        b32 ended = netwatch(t, mb, &w, 0, 0, 0, 0, 1, a);
+        os_netclose(os, c);
+        if (!ended && !netwatch(t, mb, &w, 5000, 0, 0, 0, 1, a)) {
+            print(&b, "it does not end\n");
+            ok = 0;
+        } else if (t0 && w.endat-t0>SEC) {
+            print(&b, "it takes its time\n");
+            ok = 0;
+        }
+        if (w.got.len > off) {
+            print(&b, "left ");
+            print(&b, (i64)(w.got.len - off));
+            print(&b, "\n");
+        }
+        if (w.ends) {
+            Str how[] = {"ok", "closed", "connect", "io", "too big", "trust"};
+            print(&b, "end ");
+            print(&b, w.err>=0 && w.err<countof(how) ? how[w.err] : Str("?"));
+            print(&b, w.why.len ? Str(": ") : Str(""));
+            print(&b, w.why);
+            print(&b, "\n");
+        }
+    }
+    *done = ok;
+    return finish(&b);
+}
+
+struct NetOutcome {
+    Str text;
+    i32 count;
+};
+
+struct NetPlayers {
+    Selftest         *t;
+    NetScript         script;
+    Group             group;
+    Lock              lock;      // for what follows
+    i32               started;
+    b32               failed;
+    Slice<NetOutcome> outcomes;
+    Arena             perm;
+};
+
+static void netplayer(void *arg)
+{
+    NetPlayers *p  = (NetPlayers *)arg;
+    Os         *os = p->t->os;
+    Region     *r  = os_reserve(os, (iz)1<<27);
+    os_lock(&p->lock);
+    u64 id = (u64)++p->started << 32;
+    os_unlock(&p->lock);
+    Arena    perm = newarena(r);
+    Mailbox *mb   = newmailbox(&perm, 1<<17, 0, 0);
+    for (i32 i = 0; i < p->script.times; i++) {
+        Arena a    = perm;
+        b32   done = 0;
+        Str   text = netplay(p->t, &p->script, mb, ++id, &done, &a);
+        os_lock(&p->lock);
+        p->failed |= !done;
+        iz k = 0;
+        for (; k<p->outcomes.len && !(p->outcomes[k].text==text); k++) {}
+        if (k == p->outcomes.len) {
+            NetOutcome o = {clone(&p->perm, text), 0};
+            p->outcomes = push(&p->perm, p->outcomes, o);
+        }
+        p->outcomes[k].count++;
+        os_unlock(&p->lock);
+    }
+    leave(&p->group);
+}
+
+static i32 selftestnet(Os *os, Arena *perm, Str line)
+{
+    Selftest t = {};
+    t.os = os;
+    NetPlayers *p = alloc<NetPlayers>(perm);
+    NetScript  *s = &p->script;
+    p->t     = &t;
+    s->room  = 1<<16;
+    s->many  = 1;
+    s->times = 1;
+    s->close = -1;
+    for (i32 i = 0; line.data; i++) {
+        Cut word = cut(line, '|');
+        Cut eq   = cut(word.head, '=');
+        i64 num  = eq.ok ? parseint(eq.tail).val : 0;
+        line = word.ok ? word.tail : Str{};
+        if      (i == 0)               {}
+        else if (i == 1)               s->host  = word.head;
+        else if (i == 2)               s->port  = (i32)parseint(word.head).val;
+        else if (word.head == "tls")   s->tls   = 1;
+        else if (eq.head == "room")    s->room  = num;
+        else if (eq.head == "many")    s->many  = (i32)num;
+        else if (eq.head == "times")   s->times = (i32)num;
+        else if (eq.head == "close")   s->close = (i32)num;
+        else                           s->steps = push(perm, s->steps, word.head);
+    }
+
+    os_lockinit(&p->lock);
+    if (!os_eventinit(&p->group.done)) {
+        return 2;
+    }
+    p->perm       = newarena(os_reserve(os, (iz)1<<27));
+    p->group.left = s->many;
+    for (i32 i = 0; i < s->many; i++) {
+        if (!os_thread(os, netplayer, p)) {
+            os_print(os, 2, "selftest: no thread\n");
+            return 2;
+        }
+    }
+    b32 over = waitgroup(os, &p->group, 120000);
+    Buf b(perm, 1<<12);
+    os_lock(&p->lock);
+    for (iz i = 0; i < p->outcomes.len; i++) {
+        if (s->many>1 || s->times>1) {
+            print(&b, (i64)p->outcomes[i].count);
+            print(&b, " times:\n");
+        }
+        print(&b, p->outcomes[i].text);
+    }
+    os_unlock(&p->lock);
+    print(&b, over ? Str("") : Str("not over yet\n"));
+    os_print(os, 1, finish(&b));
+    return !over || p->failed;
+}
+
+
 // One window per state directory (door.cpp): the window lock, which
 // another state directory does not share, and a launch knocking at the
 // window's door. The door stays open until the process ends.
@@ -2271,6 +2811,9 @@ static void testdoor(Selftest *t, Arena *perm, Arena scratch, Str dir)
 
 static i32 selftestio(Os *os, Arena *perm, Arena scratch, Str url)
 {
+    if (startswith(url, "net|")) {
+        return selftestnet(os, perm, url);
+    }
     Selftest t = {};
     t.os = os;
     i64 t0 = os_ticks(os);
@@ -2288,6 +2831,7 @@ static i32 selftestio(Os *os, Arena *perm, Arena scratch, Str url)
     testlocks(&t, a, dir);
     testendpoints(&t, perm, a, dir);
     testports(&t, perm, a, dir);
+    testnet(&t, perm, a);
     testdoor(&t, perm, a, dir);
     testprocs(&t, perm, a, dir);
     if (url.len) {

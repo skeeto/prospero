@@ -16,8 +16,9 @@
 #include <errno.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>  // getaddrinfo
 #include <netinet/in.h>
-#include <netinet/tcp.h>  // TCP_NODELAY
+#include <netinet/tcp.h>  // TCP_NODELAY, TCP_KEEPINTVL
 #include <poll.h>
 #include <pthread.h>
 #include <pwd.h>  // getpwuid
@@ -4938,13 +4939,646 @@ static void os_httpfree(Os *, Http *h)
     httprelease(h);
 }
 
-// Connections: none yet
-static Net    *os_net(Os *, NetReq *, Arena) { return 0; }
-static void    os_nettls(Os *, Net *) {}
-static void    os_netsend(Os *, Net *, Str) {}
-static void    os_netshut(Os *, Net *) {}
-static void    os_netroom(Os *, Net *, i64) {}
-static void    os_netclose(Os *, Net *) {}
+// Connections (os_net): one thread for each owns its socket and its TLS
+// (tlsedge_* of http_httplib.cpp), and sleeps in poll until the server or
+// the owner has something for it. The owner says what it wants under the
+// lock, and wakes it through a pipe.
+
+extern "C" {
+void *tlsedge_new(i32 fd, char const *host, char *err, iz errcap);
+void  tlsedge_free(void *);
+i32   tlsedge_shake(void *);
+iz    tlsedge_read(void *, void *buf, iz len);
+iz    tlsedge_write(void *, void const *buf, iz len);
+i32   tlsedge_bye(void *);
+}
+
+enum {
+    TLSEDGE_READ  = -1,
+    TLSEDGE_WRITE = -2,
+    TLSEDGE_FAIL  = -3,
+};
+
+enum : i32 {
+    NET_ADDRS   = 16,      // of a host's, those that are tried
+    NET_STAGGER = 250,     // ms for one before the next is tried beside it
+    NET_BUFLEN  = 1<<14,   // a record of TLS
+    NET_IDLE    = 60,      // s of silence before the first keepalive probe,
+    NET_PROBE   = 15,      // and between probes,
+    NET_PROBES  = 4,       // so many of which go unanswered
+};
+
+struct NetAddr {
+    struct sockaddr_storage sa;
+    socklen_t               len;
+};
+
+// A host's addresses being looked up, on a thread of its own, since
+// nothing can end getaddrinfo. Whoever is last to let go of it frees it.
+struct NetLookup {
+    i32     refs;  // atomic
+    Event   done;  // signaled once it is over,
+    b32     over;  // atomic: and this set, the rest being there
+    i32     err;   // EAI_*
+    i32     saved; // errno, for EAI_SYSTEM
+    i32     naddrs;
+    NetAddr addrs[NET_ADDRS];
+    i32     port;
+    char   *host;
+};
+
+struct Net {
+    i32      refs;       // atomic: the owner and the thread
+    Os      *os;
+    Mailbox *mbox;
+    u64      id;
+    char    *host;
+    i32      port;
+    b32      tls;        // from the start
+    i32      connectms;
+    Event    wake;       // the owner said something
+
+    // Under the lock
+    Lock lock;
+    b32  closed;         // let go
+    b32  begintls;       // os_nettls, when so many bytes had been
+    i64  clearat;        // received
+    b32  shut;           // os_netshut
+    b32  sending;        // out is to be sent, or null for want of memory
+    Str  out;
+    i64  room;
+    i64  got;            // bytes received
+
+    // The thread's
+    i32  fd;             // -1 before it is connected
+    void *edge;          // its TLS, or null
+    iz   sent;           // of out
+    b32  finished;       // nothing more is sent
+    char err[512];       // how it ends, null-terminated
+    char edgeerr[512];   // from tlsedge_*
+    u8   buf[NET_BUFLEN];
+};
+
+static void netrelease(Net *n)
+{
+    if (!__atomic_sub_fetch(&n->refs, 1, __ATOMIC_ACQ_REL)) {
+        close((i32)n->wake.h[0]);
+        close((i32)n->wake.h[1]);
+        free(n->out.data);
+        free(n);
+    }
+}
+
+// Append to the description of how it ends, cut short if too long.
+static void nettell(Net *n, Str s)
+{
+    iz has = (iz)__builtin_strlen(n->err);
+    iz cap = countof(n->err) - 1 - has;
+    iz len = s.len<cap ? s.len : cap;
+    copybytes(n->err+has, s.data, len);
+    n->err[has+len] = 0;
+}
+
+static void nettell(Net *n, char const *s)
+{
+    nettell(n, Str{(u8 *)s, (iz)__builtin_strlen(s)});
+}
+
+static void nettell(Net *n, i32 err)  // an errno
+{
+    char buf[256] = {};
+    nettell(n, errtext(err, buf, strerror_r(err, buf, sizeof(buf))));
+}
+
+// "WHAT within S s"
+static void nettelllate(Net *n, Str what)
+{
+    u8  mem[32];
+    iz  i = countof(mem);
+    i32 s = (n->connectms + 999)/1000;
+    do mem[--i] = (u8)('0' + s%10); while (s /= 10);
+    nettell(n, what);
+    nettell(n, " within ");
+    nettell(n, Str{mem+i, countof(mem)-i});
+    nettell(n, " s");
+}
+
+static b32 netclosed(Net *n)
+{
+    os_lock(&n->lock);
+    b32 r = n->closed;
+    os_unlock(&n->lock);
+    return r;
+}
+
+// Sleep until the owner says something, which is p[0]'s, one of the
+// others is ready, or a time in ticks comes (-1: none).
+static void netsleep(Net *n, struct pollfd *p, i32 len, i64 until)
+{
+    i32 ms = -1;
+    if (until >= 0) {
+        i64 left = until - monotonic();
+        ms = left<=0 ? 0 : (i32)((left + 999)/1000);
+    }
+    p[0].fd     = (i32)n->wake.h[0];
+    p[0].events = POLLIN;
+    if (poll(p, (nfds_t)len, ms)>0 && p[0].revents) {
+        os_wait(&n->wake, 0);
+    }
+}
+
+static void lookuprelease(NetLookup *l)
+{
+    if (!__atomic_sub_fetch(&l->refs, 1, __ATOMIC_ACQ_REL)) {
+        close((i32)l->done.h[0]);
+        close((i32)l->done.h[1]);
+        free(l);
+    }
+}
+
+static void lookup(NetLookup *l, i32 flags)
+{
+    struct addrinfo hints = {}, *list = 0;
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags    = flags;
+    l->err   = getaddrinfo(l->host, 0, &hints, &list);
+    l->saved = errno;
+    if (l->err) {
+        return;
+    }
+    for (struct addrinfo *a = list; a && l->naddrs<NET_ADDRS; a = a->ai_next) {
+        if (a->ai_family==AF_INET || a->ai_family==AF_INET6) {
+            NetAddr *dst = l->addrs + l->naddrs++;
+            copybytes(&dst->sa, a->ai_addr, (iz)a->ai_addrlen);
+            dst->len = a->ai_addrlen;
+            in_port_t port = htons((uint16_t)l->port);
+            if (a->ai_family == AF_INET6) {
+                ((struct sockaddr_in6 *)&dst->sa)->sin6_port = port;
+            } else {
+                ((struct sockaddr_in *)&dst->sa)->sin_port = port;
+            }
+        }
+    }
+    freeaddrinfo(list);
+}
+
+static void lookupthread(void *arg)
+{
+    NetLookup *l = (NetLookup *)arg;
+    lookup(l, 0);
+    __atomic_store_n(&l->over, 1, __ATOMIC_RELEASE);
+    os_signal(&l->done);
+    lookuprelease(l);
+}
+
+// The host's addresses, or null with the error in *r. The caller lets
+// go of them.
+static NetLookup *netlookup(Net *n, i64 until, i32 *r)
+{
+    iz         len = (iz)__builtin_strlen(n->host) + 1;
+    NetLookup *l   = (NetLookup *)calloc(1, sizeof(NetLookup)+(uz)len);
+    *r = HTTP_ECONNECT;
+    if (!l || !os_eventinit(&l->done)) {
+        nettell(n, errno);
+        free(l);
+        return 0;
+    }
+    l->refs = 1;
+    l->port = n->port;
+    l->host = (char *)(l + 1);
+    copybytes(l->host, n->host, len);
+
+    lookup(l, AI_NUMERICHOST);  // an address takes no thread, and no time
+    if (l->err) {
+        l->refs = 2;
+        if (!os_thread(n->os, lookupthread, l)) {
+            nettell(n, "no thread to look up its address");
+            l->refs = 1;
+            lookuprelease(l);
+            return 0;
+        }
+        struct pollfd p[2] = {};
+        for (;;) {
+            p[1].fd     = (i32)l->done.h[0];
+            p[1].events = POLLIN;
+            netsleep(n, p, countof(p), until);
+            if (netclosed(n)) {
+                *r = HTTP_ECANCEL;
+            } else if (__atomic_load_n(&l->over, __ATOMIC_ACQUIRE)) {
+                break;
+            } else if (monotonic() >= until) {
+                nettelllate(n, "its address was not found");
+            } else {
+                continue;
+            }
+            lookuprelease(l);
+            return 0;
+        }
+    }
+    if (l->err || !l->naddrs) {
+        nettell(n, "its address was not found: ");
+        if (l->err == EAI_SYSTEM) {
+            nettell(n, l->saved);
+        } else {
+            nettell(n, l->err ? gai_strerror(l->err) : "it has none");
+        }
+        lookuprelease(l);
+        return 0;
+    }
+    return l;
+}
+
+// Connect to one of the addresses, the first that answers: each has a
+// moment before the next is tried beside it (RFC 8305), since one that
+// doesn't answer at all may take all of the time. Returns HTTP_OK with
+// the socket in n->fd, or an error.
+static i32 netdial(Net *n)
+{
+    i64        now   = monotonic();
+    i64        until = now + (i64)n->connectms*1000;
+    i32        r     = HTTP_ECONNECT;
+    NetLookup *l     = netlookup(n, until, &r);
+    if (!l) {
+        return r;
+    }
+
+    struct pollfd p[1+NET_ADDRS] = {};
+    i32 tried = 0;
+    i32 live  = 0;
+    i32 err   = 0;  // of an address that was reached, if there was one
+    i64 next  = 0;
+    for (i32 i = 0; i < NET_ADDRS; i++) {
+        p[1+i].fd     = -1;  // passed over
+        p[1+i].events = POLLOUT;
+    }
+    while (n->fd < 0) {
+        now = monotonic();
+        i32 failed = 0;
+        if (netclosed(n)) {
+            r = HTTP_ECANCEL;
+            break;
+        } else if (now >= until) {
+            nettelllate(n, "it did not answer");
+            break;
+        } else if (tried<l->naddrs && (!live || now>=next)) {
+            NetAddr *a  = l->addrs + tried;
+            i32      fd = cloexecsocket(a->sa.ss_family);
+            if (fd>=0 && !fcntl(fd, F_SETFL, O_NONBLOCK) &&
+                    (!connect(fd, (struct sockaddr *)&a->sa, a->len) || errno==EINPROGRESS)) {
+                p[1+tried].fd = fd;
+                live++;
+            } else {
+                failed = errno;
+                if (fd >= 0) {
+                    close(fd);
+                }
+            }
+            tried++;
+            next = now + NET_STAGGER*1000;
+        } else if (!live) {
+            nettell(n, err);
+            break;
+        } else {
+            netsleep(n, p, 1+tried, tried<l->naddrs && next<until ? next : until);
+            for (i32 i = 1; n->fd<0 && i<=tried; i++) {
+                if (p[i].fd<0 || !p[i].revents) {
+                    continue;
+                }
+                socklen_t len = sizeof(failed);
+                failed = 0;
+                if (getsockopt(p[i].fd, SOL_SOCKET, SO_ERROR, &failed, &len)) {
+                    failed = errno;
+                }
+                if (failed) {
+                    close(p[i].fd);
+                    p[i].fd = -1;
+                    live--;
+                    break;  // the others at the next turn
+                }
+                n->fd = p[i].fd;
+                p[i].fd = -1;
+            }
+        }
+        if (failed) {
+            b32 nowhere = failed==ENETUNREACH || failed==EHOSTUNREACH ||
+                          failed==EADDRNOTAVAIL || failed==EAFNOSUPPORT;
+            err = err && nowhere ? err : failed;
+        }
+    }
+    for (i32 i = 1; i <= tried; i++) {
+        if (p[i].fd >= 0) {
+            close(p[i].fd);
+        }
+    }
+    lookuprelease(l);
+    return n->fd<0 ? r : HTTP_OK;
+}
+
+// Bytes that came in the clear and that nobody asked for under TLS: those
+// received since os_nettls, or waiting to be. Looked for by the thread
+// that receives, right before the handshake begins, as after that nothing
+// more is taken for the server's in the clear.
+static b32 netearly(Net *n)
+{
+    os_lock(&n->lock);
+    b32 r = n->got != n->clearat;
+    os_unlock(&n->lock);
+    u8 b;
+    return r || recv(n->fd, &b, 1, MSG_PEEK)>0;
+}
+
+// Begin TLS, on a connection that had none if it is late: HTTP_OK, or an
+// error.
+static i32 netshake(Net *n, b32 late)
+{
+    i64 until = monotonic() + (i64)n->connectms*1000;
+    n->edge = tlsedge_new(n->fd, n->host, n->edgeerr, countof(n->edgeerr));
+    if (!n->edge) {
+        nettell(n, "TLS did not begin");
+        return HTTP_ECONNECT;
+    } else if (late && netearly(n)) {
+        nettell(n, "something came before TLS began, which anyone could have sent");
+        return HTTP_EIO;
+    }
+    for (;;) {
+        i32 r = tlsedge_shake(n->edge);
+        if (r == EDGE_OK) {
+            return HTTP_OK;
+        } else if (r!=TLSEDGE_READ && r!=TLSEDGE_WRITE) {
+            nettell(n, n->edgeerr);
+            return r==EDGE_TRUST ? HTTP_ETRUST : HTTP_ECONNECT;
+        }
+        struct pollfd p[2] = {};
+        p[1].fd     = n->fd;
+        p[1].events = r==TLSEDGE_READ ? POLLIN : POLLOUT;
+        netsleep(n, p, countof(p), until);
+        if (netclosed(n)) {
+            return HTTP_ECANCEL;
+        } else if (monotonic() >= until) {
+            nettelllate(n, "TLS did not begin");
+            return HTTP_ECONNECT;
+        }
+    }
+}
+
+// How a step of reading or writing went: a count, or what to wait for,
+// or TLSEDGE_FAIL, described if it is the first.
+static iz netstep(Net *n, iz r, i32 wait)
+{
+    b32 again = !n->edge && r<0 && (errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR);
+    if (r>=0 || again || (n->edge && r!=TLSEDGE_FAIL)) {
+        return again ? wait : r;
+    } else if (!*n->err && n->edge) {
+        nettell(n, n->edgeerr);
+    } else if (!*n->err) {
+        nettell(n, errno);
+    }
+    return TLSEDGE_FAIL;
+}
+
+// Read at most len bytes into n->buf, 0 being the server's end.
+static iz netread(Net *n, iz len)
+{
+    iz r = n->edge ? tlsedge_read(n->edge, n->buf, len) : recv(n->fd, n->buf, (uz)len, 0);
+    return netstep(n, r, TLSEDGE_READ);
+}
+
+static iz netwrite(Net *n, Str s)
+{
+    iz r = n->edge ? tlsedge_write(n->edge, s.data, s.len) : send(n->fd, s.data, (uz)s.len, 0);
+    return netstep(n, r, TLSEDGE_WRITE);
+}
+
+// All of out is gone, so the owner may send again.
+static void netsent(Net *n)
+{
+    os_lock(&n->lock);
+    u8 *data = n->out.data;
+    n->out     = {};
+    n->sending = 0;
+    os_unlock(&n->lock);
+    free(data);
+    n->sent = 0;
+    mailpost(n->mbox, NET_SENT, n->id, {}, 1);
+}
+
+static void netgot(Net *n, iz len)
+{
+    os_lock(&n->lock);
+    n->got  += len;
+    n->room -= len;
+    os_unlock(&n->lock);
+    iz max = mailmax(n->mbox);
+    for (iz off = 0; off < len; off += max) {
+        iz part = len-off<max ? len-off : max;
+        mailpost(n->mbox, NET_DATA, n->id, {n->buf+off, part}, 1);
+    }
+}
+
+// Each line goes as it is written, without waiting for more, and a
+// server that is gone without a word, as after the computer slept, is
+// found so within two minutes.
+static void netoptions(i32 fd)
+{
+    i32 on = 1, idle = NET_IDLE, probe = NET_PROBE, probes = NET_PROBES;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+    #ifdef __APPLE__
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+    #else
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    #endif
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &probe, sizeof(probe));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
+}
+
+// The connection from its beginning to its end, which it returns.
+static i32 netrun(Net *n)
+{
+    i32 r = netdial(n);
+    if (!r) {
+        netoptions(n->fd);
+        r = n->tls ? netshake(n, 0) : HTTP_OK;
+    }
+    if (r) {
+        return r;
+    }
+    mailpost(n->mbox, NET_UP, n->id, {}, 1);
+
+    b32 broke = 0;  // while sending: what came before that is still read
+    for (;;) {
+        os_lock(&n->lock);
+        b32 closed   = n->closed;
+        b32 begintls = n->begintls;
+        b32 shut     = n->shut && !n->finished;
+        b32 sending  = n->sending;
+        Str out      = n->out;
+        i64 room     = n->room;
+        n->begintls = 0;
+        os_unlock(&n->lock);
+
+        if (closed) {
+            if (n->edge && !sending && !n->finished) {
+                tlsedge_bye(n->edge);  // if it goes at once
+            }
+            return HTTP_ECANCEL;
+        } else if (begintls) {
+            r = netshake(n, 1);
+            if (r) {
+                return r;
+            }
+            mailpost(n->mbox, NET_UP, n->id, {}, 1);
+            continue;
+        } else if (sending && !out.data) {
+            nettell(n, "out of memory");
+            return HTTP_EIO;
+        }
+
+        b32 moved = 0;
+        iz  put   = 0;
+        iz  got   = TLSEDGE_READ;
+        if (broke) {
+            // Nothing more
+        } else if (sending) {
+            put   = n->sent<out.len ? netwrite(n, cuthead(out, n->sent)) : 0;
+            moved = put >= 0;
+            n->sent += moved ? put : 0;
+            if (n->sent == out.len) {
+                netsent(n);
+            }
+        } else if (shut) {
+            put = n->edge ? netstep(n, tlsedge_bye(n->edge), 0) : 0;
+            if (!put) {
+                shutdown(n->fd, SHUT_WR);
+                n->finished = 1;
+            }
+        }
+        broke |= put == TLSEDGE_FAIL;
+        if (room > 0) {
+            got = netread(n, room<NET_BUFLEN ? (iz)room : (iz)NET_BUFLEN);
+            if (got > 0) {
+                netgot(n, got);
+                moved = 1;
+            }
+        }
+        if (got==TLSEDGE_FAIL || (broke && got<=0)) {
+            return HTTP_EIO;
+        } else if (!got) {
+            return HTTP_OK;
+        } else if (moved) {
+            continue;
+        }
+
+        // Without anything to wait for there, the socket isn't looked at:
+        // that its server is gone would wake this again and again
+        struct pollfd p[2] = {};
+        b32 reads = room > 0;
+        b32 in    = put==TLSEDGE_READ  || (reads && got==TLSEDGE_READ);
+        b32 full  = put==TLSEDGE_WRITE || (reads && got==TLSEDGE_WRITE);
+        p[1].events = (short)((in ? POLLIN : 0) | (full ? POLLOUT : 0));
+        p[1].fd     = in || full ? n->fd : -1;
+        netsleep(n, p, countof(p), -1);
+    }
+}
+
+static void netthread(void *arg)
+{
+    Net *n   = (Net *)arg;
+    i32  err = netrun(n);
+    if (n->edge) {
+        tlsedge_free(n->edge);
+    }
+    if (n->fd >= 0) {
+        close(n->fd);
+    }
+    u8 msg[4+countof(n->err)];
+    iz len = (iz)__builtin_strlen(n->err);
+    put32(msg, err);
+    copybytes(msg+4, n->err, len);
+    mailpost(n->mbox, NET_END, n->id, {msg, 4+len}, 1);
+    netrelease(n);
+}
+
+static Net *os_net(Os *os, NetReq *req, Arena)
+{
+    if (!req->host.len || hasnul(req->host) || req->port<1 || req->port>65535) {
+        errno = EINVAL;
+        return 0;
+    }
+    Net *n = (Net *)calloc(1, sizeof(Net)+(uz)req->host.len+1);
+    if (!n || !os_eventinit(&n->wake)) {
+        free(n);
+        return 0;
+    }
+    os_lockinit(&n->lock);
+    n->refs      = 2;
+    n->os        = os;
+    n->mbox      = req->mbox;
+    n->id        = req->id;
+    n->host      = (char *)(n + 1);
+    n->port      = req->port;
+    n->tls       = req->tls;
+    n->connectms = req->connectms;
+    n->room      = req->room;
+    n->fd        = -1;
+    copybytes(n->host, req->host.data, req->host.len);
+    if (!os_thread(os, netthread, n)) {
+        n->refs = 1;
+        netrelease(n);
+        errno = EAGAIN;
+        return 0;
+    }
+    return n;
+}
+
+static void os_nettls(Os *, Net *n)
+{
+    os_lock(&n->lock);
+    n->begintls = 1;
+    n->clearat  = n->got;
+    os_unlock(&n->lock);
+    os_signal(&n->wake);
+}
+
+static void os_netsend(Os *, Net *n, Str s)
+{
+    u8 *data = (u8 *)malloc((uz)s.len + 1);  // never null for want of bytes
+    if (data) {
+        copybytes(data, s.data, s.len);
+    }
+    os_lock(&n->lock);
+    assert(!n->sending);
+    n->out     = {data, data ? s.len : 0};
+    n->sending = 1;
+    os_unlock(&n->lock);
+    os_signal(&n->wake);
+}
+
+static void os_netshut(Os *, Net *n)
+{
+    os_lock(&n->lock);
+    n->shut = 1;
+    os_unlock(&n->lock);
+    os_signal(&n->wake);
+}
+
+static void os_netroom(Os *, Net *n, i64 more)
+{
+    os_lock(&n->lock);
+    n->room += more;
+    os_unlock(&n->lock);
+    os_signal(&n->wake);
+}
+
+static void os_netclose(Os *, Net *n)
+{
+    os_lock(&n->lock);
+    n->closed = 1;
+    os_unlock(&n->lock);
+    os_signal(&n->wake);
+    netrelease(n);
+}
 
 
 #if PROSPERO_GUI
