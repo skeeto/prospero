@@ -3,6 +3,10 @@
 // $ prospero --selftest URL        (processes and HTTP, against
 //                                  tests/fake_provider.py at URL)
 // $ prospero --selftest "net|..."  (one connection: selftestnet)
+// $ prospero --selftest tls://HOST:PORT
+//                                 (processes, and a TLS server there with a
+//                                  certificate that is to be refused, such
+//                                  as openssl s_server with one of its own)
 //
 // Processes run through the agent's shell (findshell): /bin/sh, or
 // busybox sh on Windows. Without a POSIX shell, the shell-specific checks
@@ -2727,6 +2731,311 @@ static i32 selftestnet(Os *os, Arena *perm, Str line)
 }
 
 
+
+// Connections that plugins have (os_net), with an os_listenport's as the
+// server.
+
+struct NetSeen {
+    u64 id;
+    i32 ups;
+    i32 sents;
+    i32 ends;
+    i32 err;
+    b32 after;  // a record came after the end
+    Buf got;
+    Buf text;   // what the end says
+};
+
+static b32 nwup(NetSeen *w)     { return w->ups > 0; }
+static b32 nwtls(NetSeen *w)    { return w->ups > 1; }
+static b32 nwsent(NetSeen *w)   { return w->sents > 0; }
+static b32 nw100k(NetSeen *w)   { return w->got.len >= 100000; }
+static b32 nw1000(NetSeen *w)   { return w->got.len >= 1000; }
+static b32 nw4(NetSeen *w)      { return w->got.len >= 4; }
+static b32 nwover(NetSeen *w)   { return w->ends > 0; }
+static b32 nwnever(NetSeen *)   { return 0; }
+static b32 has1m(ConnWatch *w)   { return w->got.len >= 1<<20; }
+static b32 hassome(ConnWatch *w) { return w->got.len > 0; }
+static b32 hasnothing(ConnWatch *) { return 0; }
+
+// Collect records of one connection until the condition holds, or it is
+// over (but for nwnever), or ms pass. Returns 1 if it held.
+static b32 netsee(Os *os, Mailbox *mb, NetSeen *w, i32 ms, b32 (*done)(NetSeen *))
+{
+    i64 deadline = os_ticks(os) + (i64)ms*1000;
+    while (!done(w)) {
+        i64 left = deadline - os_ticks(os);
+        if (left<=0 || (w->ends && done!=nwnever)) {
+            return 0;
+        }
+        mailwait(mb, (i32)(left/1000 + 1));
+        Mail m = mailtake(mb);
+        for (Record r; (r = mailnext(&m)).ok;) {
+            if (r.id != w->id) {
+                continue;
+            }
+            w->after |= w->ends > 0;
+            switch (r.type) {
+            case NET_UP:   w->ups++;                break;
+            case NET_SENT: w->sents++;              break;
+            case NET_DATA: print(&w->got, r.data);  break;
+            case NET_END:  w->ends++;
+                           w->err = get32(r.data);
+                           print(&w->text, cuthead(r.data, 4));
+                           break;
+            }
+        }
+    }
+    return 1;
+}
+
+static NetSeen newnetseen(Arena *a, u64 id)
+{
+    NetSeen w = {};
+    w.id   = id;
+    w.got  = Buf(a, 1<<17);
+    w.text = Buf(a, 1<<10);
+    return w;
+}
+
+// The next connection the server takes, in w, and whether it came.
+static b32 nettaken(Os *os, Mailbox *sm, ConnWatch *w)
+{
+    w->c       = 0;
+    w->eof     = 0;
+    w->got.len = 0;
+    return connwatch(os, sm, w, 5000, hasconn);
+}
+
+static void testnets(Selftest *t, Arena *perm, Arena scratch)
+{
+    Os       *os   = t->os;
+    Mailbox  *sm   = newmailbox(perm, 1<<16, 0, 0);   // the server's
+    Mailbox  *cm   = newmailbox(perm, 1<<16, 0, 0);   // the client's
+    Listener *l    = 0;
+    i32       port = 0;
+    b32       used = 0;
+    for (i32 i = 0; !l && i < 20; i++) {
+        port = 20000 + (i32)(os_random(os)%20000);
+        l    = os_listenport(os, port, -1, sm, 1, 8, &used);
+    }
+    if (!check(t, l!=0, "a server for connections")) {
+        return;
+    }
+    Str mega = {allocbytes(&scratch, 1<<20), 1<<20};
+    for (iz i = 0; i < mega.len; i++) {
+        mega[i] = megabyte(i);
+    }
+    ConnWatch *s = alloc<ConnWatch>(perm);
+    s->got = Buf(perm, 9<<20);
+    NetReq r = {};
+    r.host      = "127.0.0.1";
+    r.port      = port;
+    r.connectms = 10000;
+    r.room      = 1000;
+    r.mbox      = cm;
+
+    // Both ways, within the room, then this side's end and the server's
+    {
+        Arena    a = scratch;
+        NetSeen w = newnetseen(&a, r.id = 1);
+        Net     *n = os_net(os, &r, a);
+        if (!check(t, n && netsee(os, cm, &w, 5000, nwup), "os_net connects")) {
+            os_unlisten(os, l);
+            return;
+        }
+        check(t, nettaken(os, sm, s), "which the server sees");
+        os_connwrite(os, s->c, takehead(mega, 100000));
+        check(t, netsee(os, cm, &w, 5000, nw1000), "what it sends comes");
+        netsee(os, cm, &w, 200, nwnever);
+        check(t, w.got.len==1000, "as much as there is room for");
+        os_netroom(os, n, 1<<20);
+        check(t, netsee(os, cm, &w, 5000, nw100k) && finish(&w.got)==takehead(mega, 100000),
+              "and the rest once there is more, in order and whole");
+        check(t, !w.sents, "nothing was sent yet");
+        os_netsend(os, n, mega);
+        check(t, connwatch(os, sm, s, 10000, has1m) && finish(&s->got)==mega,
+              "a megabyte goes the other way");
+        check(t, netsee(os, cm, &w, 5000, nwsent) && w.sents==1, "and is told once");
+        os_netshut(os, n);
+        check(t, connwatch(os, sm, s, 5000, haseof), "os_netshut ends what the server reads");
+        os_connwrite(os, s->c, "last");
+        os_connwrite(os, s->c, {});
+        check(t, netsee(os, cm, &w, 5000, nwover) && w.err==HTTP_OK &&
+                 w.got.len==100004 && w.ups==1, "but not what it sends, up to its own end");
+        os_netclose(os, n);
+        netsee(os, cm, &w, 100, nwnever);
+        check(t, w.ends==1 && !w.after, "which is told once, and last");
+        os_connclose(os, s->c);
+    }
+
+    // Closed by its owner, by name this time
+    {
+        Arena    a = scratch;
+        NetSeen w = newnetseen(&a, r.id = 2);
+        r.host = "localhost";
+        Net *n = os_net(os, &r, a);
+        check(t, n && netsee(os, cm, &w, 5000, nwup) && nettaken(os, sm, s),
+              "a connection to localhost");
+        if (n) {
+            i64 t0 = os_ticks(os);
+            os_netclose(os, n);
+            check(t, os_ticks(os)-t0 < SEC/10, "os_netclose is prompt");
+            check(t, netsee(os, cm, &w, 2000, nwover) && w.err==HTTP_ECANCEL,
+                  "and its end comes");
+        }
+        check(t, s->c && connwatch(os, sm, s, 5000, haseof), "to the server too");
+        if (s->c) {
+            os_connclose(os, s->c);
+        }
+        r.host = "127.0.0.1";
+    }
+
+    // Closed by the server as it is sent more than it reads: a reset, or an
+    // end, by how far it came
+    {
+        Arena    a = scratch;
+        NetSeen w = newnetseen(&a, r.id = 3);
+        Net     *n = os_net(os, &r, a);
+        check(t, n && netsee(os, cm, &w, 5000, nwup) && nettaken(os, sm, s),
+              "a connection to be cut");
+        if (n && s->c) {
+            Str much = {allocbytes(&a, 16<<20), 16<<20};
+            __builtin_memset(much.data, 'x', (uz)much.len);
+            os_netsend(os, n, much);
+            netsee(os, cm, &w, 200, nwnever);
+            os_connclose(os, s->c);
+            connwatch(os, sm, s, 200, hasnothing);
+            check(t, netsee(os, cm, &w, 5000, nwover) &&
+                     (w.err==HTTP_OK || (w.err==HTTP_EIO && w.text.len)),
+                  "is over, and says why");
+        }
+        if (n) {
+            os_netclose(os, n);
+        }
+    }
+
+    // TLS that begins late: with a server that has none, then with more in
+    // the clear than what there was room for, which came with that or after
+    // it. That is refused before anything of TLS goes out.
+    b32 old = 0;  // the system's TLS is too old to begin (Windows XP)
+    for (i32 i = 0; i < 3; i++) {
+        Arena    a = scratch;
+        NetSeen w = newnetseen(&a, r.id = (u64)(4+i));
+        r.room = 4;
+        Net *n = os_net(os, &r, a);
+        check(t, n && netsee(os, cm, &w, 5000, nwup) && nettaken(os, sm, s),
+              "a connection for TLS");
+        if (n && s->c) {
+            os_connwrite(os, s->c, i==1 ? Str("ok\r\nmore\r\n") : Str("ok\r\n"));
+            check(t, netsee(os, cm, &w, 5000, nw4), "the server says to go ahead");
+            if (i == 2) {
+                os_connwrite(os, s->c, "more\r\n");
+            }
+            netsee(os, cm, &w, 100, nwnever);  // and the rest is there
+            os_nettls(os, n);
+            if (i) {
+                check(t, !netsee(os, cm, &w, 5000, nwtls) &&
+                         (w.err==HTTP_EIO || (old && w.err==HTTP_ECONNECT)),
+                      i==1 ? Str("bytes that wait as TLS begins end it")
+                           : Str("as do those that came later"));
+                connwatch(os, sm, s, 5000, haseof);
+                check(t, !s->got.len, "and no TLS goes out");
+            } else if (connwatch(os, sm, s, 5000, hassome)) {
+                check(t, s->got.data[0]==22, "TLS begins with a handshake");
+                os_connwrite(os, s->c, "what is this?\r\n");
+                check(t, !netsee(os, cm, &w, 5000, nwtls) && w.err==HTTP_ECONNECT &&
+                         w.text.len, "an answer that isn't TLS ends it");
+            } else {
+                netsee(os, cm, &w, 5000, nwover);
+                old = find(finish(&w.text), "Windows 7") >= 0;
+                check(t, old && w.err==HTTP_ECONNECT, "TLS begins, or the system has none");
+                say(os, "this system has no TLS for connections");
+            }
+            check(t, w.got.len==4, "with nothing posted that there was no room for");
+            os_connclose(os, s->c);
+        }
+        if (n) {
+            os_netclose(os, n);
+        }
+        r.room = 1000;
+    }
+
+    // Nobody there, and what can't be
+    os_unlisten(os, l);
+    l = portagain(os, port, sm);
+    if (l) {
+        os_unlisten(os, l);
+    }
+    for (i32 i = 0; i < 50; i++) {  // until the port is let go
+        mailwait(sm, 10);
+        mailtake(sm);
+    }
+    for (i32 i = 0; i < 2; i++) {
+        Arena    a = scratch;
+        NetSeen w = newnetseen(&a, r.id = (u64)(7+i));
+        r.connectms = i ? 100 : 10000;
+        i64  t0 = os_ticks(os);
+        Net *n  = os_net(os, &r, a);
+        check(t, n && netsee(os, cm, &w, 9000, nwover) && !w.ups &&
+                 w.err==HTTP_ECONNECT && w.text.len,
+              "with nobody at the port it fails, and says why");
+        check(t, !i || os_ticks(os)-t0<SEC, "within the time it is given");
+        if (n) {
+            os_netclose(os, n);
+        }
+    }
+    for (i32 i = 0; i < 2; i++) {  // Windows takes two seconds to give up
+        Arena    a = scratch;
+        NetSeen w = newnetseen(&a, r.id = (u64)(9+i));
+        r.connectms = 10000;
+        Net *n = os_net(os, &r, a);
+        netsee(os, cm, &w, i ? 200 : 0, nwover);
+        if (n) {
+            os_netclose(os, n);
+        }
+        check(t, n && netsee(os, cm, &w, 1000, nwover) && !w.ups &&
+                 (w.err==HTTP_ECANCEL || w.err==HTTP_ECONNECT),
+              "closed while it connects, it ends at once");
+    }
+    r.host = "";
+    check(t, !os_net(os, &r, scratch), "no host is refused");
+    r.host = {(u8 *)"127.0.0.1\0.example", 18};
+    check(t, !os_net(os, &r, scratch), "as is a null byte in one");
+    say(os, "connections done");
+}
+
+// A server whose certificate is refused, at tls://HOST:PORT.
+static void testuntrusted(Selftest *t, Arena *perm, Arena scratch, Str where)
+{
+    Os *os = t->os;
+    Cut c  = cut(cuthead(where, 6), ':');
+    NetReq r = {};
+    r.host      = c.head;
+    r.port      = (i32)parseint(c.tail).val;
+    r.connectms = 10000;
+    r.room      = 1000;
+    r.mbox      = newmailbox(perm, 1<<16, 0, 0);
+    for (i32 late = 0; late < 2; late++) {
+        Arena    a = scratch;
+        NetSeen w = newnetseen(&a, r.id = (u64)(1+late));
+        r.tls = !late;
+        Net *n = os_net(os, &r, a);
+        if (!check(t, n!=0, "os_net for TLS")) {
+            return;
+        } else if (late) {
+            check(t, netsee(os, r.mbox, &w, 9000, nwup), "it is up without");
+            os_nettls(os, n);
+        }
+        netsee(os, r.mbox, &w, 20000, nwover);
+        check(t, w.ends && w.err==HTTP_ETRUST && w.ups==late,
+              late ? Str("the certificate is refused as TLS begins late")
+                   : Str("the certificate is refused"));
+        say(os, finish(&w.text));
+        os_netclose(os, n);
+    }
+}
+
 // One window per state directory (door.cpp): the window lock, which
 // another state directory does not share, and a launch knocking at the
 // window's door. The door stays open until the process ends.
@@ -2832,9 +3141,12 @@ static i32 selftestio(Os *os, Arena *perm, Arena scratch, Str url)
     testendpoints(&t, perm, a, dir);
     testports(&t, perm, a, dir);
     testnet(&t, perm, a);
+    testnets(&t, perm, a);
     testdoor(&t, perm, a, dir);
     testprocs(&t, perm, a, dir);
-    if (url.len) {
+    if (startswith(url, "tls://")) {
+        testuntrusted(&t, perm, a, url);
+    } else if (url.len) {
         testhttp(&t, perm, a, url);
     }
     removeall(os, a, dir);

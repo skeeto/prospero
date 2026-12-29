@@ -8,15 +8,17 @@
 // with nothing newer than Windows XP SP3, so the XP engine, an i686 build
 // with PROSPERO_GUI off, comes from this file too. tests/imports.py checks
 // the imports against XP's own export lists. Newer functions are looked
-// up at run time (GetProcAddress), and newer options tried first with a
-// fallback (the automatic proxy). On XP, https cannot work, since its
-// WinHTTP has no TLS 1.2, and tools leave the harness's own job when it
-// has one, since jobs do not nest there (jobcheck).
+// up at run time (GetProcAddress), as are Winsock's and Schannel's, and
+// newer options tried first with a fallback (the automatic proxy). On XP,
+// neither https nor TLS on a connection can work, since it has no TLS 1.2,
+// and tools leave the harness's own job when it has one, since jobs do not
+// nest there (jobcheck).
 //
 // Each tool process runs in its own job object that kills the whole tree
 // when its last handle closes, which includes this process dying by any
 // means. HTTP goes through WinHTTP in synchronous mode, one thread per
 // request, cancelled by closing the request handle from another thread.
+// Other connections (os_net) go through Winsock, with Schannel for TLS.
 //
 // Paths are UTF-8 with either separator. Each is made absolute and
 // extended-length (\\?\) before use, so MAX_PATH never applies. A path
@@ -4229,8 +4231,9 @@ static void listenthread(void *arg)
     listenrelease(l);
 }
 
-// The loopback listeners (os_loopback, os_listenport) through Winsock,
-// loaded at run time so that the engine imports no more than it did.
+// The loopback listeners (os_loopback, os_listenport) and connections
+// (os_net) through Winsock, loaded at run time so that the engine imports
+// no more than it did.
 struct WsAddr {
     c16 family;
     c16 port;  // network order
@@ -4256,6 +4259,22 @@ struct WsTime {
     i32 usec;
 };
 
+struct WsEvents {  // WSANETWORKEVENTS
+    i32 events;
+    i32 errs[10];
+};
+
+struct WsInfo {  // ADDRINFOW
+    i32     flags;
+    i32     family;
+    i32     type;
+    i32     protocol;
+    uz      len;
+    c16    *canon;
+    WsAddr *addr;
+    WsInfo *next;
+};
+
 struct Winsock {
     i32 (__stdcall *startup)(c16, void *);
     uz  (__stdcall *socket)(i32, i32, i32);
@@ -4272,6 +4291,10 @@ struct Winsock {
     i32 (__stdcall *ioctlsocket)(uz, i32, u32 *);
     i32 (__stdcall *eventselect)(uz, uz, i32);
     i32 (__stdcall *ioctl)(uz, u32, void *, i32, void *, i32, i32 *, void *, void *);
+    i32 (__stdcall *connect)(uz, WsAddr *, i32);
+    i32 (__stdcall *enumevents)(uz, uz, WsEvents *);
+    i32 (__stdcall *getaddrinfo)(c16 *, c16 *, WsInfo *, WsInfo **);
+    void (__stdcall *freeaddrinfo)(WsInfo *);
 };
 
 enum : i32 {
@@ -4282,6 +4305,8 @@ enum : i32 {
     WSAEAFNOSUPPORT      = 10047,
     WSAEADDRINUSE        = 10048,
     WSAEADDRNOTAVAIL     = 10049,
+    WSAENETUNREACH       = 10051,
+    WSAHOST_NOT_FOUND    = 11001,
     WS_AF_INET           = 2,
     WS_AF_INET6          = 23,
     WS_SD_SEND           = 1,
@@ -4289,7 +4314,12 @@ enum : i32 {
     WS_IPPROTO_TCP       = 6,
     WS_TCP_NODELAY       = 1,
     WS_EXCLUSIVEADDRUSE  = ~4,
+    WS_FD_READ           = 1,
+    WS_FD_WRITE          = 2,
     WS_FD_ACCEPT         = 8,
+    WS_FD_CONNECT        = 16,
+    WS_FD_CLOSE          = 32,
+    WS_KEEPALIVE         = (i32)0x98000004,  // SIO_KEEPALIVE_VALS
     WS_FIONBIO           = (i32)0x8004667e,
     WS_ACQUIREPORT       = (i32)0x98000064,  // SIO_ACQUIRE_PORT_RESERVATION
     WS_ASSOCIATEPORT     = (i32)0x98000066,  // SIO_ASSOCIATE_PORT_RESERVATION
@@ -4309,7 +4339,8 @@ static Winsock *winsock()
         static char const *const names[] = {
             "WSAStartup", "socket", "bind", "listen", "getsockname", "select",
             "accept", "recv", "send", "closesocket", "shutdown", "setsockopt",
-            "ioctlsocket", "WSAEventSelect", "WSAIoctl",
+            "ioctlsocket", "WSAEventSelect", "WSAIoctl", "connect",
+            "WSAEnumNetworkEvents", "GetAddrInfoW", "FreeAddrInfoW",
         };
         static_assert(sizeof(Winsock) == countof(names)*sizeof(void *));
         r = dll ? 1 : -1;
@@ -5478,13 +5509,999 @@ static void os_httpfree(Os *, Http *h)
     httprelease(h);
 }
 
-// Connections: none yet
-static Net    *os_net(Os *, NetReq *, Arena) { return 0; }
-static void    os_nettls(Os *, Net *) {}
-static void    os_netsend(Os *, Net *, Str) {}
-static void    os_netshut(Os *, Net *) {}
-static void    os_netroom(Os *, Net *, i64) {}
-static void    os_netclose(Os *, Net *) {}
+
+// Connections (os_net): a thread each, on a socket that never waits
+//
+// The thread sleeps on two events, the socket's and the owner's. The
+// owner's calls leave word under the lock and set its event, so they never
+// wait for the network. TLS is Schannel's, loaded at run time as Winsock
+// is, and works on bytes that this moves. By its credentials' flags it
+// checks the server's certificate itself as the handshake goes, the chain
+// and the name, and fails it otherwise.
+
+struct SecHandle {  // CredHandle, CtxtHandle
+    uz lo;
+    uz hi;
+};
+
+struct SecBuf {  // SecBuffer
+    u32 len;
+    u32 type;
+    u8 *data;
+};
+
+struct SecBufs {  // SecBufferDesc
+    u32     version;
+    i32     count;
+    SecBuf *bufs;
+};
+
+struct SecSizes {  // SecPkgContext_StreamSizes
+    u32 header;
+    u32 trailer;
+    u32 most;       // bytes of a message
+    u32 buffers;
+    u32 block;
+};
+
+struct TlsParams {  // TLS_PARAMETERS
+    i32   nalpn;
+    void *alpn;
+    u32   disabled;  // protocols
+    i32   ncrypto;
+    void *crypto;
+    u32   flags;
+};
+
+struct TlsCred {  // SCH_CREDENTIALS, from Windows 10 1809 on
+    i32        version;
+    i32        format;
+    i32        ncreds;
+    void      *creds;
+    void      *roots;
+    i32        nmappers;
+    void      *mappers;
+    i32        lifespan;
+    u32        flags;
+    i32        nparams;
+    TlsParams *params;
+};
+
+struct TlsOldCred {  // SCHANNEL_CRED, which knows nothing past TLS 1.2
+    i32   version;
+    i32   ncreds;
+    void *creds;
+    void *roots;
+    i32   nmappers;
+    void *mappers;
+    i32   nalgs;
+    void *algs;
+    u32   protocols;
+    i32   minstrength;
+    i32   maxstrength;
+    i32   lifespan;
+    u32   flags;
+    i32   format;
+};
+
+struct Schannel {
+    i32 (__stdcall *acquire)(c16 *, c16 *, u32, void *, void *, void *, void *,
+                             SecHandle *, i64 *);
+    i32 (__stdcall *freecred)(SecHandle *);
+    i32 (__stdcall *init)(SecHandle *, SecHandle *, c16 *, u32, u32, u32, SecBufs *, u32,
+                          SecHandle *, SecBufs *, u32 *, i64 *);
+    i32 (__stdcall *freectx)(SecHandle *);
+    i32 (__stdcall *control)(SecHandle *, SecBufs *);
+    i32 (__stdcall *query)(SecHandle *, u32, void *);
+    i32 (__stdcall *freebuf)(void *);
+    i32 (__stdcall *encrypt)(SecHandle *, u32, SecBufs *, u32);
+    i32 (__stdcall *decrypt)(SecHandle *, SecBufs *, u32, u32 *);
+};
+
+enum : i32 {
+    SEC_E_OK                   = 0,
+    SEC_I_CONTINUE_NEEDED      = 0x00090312,
+    SEC_I_CONTEXT_EXPIRED      = 0x00090317,  // the peer said goodbye
+    SEC_I_RENEGOTIATE          = 0x00090321,  // or TLS 1.3's messages after
+                                              // the handshake, as its tickets
+    SEC_E_UNSUPPORTED_FUNCTION = (i32)0x80090302,
+    SEC_E_INCOMPLETE_MESSAGE   = (i32)0x80090318,
+    SEC_E_WRONG_PRINCIPAL      = (i32)0x80090322,
+    SEC_E_UNTRUSTED_ROOT       = (i32)0x80090325,
+    SEC_E_CERT_UNKNOWN         = (i32)0x80090327,
+    SEC_E_CERT_EXPIRED         = (i32)0x80090328,
+    SEC_E_CERT_WRONG_USAGE     = (i32)0x80090349,
+    CRYPT_E_REVOKED            = (i32)0x80092010,
+};
+
+enum : u32 {
+    SECBUFFER_EMPTY            = 0,
+    SECBUFFER_DATA             = 1,
+    SECBUFFER_TOKEN            = 2,
+    SECBUFFER_EXTRA            = 5,
+    SECBUFFER_STREAM_TRAILER   = 6,
+    SECBUFFER_STREAM_HEADER    = 7,
+    SECPKG_CRED_OUTBOUND       = 2,
+    SECPKG_ATTR_STREAM_SIZES   = 4,
+    SCHANNEL_SHUTDOWN          = 1,
+    SCH_CRED_NO_DEFAULT_CREDS  = 0x10,
+    SCH_CRED_AUTO_VALIDATION   = 0x20,
+    SCH_USE_STRONG_CRYPTO      = 0x400000,
+    SP_PROT_TLS1_2_CLIENT      = 0x800,
+    SP_PROT_TLS1_3_CLIENT      = 0x2000,
+    // ISC_REQ_*: replay and sequence detection, confidentiality, the
+    // credentials as they are, memory of its own, alerts, a stream
+    NETSEC_FLAGS               = 0x04|0x08|0x10|0x80|0x100|0x4000|0x8000,
+};
+
+// From any thread, as winsock().
+static Schannel *schannel()
+{
+    static Schannel sec;
+    static i32      state;  // 0 unknown, 1 ready, -1 missing
+    i32 r = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    if (!r) {
+        uz       dll = LoadLibraryW((c16 *)u"secur32.dll");
+        Schannel got = {};
+        void   **f   = (void **)&got;
+        static char const *const names[] = {
+            "AcquireCredentialsHandleW", "FreeCredentialsHandle",
+            "InitializeSecurityContextW", "DeleteSecurityContext", "ApplyControlToken",
+            "QueryContextAttributesW", "FreeContextBuffer", "EncryptMessage",
+            "DecryptMessage",
+        };
+        static_assert(sizeof(Schannel) == countof(names)*sizeof(void *));
+        r = dll ? 1 : -1;
+        for (iz i = 0; r==1 && i < countof(names); i++) {
+            f[i] = GetProcAddress(dll, (char *)names[i]);
+            r    = f[i] ? 1 : -1;
+        }
+        sec = got;
+        __atomic_store_n(&state, r, __ATOMIC_RELEASE);
+    }
+    return r==1 ? &sec : 0;
+}
+
+enum : iz {
+    NET_BUFLEN  = 1<<16,  // above any TLS record, of 16 KiB and some
+    NET_SENDMAX = 1<<14,  // bytes encrypted as one
+    NET_TEXTMAX = 256,    // of a description
+    NET_TRIES   = 16,     // addresses tried
+};
+
+enum : i32 {
+    NET_STAGGER = 250,    // ms until the next address is tried as well
+};
+
+struct Net {
+    i32       refs;       // atomic: the owner and the thread
+    uz        wake;       // the owner left word
+    Lock      lock;
+    b32       closed;     // under lock, as all to the blank line
+    b32       starttls;
+    b32       shut;
+    b32       nomem;      // what was to be sent could not be copied
+    b32       over;       // the thread takes nothing more
+    u8       *out;        // to send, null for nothing, and the thread's
+    iz        outlen;     // from when it is set until NET_SENT
+    i64       room;
+
+    // The thread's own
+    uz        ev;         // the socket's
+    uz        sock;       // 0 for none
+    Mailbox  *mbox;
+    u64       id;
+    c16      *host;
+    i32       port;
+    i32       connectms;
+    b32       tls;        // from the start
+    i32       broke;      // the error if it breaks now
+    b32       hascred;
+    b32       hasctx;
+    b32       secure;     // under TLS
+    b32       partial;    // raw begins with less than a record
+    b32       again;      // TLS has more to settle, from raw
+    b32       ended;      // the server said goodbye
+    b32       bye;        // and this side did
+    b32       shutdone;   // nor is there more TCP to come from here
+    SecHandle cred;
+    SecHandle ctx;
+    SecSizes  sizes;
+    iz        outoff;
+    Str       plain;      // in raw: received, and yet to be posted
+    iz        rawbeg;     // received, and yet to be decrypted
+    iz        rawend;
+    iz        wirebeg;    // on its way out, as it goes over the wire
+    iz        wireend;
+    i32       err;        // how it ended
+    iz        textlen;
+    u8        text[NET_TEXTMAX];
+    u8        raw[NET_BUFLEN];
+    u8        wire[NET_BUFLEN];
+};
+
+static Str NET_EARLY = "the server sent more before TLS began";
+
+static void netrelease(Net *n)
+{
+    if (!__atomic_sub_fetch(&n->refs, 1, __ATOMIC_ACQ_REL)) {
+        if (n->out) {
+            HeapFree(GetProcessHeap(), 0, n->out);
+        }
+        uz hs[] = {n->wake, n->ev};
+        closeall(hs, countof(hs));
+        DeleteCriticalSection((CriticalSection *)n->lock.opaque);
+        HeapFree(GetProcessHeap(), 0, n);
+    }
+}
+
+static b32 netclosed(Net *n)
+{
+    os_lock(&n->lock);
+    b32 r = n->closed;
+    os_unlock(&n->lock);
+    return r;
+}
+
+// It is over, and why: for NET_END. Returns 0, for its callers to return.
+static b32 netend(Net *n, i32 err, Str text)
+{
+    n->err     = err;
+    n->textlen = text.len<NET_TEXTMAX ? text.len : NET_TEXTMAX;
+    copybytes(n->text, text.data, n->textlen);
+    return 0;
+}
+
+static b32 netcancel(Net *n)
+{
+    return netend(n, HTTP_ECANCEL, "closed");
+}
+
+// It is over with a system error.
+static b32 netfail(Net *n, i32 err, i32 code)
+{
+    u8    mem[2048];
+    Arena a  = {(byte *)mem, (byte *)mem + sizeof(mem)};
+    Os    os = {};
+    SetLastError(code);
+    return netend(n, err, os_lasterr(&os, &a));
+}
+
+// Milliseconds until a time by GetTickCount, 0 once it is past.
+static i32 netleft(u32 by)
+{
+    i32 left = (i32)(by - GetTickCount());
+    return left>0 ? left : 0;
+}
+
+// Sleep until the socket or the owner has something, or ms pass.
+static void netwait(Net *n, i32 ms)
+{
+    uz       hs[] = {n->ev, n->wake};
+    WsEvents e    = {};
+    WaitForMultipleObjects(2, hs, 0, ms);
+    winsock()->enumevents(n->sock, n->ev, &e);  // and resets the event
+}
+
+// Looking up a name takes as long as it takes, so a thread of its own
+// does it, which the connection leaves behind when it can't wait more.
+struct NetName {
+    i32     refs;   // atomic: the connection and the thread
+    uz      done;   // event
+    i32     err;
+    WsInfo *list;
+    c16    *host;
+};
+
+static void namerelease(NetName *q)
+{
+    if (!__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL)) {
+        if (q->list) {
+            winsock()->freeaddrinfo(q->list);
+        }
+        uz hs[] = {q->done};
+        closeall(hs, countof(hs));
+        HeapFree(GetProcessHeap(), 0, q);
+    }
+}
+
+static void namethread(void *arg)
+{
+    NetName *q    = (NetName *)arg;
+    WsInfo   hint = {};
+    hint.type     = 1;  // SOCK_STREAM
+    hint.protocol = WS_IPPROTO_TCP;
+    q->err = winsock()->getaddrinfo(q->host, 0, &hint, &q->list);
+    SetEvent(q->done);
+    namerelease(q);
+}
+
+// The addresses of the host, by a time, or null once it is over.
+static NetName *netname(Net *n, u32 by)
+{
+    iz len = 0;
+    for (; n->host[len]; len++) {}
+    iz       size = (iz)sizeof(NetName) + (len+1)*2;
+    NetName *q    = (NetName *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
+    if (!q) {
+        netend(n, HTTP_ECONNECT, "out of memory");
+        return 0;
+    }
+    q->host = (c16 *)(q + 1);
+    copybytes(q->host, n->host, len*2);
+    q->refs = 2;
+    q->done = CreateEventW(0, 1, 0, 0);
+    Os os = {};
+    if (!q->done || !os_thread(&os, namethread, q)) {
+        q->refs = 1;
+        namerelease(q);
+        netend(n, HTTP_ECONNECT, "out of memory");
+        return 0;
+    }
+    for (;;) {
+        uz  hs[] = {q->done, n->wake};
+        i32 left = netleft(by);
+        i32 w    = WaitForMultipleObjects(2, hs, 0, left);
+        if (netclosed(n)) {
+            netcancel(n);
+        } else if (w == WAIT_OBJECT_0) {
+            if (!q->err && q->list) {
+                return q;
+            }
+            netfail(n, HTTP_ECONNECT, q->err ? q->err : WSAHOST_NOT_FOUND);
+        } else if (!left) {
+            netend(n, HTTP_ECONNECT, "looking up the server's name took too long");
+        } else {
+            continue;
+        }
+        namerelease(q);
+        return 0;
+    }
+}
+
+// A socket on its way to an address, or 0, with *err set.
+static uz netdial(Net *n, WsInfo *to, i32 *err)
+{
+    Winsock *ws = winsock();
+    uz       s  = ws->socket(to->family, 1, WS_IPPROTO_TCP);
+    if (s == (uz)-1) {
+        *err = GetLastError();
+        return 0;
+    }
+    SetHandleInformation(s, HANDLE_FLAG_INHERIT, 0);
+
+    // What is sent goes at once. A server that went without a word is
+    // noticed: a probe after a minute's silence, then, unanswered, ten
+    // more six seconds apart (XP: five), the system's number.
+    i32 one    = 1;
+    u32 keep[] = {1, 60000, 6000};
+    i32 dummy  = 0;
+    ws->setsockopt(s, WS_IPPROTO_TCP, WS_TCP_NODELAY, &one, sizeof(one));
+    ws->ioctl(s, (u32)WS_KEEPALIVE, keep, sizeof(keep), 0, 0, &dummy, 0, 0);
+
+    to->addr->port = netport(n->port);  // where IPv6's addresses have it too
+    if (ws->eventselect(s, n->ev, WS_FD_CONNECT) ||
+            (ws->connect(s, to->addr, (i32)to->len) && GetLastError()!=WSAEWOULDBLOCK)) {
+        *err = GetLastError();
+        ws->closesocket(s);
+        return 0;
+    }
+    return s;
+}
+
+// Connect to one of the addresses, in the system's order. While one takes
+// its time, the next is tried beside it, and the first there is it: a
+// name with an address nobody answers at would else take long. (Windows
+// takes two seconds even over a port of its own that nobody has, so
+// "localhost" would, for a server at 127.0.0.1 alone.)
+static b32 netconnect(Net *n)
+{
+    Winsock *ws = winsock();
+    u32      by = GetTickCount() + (u32)n->connectms;
+    NetName *q  = netname(n, by);
+    if (!q) {
+        return 0;
+    }
+    uz      socks[NET_TRIES] = {};
+    iz      nsocks  = 0;
+    iz      pending = 0;
+    WsInfo *next    = q->list;
+    u32     nextat  = GetTickCount();
+    i32     err     = 0;
+    while (!n->sock) {
+        b32 more = next && nsocks<NET_TRIES;
+        if (netclosed(n)) {
+            netcancel(n);
+            break;
+        } else if (!netleft(by)) {
+            netend(n, HTTP_ECONNECT, "the server didn't answer in time");
+            break;
+        } else if (more && (!pending || !netleft(nextat))) {
+            i32 e = 0;
+            uz  s = netdial(n, next, &e);
+            if (s) {
+                socks[nsocks++] = s;
+                pending++;
+            }
+            err    = s || (err && err!=WSAENETUNREACH) ? err : e;
+            next   = next->next;
+            nextat = GetTickCount() + NET_STAGGER;
+            continue;
+        } else if (!pending) {
+            netfail(n, HTTP_ECONNECT, err);
+            break;
+        }
+        uz  hs[] = {n->ev, n->wake};
+        i32 left = netleft(by);
+        i32 then = more ? netleft(nextat) : left;
+        WaitForMultipleObjects(2, hs, 0, then<left ? then : left);
+        ResetEvent(n->ev);
+        for (iz i = 0; i < nsocks; i++) {
+            WsEvents e = {};
+            if (!socks[i] || ws->enumevents(socks[i], 0, &e) || !(e.events&WS_FD_CONNECT)) {
+                continue;
+            }
+            i32 bad = e.errs[4];  // FD_CONNECT_BIT
+            if (!bad && !n->sock) {
+                n->sock = socks[i];
+            } else {
+                ws->closesocket(socks[i]);
+                err = err && err!=WSAENETUNREACH ? err : bad;
+            }
+            socks[i] = 0;
+            pending--;
+        }
+    }
+    for (iz i = 0; i < nsocks; i++) {
+        if (socks[i]) {
+            ws->closesocket(socks[i]);
+        }
+    }
+    namerelease(q);
+    if (n->sock) {
+        ResetEvent(n->ev);
+        ws->eventselect(n->sock, n->ev, WS_FD_READ|WS_FD_WRITE|WS_FD_CLOSE);
+    }
+    return n->sock != 0;
+}
+
+// Send what is on its way: 1 once all is out, 0 if the socket takes no
+// more now, or -1 when it is over.
+static i32 netflush(Net *n)
+{
+    while (n->wirebeg < n->wireend) {
+        i32 k = winsock()->send(n->sock, n->wire+n->wirebeg, (i32)(n->wireend-n->wirebeg), 0);
+        if (k < 0) {
+            i32 err = GetLastError();
+            if (err == WSAEWOULDBLOCK) {
+                return 0;
+            }
+            netfail(n, n->broke, err);
+            return -1;
+        }
+        n->wirebeg += k;
+    }
+    n->wirebeg = n->wireend = 0;
+    return 1;
+}
+
+// Receive into raw, where nothing waits to be posted: 1 if there was
+// something, 0 if there is nothing now, or -1 when it is over.
+static i32 netfill(Net *n)
+{
+    if (n->rawbeg) {
+        iz len = n->rawend - n->rawbeg;
+        __builtin_memmove(n->raw, n->raw+n->rawbeg, (uz)len);
+        n->rawbeg = 0;
+        n->rawend = len;
+    }
+    if (n->rawend == NET_BUFLEN) {
+        netend(n, n->broke, "the server sent TLS that makes no sense");
+        return -1;
+    }
+    i32 k = winsock()->recv(n->sock, n->raw+n->rawend, (i32)(NET_BUFLEN-n->rawend), 0);
+    if (k > 0) {
+        n->rawend += k;
+        return 1;
+    }
+    i32 err = k ? GetLastError() : 0;
+    if (err == WSAEWOULDBLOCK) {
+        return 0;
+    } else if (err) {
+        netfail(n, n->broke, err);
+    } else if (n->secure) {
+        netend(n, n->broke, "the connection ended without TLS's goodbye");
+    } else if (n->broke == HTTP_EIO) {
+        netend(n, HTTP_OK, {});
+    } else {
+        netend(n, n->broke, "the server ended the connection as TLS began");
+    }
+    return -1;
+}
+
+// What a call of Schannel's left of raw: the end of it, or nothing.
+static void netkeep(Net *n, SecBuf *b, iz count)
+{
+    iz left = 0;
+    for (iz i = 1; i < count; i++) {
+        left = b[i].type==SECBUFFER_EXTRA ? (iz)b[i].len : left;
+    }
+    n->rawbeg = n->rawend - left;
+}
+
+// Put what Schannel would have sent on its way, and free it. Returns 0 if
+// there is no room.
+static b32 nettoken(Net *n, SecBuf *b)
+{
+    b32 ok = !b->data || (iz)b->len<=NET_BUFLEN-n->wireend;
+    if (b->data) {
+        if (ok) {
+            copybytes(n->wire+n->wireend, b->data, (iz)b->len);
+            n->wireend += (iz)b->len;
+        }
+        schannel()->freebuf(b->data);
+    }
+    return ok;
+}
+
+// Whether TLS failed over the server's certificate. (A revocation that
+// can't be looked up would not be one, as in untrusted.)
+static b32 certrefused(i32 code)
+{
+    switch (code) {
+    case SEC_E_WRONG_PRINCIPAL:
+    case SEC_E_UNTRUSTED_ROOT:
+    case SEC_E_CERT_UNKNOWN:
+    case SEC_E_CERT_EXPIRED:
+    case SEC_E_CERT_WRONG_USAGE:
+    case CRYPT_E_REVOKED:
+        return 1;
+    }
+    return (u32)code>>16==0x800b || (u32)code>>12==0x80096;  // CERT_E_*, TRUST_E_*
+}
+
+static b32 nettlsfail(Net *n, i32 code)
+{
+    if (code == SEC_E_WRONG_PRINCIPAL) {
+        return netend(n, HTTP_ETRUST, "the server's certificate is for another name");
+    } else if (code == SEC_E_UNSUPPORTED_FUNCTION) {
+        return netend(n, n->broke, "the server has no TLS that this system takes (1.2 on)");
+    }
+    return netfail(n, certrefused(code) ? HTTP_ETRUST : n->broke, code);
+}
+
+// Credentials: no certificate of ours, TLS 1.2 at least, and the server's
+// certificate checked.
+static b32 netcred(Net *n)
+{
+    u32 v = GetVersion();
+    if (n->hascred) {
+        return 1;
+    } else if (((v&0xff)<<8|(v>>8&0xff)) < 0x601) {
+        return netend(n, n->broke, "this system has no TLS 1.2, which servers need (it came "
+                                   "with Windows 7): only connections without TLS work here");
+    }
+    Schannel  *sec    = schannel();
+    u32        flags  = SCH_CRED_NO_DEFAULT_CREDS|SCH_CRED_AUTO_VALIDATION|
+                        SCH_USE_STRONG_CRYPTO;
+    TlsParams  params = {};
+    TlsCred    cred   = {};
+    TlsOldCred old    = {};
+    params.disabled = ~(SP_PROT_TLS1_2_CLIENT|SP_PROT_TLS1_3_CLIENT);
+    cred.version    = 5;
+    cred.flags      = flags;
+    cred.nparams    = 1;
+    cred.params     = &params;
+    old.version     = 4;
+    old.protocols   = SP_PROT_TLS1_2_CLIENT;
+    old.flags       = flags;
+    c16  *name   = (c16 *)u"Microsoft Unified Security Protocol Provider";
+    void *data[] = {&cred, &old};
+    i32   code   = ERROR_NOT_SUPPORTED;
+    for (iz i = 0; sec && !n->hascred && i < countof(data); i++) {
+        i64 expiry = 0;
+        code = sec->acquire(0, name, SECPKG_CRED_OUTBOUND, 0, data[i], 0, 0, &n->cred,
+                            &expiry);
+        n->hascred = code == SEC_E_OK;
+    }
+    return n->hascred || netfail(n, n->broke, code);
+}
+
+// The handshake, or later, where Schannel asks for it (again), what comes
+// after it. In connectms, not counting how long the system takes to judge
+// the certificate.
+static b32 netshake(Net *n, b32 late)
+{
+    Schannel *sec   = schannel();
+    u32       by    = GetTickCount() + (u32)n->connectms;
+    b32       first = !n->hasctx;
+    for (;;) {
+        SecBuf  in[2]  = {};
+        SecBuf  out[1] = {};
+        SecBufs ins    = {0, countof(in), in};
+        SecBufs outs   = {0, countof(out), out};
+        in[0]       = {(u32)(n->rawend-n->rawbeg), SECBUFFER_TOKEN, n->raw+n->rawbeg};
+        out[0].type = SECBUFFER_TOKEN;
+        u32 got    = 0;
+        i64 expiry = 0;
+        i32 r = sec->init(&n->cred, n->hasctx ? &n->ctx : 0, n->host, NETSEC_FLAGS, 0, 0,
+                          n->hasctx ? &ins : 0, 0, n->hasctx ? 0 : &n->ctx, &outs, &got,
+                          &expiry);
+        b32 begun = n->hasctx;
+        b32 ok    = r==SEC_E_OK || r==SEC_I_CONTINUE_NEEDED;
+        n->hasctx |= ok;
+        if (!nettoken(n, out)) {
+            return netend(n, n->broke, "TLS has too much to send");
+        }
+
+        // Before TLS begins, what came is anyone's, so it is looked for
+        // right before the first of it goes out
+        if (first && late) {
+            i32 f = ok ? netfill(n) : 0;
+            if (f) {
+                return f<0 ? 0 : netend(n, HTTP_EIO, NET_EARLY);
+            }
+        }
+        first = 0;
+
+        if (ok && begun) {
+            netkeep(n, in, countof(in));
+        } else if (!ok && r!=SEC_E_INCOMPLETE_MESSAGE) {
+            netflush(n);  // its alert, if there is one
+            return nettlsfail(n, r);
+        }
+
+        // Then more is needed, or all sent
+        b32 more = r!=SEC_E_OK && (r!=SEC_I_CONTINUE_NEEDED || n->rawbeg==n->rawend);
+        for (;;) {
+            i32 f = netflush(n);
+            i32 k = f>=0 && more ? netfill(n) : 0;
+            if (f<0 || k<0) {
+                return 0;
+            } else if (r==SEC_E_OK ? f : !more || k) {
+                break;
+            } else if (netclosed(n)) {
+                return netcancel(n);
+            } else if (!netleft(by)) {
+                return netend(n, n->broke, "TLS didn't begin in time");
+            }
+            netwait(n, netleft(by));
+        }
+        if (r == SEC_E_OK) {
+            return 1;
+        }
+        if (!begun && n->raw[0]!=22 && n->raw[0]!=21) {  // a handshake's, or an alert
+            return netend(n, n->broke, "the server answered without TLS");
+        }
+    }
+}
+
+// Begin TLS.
+static b32 nettls(Net *n, b32 late)
+{
+    n->broke = HTTP_ECONNECT;
+    if (!netcred(n) || !netshake(n, late)) {
+        return 0;
+    }
+    i32 r = schannel()->query(&n->ctx, SECPKG_ATTR_STREAM_SIZES, &n->sizes);
+    if (r != SEC_E_OK) {
+        return netfail(n, n->broke, r);
+    }
+    n->secure = 1;
+    return 1;
+}
+
+// Decrypt a record, if raw has a whole one.
+static b32 netdecrypt(Net *n)
+{
+    SecBuf  b[4] = {};
+    SecBufs bs   = {0, countof(b), b};
+    b[0] = {(u32)(n->rawend-n->rawbeg), SECBUFFER_DATA, n->raw+n->rawbeg};
+    i32 r = schannel()->decrypt(&n->ctx, &bs, 0, 0);
+    if (r == SEC_E_INCOMPLETE_MESSAGE) {
+        n->partial = 1;
+        return 1;
+    } else if (r!=SEC_E_OK && r!=SEC_I_RENEGOTIATE && r!=SEC_I_CONTEXT_EXPIRED) {
+        return nettlsfail(n, r);
+    }
+    for (iz i = 1; r==SEC_E_OK && i < countof(b); i++) {
+        if (b[i].type == SECBUFFER_DATA) {
+            n->plain = {b[i].data, (iz)b[i].len};
+        }
+    }
+    netkeep(n, b, countof(b));
+    n->again = r == SEC_I_RENEGOTIATE;
+    n->ended = r == SEC_I_CONTEXT_EXPIRED;
+    return 1;
+}
+
+// Put more of the owner's bytes on the wire, which is empty.
+static b32 netseal(Net *n)
+{
+    iz left = n->outlen - n->outoff;
+    iz max  = n->secure ? NET_SENDMAX : NET_BUFLEN;
+    max = n->secure && (iz)n->sizes.most<max ? (iz)n->sizes.most : max;
+    iz  len = left<max ? left : max;
+    u8 *src = n->out + n->outoff;
+    n->outoff += len;
+    if (!n->secure) {
+        copybytes(n->wire, src, len);
+        n->wireend = len;
+        return 1;
+    }
+    u32     head = n->sizes.header;
+    SecBuf  b[4] = {};
+    SecBufs bs   = {0, countof(b), b};
+    copybytes(n->wire+head, src, len);
+    b[0] = {head, SECBUFFER_STREAM_HEADER, n->wire};
+    b[1] = {(u32)len, SECBUFFER_DATA, n->wire+head};
+    b[2] = {n->sizes.trailer, SECBUFFER_STREAM_TRAILER, n->wire+head+len};
+    i32 r = schannel()->encrypt(&n->ctx, 0, &bs, 0);
+    if (r != SEC_E_OK) {
+        return netfail(n, n->broke, r);
+    }
+    n->wireend = (iz)b[0].len + (iz)b[1].len + (iz)b[2].len;
+    return 1;
+}
+
+// Put TLS's goodbye on its way.
+static void netbye(Net *n)
+{
+    if (!n->secure || n->bye) {
+        return;
+    }
+    n->bye = 1;
+    u32     what   = SCHANNEL_SHUTDOWN;
+    SecBuf  in[1]  = {{sizeof(what), SECBUFFER_TOKEN, (u8 *)&what}};
+    SecBuf  out[1] = {{0, SECBUFFER_TOKEN, 0}};
+    SecBufs ins    = {0, 1, in};
+    SecBufs outs   = {0, 1, out};
+    u32     got    = 0;
+    i64     expiry = 0;
+    if (schannel()->control(&n->ctx, &ins) == SEC_E_OK) {
+        schannel()->init(&n->cred, &n->ctx, n->host, NETSEC_FLAGS, 0, 0, 0, 0, &n->ctx,
+                         &outs, &got, &expiry);
+        nettoken(n, out);
+    }
+}
+
+// Post some of what waits, as much as there is room for.
+static void netdata(Net *n, i64 room)
+{
+    iz max = mailmax(n->mbox);
+    iz len = n->plain.len<max ? n->plain.len : max;
+    len = room<len ? (iz)room : len;
+    os_lock(&n->lock);
+    n->room -= len;
+    os_unlock(&n->lock);
+    mailpost(n->mbox, NET_DATA, n->id, takehead(n->plain, len), 1);
+    n->plain = cuthead(n->plain, len);
+}
+
+// Send and receive, both as far as they go, until it is over.
+static void netpump(Net *n)
+{
+    for (;;) {
+        os_lock(&n->lock);
+        b32 closed   = n->closed;
+        b32 starttls = n->starttls && !n->out && !n->secure;
+        b32 shut     = n->shut && !n->out;
+        b32 nomem    = n->nomem;
+        b32 sending  = n->out != 0;
+        i64 room     = n->room;
+        os_unlock(&n->lock);
+        if (closed) {
+            netcancel(n);
+            return;
+        } else if (nomem) {
+            netend(n, HTTP_EIO, "out of memory");
+            return;
+        }
+
+        i32 f     = netflush(n);
+        b32 moved = 0;
+        if (f < 0) {
+            return;
+        } else if (starttls && n->plain.len) {
+            netend(n, HTTP_EIO, NET_EARLY);
+            return;
+        } else if (f && starttls) {
+            os_lock(&n->lock);
+            n->starttls = 0;
+            os_unlock(&n->lock);
+            if (!nettls(n, 1)) {
+                return;
+            }
+            n->broke = HTTP_EIO;
+            mailpost(n->mbox, NET_UP, n->id, {}, 1);
+            continue;
+        } else if (f && sending && n->outoff<n->outlen) {
+            if (!netseal(n)) {
+                return;
+            }
+            moved = 1;
+        } else if (f && sending) {
+            os_lock(&n->lock);
+            u8 *out = n->out;
+            n->out    = 0;
+            n->outoff = 0;
+            os_unlock(&n->lock);
+            HeapFree(GetProcessHeap(), 0, out);
+            mailpost(n->mbox, NET_SENT, n->id, {}, 1);
+            moved = 1;
+        } else if (f && shut && n->secure && !n->bye) {
+            netbye(n);
+            moved = 1;
+        } else if (f && shut && !n->shutdone) {
+            sockfinish(n->sock);
+            n->shutdone = 1;
+        }
+
+        if (n->plain.len) {
+            if (room > 0) {
+                netdata(n, room);
+                moved = 1;
+            }
+        } else if (n->ended) {
+            netend(n, HTTP_OK, {});
+            return;
+        } else if (n->again) {
+            n->again = 0;
+            if (!netshake(n, 0)) {
+                return;
+            }
+            moved = 1;
+        } else if (room>0 && n->secure && n->rawbeg<n->rawend && !n->partial) {
+            if (!netdecrypt(n)) {
+                return;
+            }
+            moved = 1;
+        } else if (room > 0) {
+            i32 k = netfill(n);
+            if (k < 0) {
+                return;
+            } else if (k) {
+                n->partial = 0;
+                moved      = 1;
+                if (!n->secure) {
+                    n->plain  = {n->raw, n->rawend};
+                    n->rawbeg = n->rawend = 0;
+                }
+            }
+        }
+        if (!moved) {
+            netwait(n, INFINITE);
+        }
+    }
+}
+
+static void netthread(void *arg)
+{
+    Net *n = (Net *)arg;
+    n->broke = HTTP_ECONNECT;
+    if ((!n->tls || netcred(n)) && netconnect(n) && (!n->tls || nettls(n, 0))) {
+        n->broke = HTTP_EIO;
+        mailpost(n->mbox, NET_UP, n->id, {}, 1);
+        netpump(n);
+    }
+
+    u8 msg[4+NET_TEXTMAX];
+    iz len = n->textlen;
+    put32(msg, n->err);
+    copybytes(msg+4, n->text, len);
+
+    os_lock(&n->lock);
+    n->over = 1;
+    b32 sending = n->out != 0;
+    os_unlock(&n->lock);
+    b32 whole = n->err==HTTP_OK || n->err==HTTP_ECANCEL;
+    if (n->secure && whole && !sending && netflush(n)>0) {
+        netbye(n);
+        netflush(n);
+    }
+    if (n->sock) {
+        sockclose(n->sock);
+    }
+    if (n->hasctx) {
+        schannel()->freectx(&n->ctx);
+    }
+    if (n->hascred) {
+        schannel()->freecred(&n->cred);
+    }
+    mailpost(n->mbox, NET_END, n->id, {msg, 4+len}, 1);
+    netrelease(n);
+}
+
+static Net *os_net(Os *os, NetReq *req, Arena scratch)
+{
+    // Without a name the certificate's would go unchecked
+    if (!req->host.len || hasnul(req->host) || req->port<1 || req->port>65535) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    } else if (!winsock()) {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return 0;
+    }
+    Str16 host = towide(&scratch, req->host);
+    iz    size = (iz)sizeof(Net) + (host.len+1)*2;
+    Net  *n    = (Net *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
+    if (!n) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    n->host = (c16 *)(n + 1);
+    copybytes(n->host, host.data, host.len*2);
+    n->port      = req->port;
+    n->tls       = req->tls;
+    n->connectms = req->connectms;
+    n->room      = req->room;
+    n->mbox      = req->mbox;
+    n->id        = req->id;
+    n->wake      = CreateEventW(0, 0, 0, 0);
+    n->ev        = CreateEventW(0, 1, 0, 0);
+    n->refs      = 2;
+    os_lockinit(&n->lock);
+    if (!n->wake || !n->ev || !os_thread(os, netthread, n)) {
+        n->refs = 1;
+        netrelease(n);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    return n;
+}
+
+static void os_nettls(Os *, Net *n)
+{
+    os_lock(&n->lock);
+    n->starttls = 1;
+    os_unlock(&n->lock);
+    SetEvent(n->wake);
+}
+
+static void os_netsend(Os *, Net *n, Str s)
+{
+    u8 *out = (u8 *)HeapAlloc(GetProcessHeap(), 0, s.len+1);
+    if (out) {
+        copybytes(out, s.data, s.len);
+    }
+    os_lock(&n->lock);
+    n->nomem |= !out;
+    if (!n->out && !n->over) {
+        n->out    = out;
+        n->outlen = s.len;
+        out = 0;
+    }
+    os_unlock(&n->lock);
+    SetEvent(n->wake);
+    if (out) {
+        HeapFree(GetProcessHeap(), 0, out);
+    }
+}
+
+static void os_netshut(Os *, Net *n)
+{
+    os_lock(&n->lock);
+    n->shut = 1;
+    os_unlock(&n->lock);
+    SetEvent(n->wake);
+}
+
+static void os_netroom(Os *, Net *n, i64 more)
+{
+    os_lock(&n->lock);
+    n->room += more;
+    os_unlock(&n->lock);
+    SetEvent(n->wake);
+}
+
+static void os_netclose(Os *, Net *n)
+{
+    os_lock(&n->lock);
+    n->closed = 1;
+    os_unlock(&n->lock);
+    SetEvent(n->wake);
+    netrelease(n);
+}
 
 
 W32(i32, GetDriveTypeW(c16 *));
