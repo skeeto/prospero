@@ -158,6 +158,14 @@ const choice = (text, go, how = '') => el('button', {
   textContent: text, className: how, onclick() { closesheet(); go(); },
 });
 
+// One that is on or off
+const toggle = (text, on, go) => {
+  const b = choice(text, () => go(!on), on ? 'on' : '');
+  b.setAttribute('role', 'switch');
+  b.setAttribute('aria-checked', !!on);
+  return b;
+};
+
 // A question with one way on, and one back
 function sure(title, text, yes, go) {
   sheet(title, [
@@ -522,7 +530,8 @@ function said(j) {
   } else if (j.now && cur.core) {
     const c = cur.core;
     const place = c.all ? null : load('places', {})[c.sid];
-    c.post({tell: place && place.seq ? {all: 1, place} : {all: 1}});
+    const how = c.all ? null : load('brief', {})[c.sid];
+    c.post({tell: {all: 1, ...(place && place.seq && {place}), ...(how && {brief: how === 'on' ? 1 : 0})}});
     c.all = true;
     count(0);
   } else if (j.end) {
@@ -831,6 +840,16 @@ function shownotice() {
   $('foot').hidden = !cur.sid;
 }
 
+// Messages only: each turn's work is one line, which a tap opens. What is
+// picked stays with the session on this phone.
+function setbrief(on) {
+  const all = {...load('brief', {})};
+  delete all[cur.sid];  // the latest last
+  all[cur.sid] = on ? 'on' : 'off';
+  save('brief', Object.fromEntries(Object.entries(all).slice(-30)));
+  if (cur.core) cur.core.post({tell: {brief: on ? 1 : 0}});
+}
+
 $('more').onclick = () => {
   const st = cur.state;
   if (!st) return;
@@ -841,6 +860,7 @@ $('more').onclick = () => {
     st.steer && (st.paused || st.left) && choice('Continue', () => act({do: 'continue'})),
     st.steer && st.busy && !st.paused && choice('Pause before the next request', () => act({do: 'pause'})),
     ...st.jobs.map(j => choice(`Stop “${j.name}”, in the background`, () => act({do: 'job.kill', job: j.n}))),
+    toggle('Messages only', st.brief, setbrief),
     choice('Stop sharing…', () => sure('Stop sharing this session?',
       'No mobile device shows it then, until you share it again at the computer. The agent goes on.',
       'Stop sharing', () => {
@@ -1660,7 +1680,7 @@ function putaway() {
 // nor does the browser
 function forget() {
   putaway();
-  ['key', 'name', 'open', 'places', 'drafts', ...names('out.')].forEach(drop);
+  ['key', 'name', 'open', 'places', 'drafts', 'brief', ...names('out.')].forEach(drop);
 }
 
 const iscode = s => /^[\w-]{16,64}$/.test(s);

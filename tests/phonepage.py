@@ -1039,6 +1039,52 @@ def images(r):
 
 
 @case
+def brief(r):
+    """Messages only has each turn's work as a line, which a tap opens. The
+    session keeps it on this phone, and no other session has it."""
+    p = r.p
+    other = r.session("Say hello")
+    sid = r.session("Read it")
+    r.pair()
+
+    def shows(sid):
+        r.rests(sid)
+        time.sleep(0.3)
+        return p.look(BAD)["box"] is not None  # the read, which failed
+
+    def opens(sid):
+        p.js(f"opensession('{sid}'); 1")
+        r.rests(sid)
+
+    def flips(on):
+        p.tap("#more")
+        r.check(p.js("$('sheet').querySelector('[role=switch]').ariaChecked") == str(not on).lower(),
+                "as it was")
+        p.tap("Messages only")
+        p.until(f"cur.state.brief === {int(on)} && $('sheet').hidden", "it is flipped")
+
+    opens(sid)
+    r.check(shows(sid), "all of it first")
+    flips(True)
+    r.check(not shows(sid), "no work now")
+    for y in range(int(p.js("$('stage').getBoundingClientRect().top")) + 14, HIGH//2, 14):
+        p.touch(120, y)  # its line, wherever that is
+        if shows(sid):
+            break
+    r.check(shows(sid), "the work, in place")
+    p.go(r.url)
+    r.check(not shows(sid) and p.js("cur.state.brief") == 1, "closed, and kept with the page")
+    r.fails()
+    r.check(not shows(sid), "and when another draws")
+    opens(other)
+    r.check(p.js("cur.state.brief") == 0, "that session alone")
+    opens(sid)
+    r.check(p.js("cur.state.brief") == 1, "it still is there")
+    flips(False)
+    r.check(shows(sid), "all of it again")
+
+
+@case
 def back(r):
     """The phone's Back closes what is open over the page, one after the
     other, and leaves the page only when nothing is."""

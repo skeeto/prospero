@@ -41,6 +41,7 @@
 //   {"done":{"id","err"?}}          how a command went
 //   {"source":{"msg","block","on"}} a chart as its source, or drawn again
 //   {"look":{"dark","text"}}        the theme, and the text's size
+//   {"brief":0|1}                   messages only, or all there is
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -283,6 +284,7 @@ static void pagestate(Gui *g)
     putstr(&w, v->share.why);
     putintkey(&w, "end", g->sess->stick);
     putintkey(&w, "empty", !v->msgs.len);
+    putintkey(&w, "brief", v->brief);
     putkey(&w, "jobs");
     putarray(&w);
     for (iz i = 0; i < v->jobs.len; i++) {
@@ -1133,6 +1135,10 @@ static void pagemessage(Gui *g, Arena scratch, Str json)
         g->sess->stick = p->totop = 1;
         p->pan.state   = PAN_IDLE;
         p->pan.over    = p->pan.raw = 0;
+    }
+    Json *brief = jsonget(j, "brief");
+    if (brief->type == JSON_NUMBER) {
+        setsessionbrief(g, 0, jsonint(brief, 0) != 0);
     }
     Json *place = jsonget(j, "place");
     if (place->type == JSON_OBJECT) {

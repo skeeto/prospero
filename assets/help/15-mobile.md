@@ -78,6 +78,11 @@ where a session's commands run outside the sandbox, it can only read, stop
 the agent, deny what it asks, and end the sharing. Turn Bypass off at the
 computer, and the device can steer again.
 
+**Messages only**, in the page's menu at the top right (⋮), makes each
+turn's work one line, which a tap opens, as the button of that name does
+in the window. The device keeps it for each session, and the window
+doesn't follow.
+
 A mobile device can't start sessions or share them, switch modes or
 models, change settings, use a terminal, or open your files.
 
@@ -96,8 +101,9 @@ tooltip says what mobile devices may do and which one is connected.
   and as you write an answer its time starts over. Then it is denied, or
   a question skipped, and the agent goes on without it, so that it isn't
   stuck until morning if you fall asleep. At 0 it waits until you answer.
-  In Plan mode, questions and the plan itself always do. A notification at the computer tells of it as
-  well ([`[ui] notify`](settings:ui#notify)), whether the session is open
+  In Plan mode, questions and the plan itself always do.
+- A notification at the computer tells of what waits as well
+  ([`[ui] notify`](settings:ui#notify)), whether the session is open
   there or not.
 - Closing the session at the computer only takes it from the window: it
   goes on, its background jobs too, until the sharing ends.
