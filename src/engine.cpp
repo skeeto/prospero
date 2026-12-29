@@ -6415,11 +6415,11 @@ static void askarm(Session *s, i64 delay)
     s->ask.deadline = delay ? os_time(s->e->os) + delay/MS : 0;
 }
 
-// An ask record's deadline, epoch ms: now if nobody attends it, as it is
-// denied at once, else after delay, or 0 for none.
-static i64 askdue(Session *s, b32 wait, i64 delay)
+// An ask record's deadline, epoch ms, from the record's time: that itself
+// if nobody attends it, as it is denied at once, by which plugins tell
+// one that doesn't wait, else after delay, or 0 for none.
+static i64 askdue(Session *s, i64 now, b32 wait, i64 delay)
 {
-    i64 now = os_time(s->e->os);
     delay = askwaits(s, delay);
     return !wait ? now : delay ? now + delay/MS : 0;
 }
@@ -8469,7 +8469,7 @@ static b32 askpath(Session *s, Arena scratch, i32 tool, Str who, b32 read,
             putstrkey(&w.json, "always", k->grant);
             putstrkey(&w.json, "access", read ? Str("read") : Str("write"));
         }
-        putintkey(&w.json, "deadline", askdue(s, wait, delay));
+        putintkey(&w.json, "deadline", askdue(s, w.ts, wait, delay));
         putstrkey(&w.json, "dflt", "deny");
         ssend(s, &w);
     }
@@ -14302,7 +14302,7 @@ static b32 deskcall(Session *s, Arena scratch, DeskArgs *d)
             putstrkey(&w.json, "always", k->grant);
             putstrkey(&w.json, "scope", "desktop");
         }
-        putintkey(&w.json, "deadline", askdue(s, wait, delay));
+        putintkey(&w.json, "deadline", askdue(s, w.ts, wait, delay));
         putstrkey(&w.json, "dflt", "deny");
         ssend(s, &w);
     }
@@ -15243,7 +15243,7 @@ static b32 askweb(Session *s, Arena scratch, i32 tool, Str req, Str what, Str qu
         }
         putstrkey(&w.json, "always", k->grant);
         putstrkey(&w.json, "scope", "web");
-        putintkey(&w.json, "deadline", askdue(s, wait, delay));
+        putintkey(&w.json, "deadline", askdue(s, w.ts, wait, delay));
         putstrkey(&w.json, "dflt", "deny");
         ssend(s, &w);
     }
@@ -17041,7 +17041,7 @@ static b32 plancall(Session *s, Arena scratch, i32 tool)
         putstrkey(&w.json, "path", s->planfile);
         putstrkey(&w.json, "detail", what);
         // A plan waits for its answer: 0 is no deadline
-        putintkey(&w.json, "deadline", askdue(s, wait, delay));
+        putintkey(&w.json, "deadline", askdue(s, w.ts, wait, delay));
         putstrkey(&w.json, "dflt", "deny");
         ssend(s, &w);
     }
@@ -18485,7 +18485,7 @@ static b32 mcpprojgate(Session *s, Arena scratch)
         putstrkey(&w.json, "detail", detail);
         putstrkey(&w.json, "always", "project");
         putstrkey(&w.json, "scope", "mcp.project");
-        putintkey(&w.json, "deadline", askdue(s, wait, delay));
+        putintkey(&w.json, "deadline", askdue(s, w.ts, wait, delay));
         putstrkey(&w.json, "dflt", "deny");
         ssend(s, &w);
     }
@@ -18661,7 +18661,7 @@ static b32 approvegate(Session *s, Arena scratch)
         putstrkey(&w.json, "path", path);
         putstrkey(&w.json, "detail", detail);
         putstrkey(&w.json, "scope", "approve");
-        putintkey(&w.json, "deadline", askdue(s, wait, delay));
+        putintkey(&w.json, "deadline", askdue(s, w.ts, wait, delay));
         putstrkey(&w.json, "dflt", "deny");
         ssend(s, &w);
     }
@@ -19726,7 +19726,7 @@ static b32 mcpcall(Session *s, Arena scratch, McpTool *t)
         if (k->trust.len) {
             putstrkey(&w.json, "trust", k->trust);
         }
-        putintkey(&w.json, "deadline", askdue(s, wait, delay));
+        putintkey(&w.json, "deadline", askdue(s, w.ts, wait, delay));
         putstrkey(&w.json, "dflt", "deny");
         ssend(s, &w);
     }
@@ -22557,7 +22557,7 @@ static b32 plugask(Session *s, Arena scratch)
         putstrkey(&w.json, "tool", c->name);
         putstrkey(&w.json, "plugin", s->plugwho);
         putstrkey(&w.json, "detail", why);
-        putintkey(&w.json, "deadline", askdue(s, wait, delay));
+        putintkey(&w.json, "deadline", askdue(s, w.ts, wait, delay));
         putstrkey(&w.json, "dflt", "deny");
         ssend(s, &w);
     }
@@ -30195,7 +30195,7 @@ static b32 taskasks(Session *s, Arena scratch)
                 putstrkey(&w.json, "always", q->grant);
                 putstrkey(&w.json, "scope", "container");
             }
-            putintkey(&w.json, "deadline", askdue(s, wait, delay));
+            putintkey(&w.json, "deadline", askdue(s, w.ts, wait, delay));
             putstrkey(&w.json, "dflt", "deny");
             ssend(s, &w);
         }
