@@ -1,7 +1,7 @@
 // libc: a plugin for Prospero's tests built with wasi-libc, as a WASI
 // reactor, which offers one tool:
 //
-//     libc {mode, dir}
+//     libc {mode, dir, host, port}
 //       print    printf's lines, one in two writes, and fprintf's to
 //                stderr: replies "printed N", N its constructor's count
 //       sleep    poll 20 ms, timed by clock_gettime: "slept MS ms, R"
@@ -15,6 +15,9 @@
 //                was granted, by absolute ones; and opens what it may not
 //       links    lists dir/tree, and clears it as rm -r does, with nftw:
 //                "tree: a dir/ ..., removed N of M"
+//       net      speaks to the server of lines at host and port, those of
+//                tests/fake_provider.py, over two connections, by read,
+//                write, recv, send, poll, select, shutdown and stdio
 //
 // Build with tests/plugins/build.py, which needs wasi-libc.
 //
@@ -28,6 +31,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -181,16 +186,122 @@ static void links(char *dir)
     say(", removed %d of %d, %d", removed, seen, r);
 }
 
+// A line that a connection sends, as it comes, without its "\r\n".
+static void sayline(char *what, int n, char *buf)
+{
+    if (n < 0) {
+        say(", %s error %d", what, errno);
+    } else {
+        say(", %s \"%.*s\"", what, (int)strcspn(buf, "\r\n")<n ? (int)strcspn(buf, "\r\n") : n,
+            buf);
+    }
+}
+
+static int dial(char *host, int port)
+{
+    static char ask[] = "GET /fake/lines HTTP/1.1\r\n\r\n";
+    int fd = prospero_net_open(host, (int)strlen(host), port, 0);
+    if (fd >= 0) {
+        write(fd, ask, sizeof(ask)-1);
+    }
+    return fd;
+}
+
+static void net(char *host, int port)
+{
+    static char big[100000];
+    char        buf[256] = {0};
+
+    int one = dial(host, port);
+    int two = dial(host, port);
+    if (one<0 || two<0) {
+        say("net_open: %d %d", one, two);
+        return;
+    }
+    struct stat st = {0};
+    say("a socket %d %d", fstat(one, &st), S_ISSOCK(st.st_mode));
+    say(", a terminal %d", isatty(one));
+    say(", seeks %d", (int)lseek(one, 0, SEEK_CUR));
+    say(" %d", errno);
+    sayline("read", (int)read(one, buf, sizeof(buf)-1), buf);
+
+    // What prospero_net_line leaves is what recv has next
+    send(two, "echo a\r\necho b\r\n", 16, 0);
+    memset(buf, 0, sizeof(buf));
+    sayline("net_line", prospero_net_line(two, buf, sizeof(buf)-1, -1), buf);
+    sayline("recv", (int)recv(two, buf, 3, MSG_WAITALL), buf);
+    sayline("recv", (int)recv(two, buf, 3, MSG_WAITALL), buf);
+
+    // Several at once, and a time limit
+    struct pollfd p[] = {{one, POLLIN, 0}, {two, POLLIN, 0}};
+    say(", poll %d", poll(p, 2, 30));
+    write(two, "later 30 now\r\n", 14);
+    say(" %d", poll(p, 2, 20000));
+    say(" %d %d", p[0].revents, p[1].revents == POLLIN);
+    sayline("peek", (int)recv(two, buf, 5, MSG_PEEK), buf);
+    sayline("recv", (int)recv(two, buf, 5, MSG_WAITALL), buf);
+    write(one, "later 30 too\r\n", 14);
+    fd_set         set;
+    struct timeval tv = {20, 0};
+    FD_ZERO(&set);
+    FD_SET(one, &set);
+    FD_SET(two, &set);
+    say(", select %d", select((one>two ? one : two)+1, &set, 0, 0, &tv));
+    say(" %d %d", !!FD_ISSET(one, &set), !!FD_ISSET(two, &set));
+    sayline("recv", (int)recv(one, buf, 5, MSG_WAITALL), buf);
+
+    // Without waiting
+    fcntl(one, F_SETFL, O_NONBLOCK);
+    say(", nonblock %d", (int)read(one, buf, sizeof(buf)));
+    say(" %d", errno == EAGAIN);
+    fcntl(one, F_SETFL, 0);
+
+    // Its end is told, and what came before that is counted
+    write(two, "count\r\n", 7);
+    say(", sent %d", (int)write(two, big, sizeof(big)));
+    say(" shutdown %d", shutdown(two, SHUT_WR));
+    say(" %d", (int)write(two, "x", 1));
+    say(" %d", errno == EPIPE);
+    sayline("recv", (int)recv(two, buf, 14, MSG_WAITALL), buf);
+    say(", end %d", (int)read(two, buf, sizeof(buf)));
+    say(" %d", poll(p+1, 1, 1000));
+    say(" %d", !!(p[1].revents & POLLHUP));
+    say(" close %d", close(two));
+
+    // stdio
+    FILE *f = fdopen(one, "r+");
+    if (!f) {
+        say(", fdopen %d", errno);
+        return;
+    }
+    for (int i = 0; i < 3; i++) {
+        fprintf(f, "echo line %d\r\n", i);
+    }
+    fprintf(f, "quit\r\n");
+    fflush(f);
+    int n = 0;
+    for (; fgets(buf, sizeof(buf), f); n++) {}
+    say(", stdio %d", n);
+    sayline("the last", (int)strlen(buf), buf);
+    say(", eof %d %d", !!feof(f), !!ferror(f));
+    say(" fclose %d", fclose(f));
+    say(" %d", close(one));
+}
+
 PROSPERO_EXPORT_(prospero_tool)
 int prospero_tool(int len)
 {
     char mode[16] = {0};
     char dir[400] = {0};
+    char host[64] = {0};
+    char port[8] = {0};
     int  n = prospero_json_text(PROSPERO_INPUT, prospero_lit("/input/mode"),
                                 mode, (int)sizeof(mode) - 1);
     int  d = prospero_json_text(PROSPERO_INPUT, prospero_lit("/input/dir"), dir,
                                 (int)sizeof(dir) - 1);
     (void)len;
+    prospero_json_text(PROSPERO_INPUT, prospero_lit("/input/host"), host, (int)sizeof(host)-1);
+    prospero_json_text(PROSPERO_INPUT, prospero_lit("/input/port"), port, (int)sizeof(port)-1);
     outlen = 0;
     dir[d<0 || d>=(int)sizeof(dir) ? 0 : d] = 0;
     if (n<=0 || n>=(int)sizeof(mode)) {
@@ -228,6 +339,9 @@ int prospero_tool(int len)
         n = outlen;
     } else if (!strcmp(mode, "links")) {
         links(dir);
+        n = outlen;
+    } else if (!strcmp(mode, "net")) {
+        net(host, atoi(port));
         n = outlen;
     } else if (!strcmp(mode, "exit")) {
         printf("libc: exiting, without a newline");

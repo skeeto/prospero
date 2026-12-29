@@ -1,7 +1,7 @@
 // rust: a plugin for Prospero's tests written in Rust, with its std on
 // WASI preview 1 (wasm32-wasip1), which offers one tool:
 //
-//     rust {mode, dir}
+//     rust {mode, dir, host, port}
 //       print    println! and eprintln!: replies "printed"
 //       sleep    thread::sleep 20 ms, timed by Instant: "slept MS ms"
 //       time     "time T", SystemTime's seconds since the epoch
@@ -13,6 +13,8 @@
 //                granted, by absolute ones; and opens what it may not
 //       links    lists dir/tree, and clears it with remove_dir_all:
 //                "tree: a dir/ ..., removed"
+//       net      speaks to the server of lines at host and port, those of
+//                tests/fake_provider.py, over a TcpStream
 //
 // Build with tests/plugins/build.py, which needs rustc and its std for
 // wasm32-wasip1 (rustup's, or Debian's and Ubuntu's libstd-rust-dev-wasm32).
@@ -20,7 +22,9 @@
 // This is free and unencumbered software released into the public domain.
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::net::{Shutdown, TcpStream};
+use std::os::fd::FromRawFd;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[link(wasm_import_module = "prospero")]
@@ -28,6 +32,7 @@ extern "C" {
     fn json_text(doc: *const u8, len: i32, ptr: *const u8, ptrlen: i32,
                  dst: *mut u8, cap: i32) -> i32;
     fn reply(src: *const u8, len: i32) -> i32;
+    fn net_open(host: *const u8, len: i32, port: i32, flags: i32) -> i32;
 }
 
 // The manifest, as the custom section "prospero"
@@ -108,6 +113,54 @@ fn links(dir: &str) -> std::io::Result<String> {
     Ok(s + ", removed")
 }
 
+fn dial(host: &str, port: i32) -> std::io::Result<TcpStream> {
+    let fd = unsafe { net_open(host.as_ptr(), host.len() as i32, port, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::other(format!("net_open: {fd}")));
+    }
+    let mut s = unsafe { TcpStream::from_raw_fd(fd) };
+    s.write_all(b"GET /fake/lines HTTP/1.1\r\n\r\n")?;
+    Ok(s)
+}
+
+fn net(host: &str, port: &str) -> std::io::Result<String> {
+    let port  = port.parse().unwrap_or(0);
+    let mut r = BufReader::new(dial(host, port)?);
+    let mut l = String::new();
+    r.read_line(&mut l)?;
+    let mut s = format!("read {}", l.trim());
+
+    r.get_mut().write_all(b"echo one\r\necho two\r\n")?;
+    for _ in 0..2 {
+        l.clear();
+        r.read_line(&mut l)?;
+        s += &format!(", {}", l.trim());
+    }
+    let mut c = r.into_inner();
+    c.set_nonblocking(true)?;
+    let mut b = [0u8; 64];
+    let e = c.read(&mut b).map_err(|e| e.kind() == ErrorKind::WouldBlock);
+    s += &format!(", nonblocking {e:?}");
+    c.set_nonblocking(false)?;
+
+    c.write_all(b"count\r\n")?;
+    c.write_all(&vec![b'x'; 100000])?;
+    c.shutdown(Shutdown::Write)?;
+    let mut rest = String::new();
+    c.read_to_string(&mut rest)?;
+    s += &format!(", {}", rest.trim());
+    s += &format!(", timeout {}", c.set_read_timeout(Some(Duration::from_millis(9))).is_ok());
+    drop(c);
+
+    // Closed, its number is had again
+    let mut c = dial(host, port)?;
+    c.write_all(b"quit\r\n")?;
+    rest.clear();
+    c.read_to_string(&mut rest)?;
+    s += &format!(", again {}", rest.lines().collect::<Vec<_>>().join(" "));
+    Ok(s)
+}
+
 #[no_mangle]
 pub extern "C" fn prospero_tool(_len: i32) -> i32 {
     let mode = input("/input/mode");
@@ -135,6 +188,8 @@ pub extern "C" fn prospero_tool(_len: i32) -> i32 {
         }
         b"files" => files(&input("/input/dir")).unwrap_or_else(|e| format!("failed: {e}")),
         b"links" => links(&input("/input/dir")).unwrap_or_else(|e| format!("failed: {e}")),
+        b"net" => net(&input("/input/host"), &input("/input/port"))
+            .unwrap_or_else(|e| format!("failed: {e}")),
         b"panic" => panic!("rust: panicking, as asked"),
         b"exit" => {
             println!("rust: exiting");

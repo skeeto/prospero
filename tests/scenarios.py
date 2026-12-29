@@ -34341,6 +34341,30 @@ def plugin_wasi_links(t):
                 f"{name}: the tree is gone")
 
 
+@scenario(bound=40)
+def plugin_wasi_net(t):
+    """A connection of prospero_net_open's as a descriptor, by each
+    language's own library: C's read, write, recv, send, poll, select,
+    shutdown and stdio, and Rust's TcpStream."""
+    names = {"c": "libc", "r": "rust"}
+    for name, module in names.items():
+        plugin(t, name, module, _tool_timeout=5, _fuel=100)
+    url = urllib.parse.urlparse(t.host.url)
+    args = {"host": url.hostname, "port": str(url.port)}
+    r = t.run(plugcalls(*[(module, {"mode": "net", **args}) for module in names.values()]))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    texts = [e["text"] for e in r.all("tool.end")]
+    want = ['a socket 0 1, a terminal 0, seeks -1 70, read "* hello", net_line "* hello", '
+            'recv "a", recv "b", poll 0 1 0 1, peek "now", recv "now", select 1 1 0, '
+            'recv "too", nonblock -1 1, sent 100000 shutdown 0 -1 1, recv "100000 bytes", '
+            'end 0 1 1 close 0, stdio 4, the last "bye", eof 1 0 fclose 0 -1',
+            "read * hello, one, two, nonblocking Err(true), 100000 bytes, timeout false, "
+            "again * hello bye"]
+    for got, w in zip(texts, want):
+        t.check(got == w, f"got  {got!r}, want {w!r}")
+    t.check(len(texts) == len(want), f"results {texts}")
+
+
 TT_SECRET = "tt-secret-5e1f0a93"
 
 

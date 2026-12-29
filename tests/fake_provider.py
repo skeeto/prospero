@@ -56,6 +56,8 @@ Other endpoints:
   GET  /fake/bytes?n=N[&rate=R]     N bytes of zeros, at R bytes a second
                                     if given; a Range of bytes=K- is 206
   GET  /fake/moved?to=PATH          302 to PATH, on this server
+  GET  /fake/lines                  no HTTP from here on, but lines, for a
+                                    plugin's connection (Handler.lines)
   GET|POST /fake/stall              read the request, then never answer
   GET|POST /fake/stallbody          answer 200, send 16 bytes, then stall
 
@@ -9326,7 +9328,7 @@ def sc_an_plugin_skill(model, n, req):
 sc_plugin_tool = sc_command_calls
 sc_plugin_display = sc_command_calls
 sc_plugin_wasi = sc_command_calls
-sc_plugin_wasi_files = sc_command_calls
+sc_plugin_wasi_files = sc_plugin_wasi_net = sc_command_calls
 sc_plugin_wasi_links = sc_command_calls
 sc_plugin_tool_http = sc_command_calls
 sc_plugin_tool_cancel = sc_command_calls
@@ -9871,6 +9873,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         elif url.path in ("/fake/stall", "/fake/stallbody"):
             self.stall(url.path)
+        elif url.path == "/fake/lines":
+            self.lines()
         elif url.path.startswith(("/web/", "/searxng/")):
             self.web(url, "GET", b"")
         elif url.path.startswith("/fake/serve/"):
@@ -9898,6 +9902,33 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         else:
             self.send_json(404, {"error": {"message": "not found"}})
+
+    # A protocol of lines, whose server speaks first ("* hello"), as mail's
+    # do: "echo TEXT" has TEXT back, "later MS TEXT" only after so long,
+    # "count" is told how many bytes came after its line once the client has
+    # shut down its side, and "quit" ends it.
+    def lines(self):
+        self.close_connection = True
+        def say(text):
+            self.wfile.write(text.encode() + b"\r\n")
+            self.wfile.flush()
+        try:
+            say("* hello")
+            while line := self.rfile.readline():
+                word, _, rest = line.decode().strip().partition(" ")
+                if word == "echo":
+                    say(rest)
+                elif word == "later":
+                    ms, _, rest = rest.partition(" ")
+                    self.wait(int(ms) / 1000)
+                    say(rest)
+                elif word == "count":
+                    say(f"{len(self.rfile.read())} bytes")
+                elif word == "quit":
+                    say("bye")
+                    return
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     # The web tools: pages at /web/HOST/NONCE/NAME, where
     # PROSPERO_TEST_WEB sends https://HOST/..., Exa's endpoint at

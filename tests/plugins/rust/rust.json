@@ -6,7 +6,8 @@
     {"name": "rust",
      "description": "Calls Rust's std as mode says, replying with what it gave.",
      "parameters": {"type": "object",
-                    "properties": {"mode": {"type": "string"}, "dir": {"type": "string"}},
+                    "properties": {"mode": {"type": "string"}, "dir": {"type": "string"},
+                                   "host": {"type": "string"}, "port": {"type": "string"}},
                     "required": ["mode"]}}
   ]
 }
