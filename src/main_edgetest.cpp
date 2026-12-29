@@ -24,10 +24,18 @@
 //   prospero_edgetest trust HOST CHAIN [ANCHORS] "trusted", or
 //                                                "untrusted: WHY" (exit 1),
 //                                                by macOS, and only there
+//   prospero_edgetest mute URL [ANCHORS]         a GET without macOS having
+//                                                been asked whom it trusts,
+//                                                which must fail
 //
 // CHAIN and ANCHORS are PEM files, the leaf first. With ANCHORS, they
 // are trusted in place of the system's anchors; without, whom to trust is
 // decided as it would be for the harness. tests/sectrust.py runs these.
+//
+// Built with EDGE_NET, this is no program of its own, but takes the place
+// of http_httplib.cpp in the harness (prospero_nettest), whose connections
+// "--selftest net|..." then tests (selftest_io.cpp). There ANCHORS come
+// from the environment, as EDGE_ANCHORS, and EDGE_MUTE is as mute.
 //
 // This is free and unencumbered software released into the public domain.
 #define EDGE_TEST 1
@@ -40,6 +48,21 @@
 #include <condition_variable>
 #include <thread>
 #include <vector>
+
+#if EDGE_NET
+// Before the harness's main
+static int edgeset = [] {
+    char *anchors = getenv("EDGE_ANCHORS");
+    if (anchors && !httpedge_testanchors(anchors)) {
+        fprintf(stderr, "prospero_nettest: no anchors in %s\n", anchors);
+        _exit(2);
+    }
+    #ifdef __APPLE__
+    edgemute = !!getenv("EDGE_MUTE");
+    #endif
+    return 1;
+}();
+#else
 
 // How a request went, or how far it came
 struct Got {
@@ -189,6 +212,7 @@ static int usage()
           "       prospero_edgetest many THREADS N URL [ANCHORS]\n"
           #ifdef __APPLE__
           "       prospero_edgetest trust HOST CHAIN [ANCHORS]\n"
+          "       prospero_edgetest mute URL [ANCHORS]\n"
           #endif
           , stderr);
     return 2;
@@ -202,7 +226,8 @@ int main(int argc, char **argv)
                         cmd=="post" || cmd=="wait" || cmd=="cancel" ? 4 :
                         cmd=="many"                                 ? 5 : 0;
     #ifdef __APPLE__
-    nargs = cmd=="trust" ? 4 : nargs;
+    nargs    = cmd=="trust" ? 4 : cmd=="mute" ? 3 : nargs;
+    edgemute = cmd=="mute";
     #endif
     if (!nargs || argc<nargs || argc>nargs+1) {
         return usage();
@@ -252,3 +277,4 @@ int main(int argc, char **argv)
     printf("\n");
     return 0;
 }
+#endif

@@ -33,19 +33,28 @@ And what the libraries under the edge once got wrong over TLS:
   says, and a cancel ends the wait wherever it lands, while connecting
   too, and on the right connection where a host has two addresses.
 
+And the harness's connections (os_net in src/main_posix.cpp), through
+prospero_nettest, which is the harness with an edge that trusts whom a
+test says: TLS from the start and begun late, who is trusted, what is
+slipped in before TLS, how connections end, and a hundred at once.
+
 With --net, real servers too: good ones answer (api.anthropic.com's
 401 needs no key), and badssl.com's bad chains fail, saying why.
 
-  uv run tests/sectrust.py --edgetest build/prospero_edgetest [--net]
+  uv run tests/sectrust.py --edgetest build/prospero_edgetest \
+                           --nettest build/prospero_nettest [--net]
 """
 
 import argparse
 import base64
 import concurrent.futures
 import contextlib
+import hashlib
 import http.server
 import os
 import random
+import re
+import resource
 import select
 import shutil
 import socket
@@ -378,9 +387,148 @@ def raced(key, chain):
     raise Failure("no port is free on both of localhost's addresses")
 
 
+class Lines:
+    """A server that speaks in lines, on a port of 127.0.0.1, each
+    connection on a thread of its own: greets, then does what each line
+    says. A mode in the name of the port's use misbehaves (sort of)."""
+
+    def __init__(self, key, chain, mode="", tls=False, version=None):
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.load_cert_chain(chain, key)
+        if version:
+            self.ctx.maximum_version = version
+        self.mode = mode
+        self.tls = tls
+        self.ends = []  # how each client ended: "goodbye", "cut" or "error"
+        self.sock = socket.create_server(("127.0.0.1", 0), backlog=128)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        with contextlib.suppress(OSError):
+            while True:
+                s = self.sock.accept()[0]
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                threading.Thread(target=self.serve, args=(s,), daemon=True).start()
+
+    def close(self):
+        # Wakes the accept, which a close alone doesn't on Linux
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+        self.sock.close()
+
+    def wrap(self, s):
+        return self.ctx.wrap_socket(s, server_side=True, suppress_ragged_eofs=False)
+
+    def serve(self, s):
+        s.settimeout(20)
+        how = "error"
+        try:
+            if self.tls:
+                s = self.wrap(s)
+            s.sendall(b"* hello\r\n")
+            how = self.talk(s)
+        except ssl.SSLEOFError:
+            how = "cut"
+        except OSError:
+            pass
+        finally:
+            self.ends.append(how)
+            s.close()
+
+    def talk(self, s):
+        buf = b""
+        while True:
+            while b"\n" not in buf:
+                more = s.recv(1 << 16)
+                if not more:
+                    return "goodbye"
+                buf += more
+            line, _, buf = buf.partition(b"\n")
+            word, _, arg = line.decode("latin-1").strip().partition(" ")
+            n = int(arg) if re.fullmatch("[0-9]+", arg) else 0
+            if word == "STARTTLS":
+                s.sendall(b"OK begin\r\n" + (b"slipped\r\n" if self.mode == "inject" else b""))
+                if self.mode == "slip":
+                    until = time.perf_counter() + random.random()*0.0003
+                    while time.perf_counter() < until:
+                        pass
+                    s.sendall(b"slipped\r\n")
+                s = self.wrap(s)
+            elif word == "LATER":     # a line, after so many ms
+                time.sleep(n / 1000)
+                s.sendall(b"later\r\n")
+            elif word == "BYTES":     # so many
+                s.sendall(b"y" * n)
+            elif word == "TAKE":      # so many come after this line
+                h = hashlib.sha256(buf)
+                left = n - len(buf)
+                buf = b""
+                while left > 0 and (more := s.recv(min(left, 1 << 16))):
+                    h.update(more)
+                    left -= len(more)
+                s.sendall(f"took {h.hexdigest()}\r\n".encode())
+            elif word == "SWAP":      # so many each way, at the same time
+                self.swap(s, n, n - len(buf))
+                buf = b""
+                s.sendall(b"swapped\r\n")
+            elif word == "AFTER":     # an answer to a client that ends first
+                how = "cut"
+                with contextlib.suppress(ssl.SSLEOFError):
+                    how = "goodbye" if not s.recv(1) else "more"
+                s.sendall(f"after {how}\r\n".encode())
+                self.goodbye(s)
+                return how
+            elif word == "LOGOUT":
+                self.goodbye(s)
+                return "logout"
+            elif word == "CUT":       # not a word of goodbye
+                s.sendall(b"half a li")
+                socket.socket.shutdown(s, socket.SHUT_RDWR)
+                return "cut by me"
+            else:
+                s.sendall(b"OK " + line.strip() + b"\r\n")
+
+    @staticmethod
+    def swap(s, put, get):
+        """On one thread: Python's TLS fails now and then with two."""
+        s.setblocking(False)
+        later = BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError
+        some = b"y" * (1 << 14)
+        until = time.monotonic() + 20
+        while put or get:
+            moved = False
+            with contextlib.suppress(*later):
+                if put:
+                    put -= s.send(some[:put])
+                    moved = True
+            with contextlib.suppress(*later):
+                if get:
+                    more = len(s.recv(min(get, 1 << 16)))
+                    if not more:
+                        raise ConnectionError("ended early")
+                    get -= more
+                    moved = True
+            if not moved:
+                if time.monotonic() > until:
+                    raise TimeoutError
+                select.select([s] if get else [], [s] if put else [], [], 0.1)
+        s.settimeout(20)
+
+    @staticmethod
+    def goodbye(s):
+        with contextlib.suppress(OSError):
+            if isinstance(s, ssl.SSLSocket):
+                s = s.unwrap()
+            s.shutdown(socket.SHUT_WR)
+            while s.recv(1 << 16):
+                pass
+
+
 class T:
-    def __init__(self, edgetest):
+    def __init__(self, edgetest, nettest=None):
         self.edgetest = edgetest
+        self.nettest = nettest
         self.failed = 0
         self.checks = 0
 
@@ -394,6 +542,44 @@ class T:
             raise Failure(f"prospero_edgetest {' '.join(args)}: "
                           f"exit {r.returncode}: {r.stderr.strip()}")
         return r.stdout.strip()
+
+    def net(self, host, port, *steps, anchors=None, mute=False, files=None, within=130):
+        """What a connection came to that did these steps
+        (selftest_io.cpp, selftestnet)."""
+        env = dict(os.environ)
+        env.pop("EDGE_ANCHORS", None)
+        env.pop("EDGE_MUTE", None)
+        if anchors:
+            env["EDGE_ANCHORS"] = anchors
+        if mute:
+            env["EDGE_MUTE"] = "1"
+        limit = files and (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (files, files)))
+        try:
+            line = "|".join(["net", host, str(port), *steps])
+            r = subprocess.run([self.nettest, "--selftest", line], capture_output=True, text=True,
+                               env=env, timeout=within, preexec_fn=limit)
+        except subprocess.TimeoutExpired:
+            return f"still running after {within} s"
+        if r.returncode not in (0, 1) or r.stderr:
+            raise Failure(f"prospero_nettest: exit {r.returncode}: {r.stderr.strip()[:2000]}")
+        return r.stdout.strip()
+
+    def came(self, what, out, *says, never=()):
+        """out is these lines, in full or, for one that ends in "...", as
+        it begins, and none of them says what is never to be."""
+        self.checks += 1
+        lines = out.split("\n")
+        good = len(lines) == len(says) and all(
+            line.startswith(s[:-3]) if s.endswith("...") else line == s
+            for line, s in zip(lines, says)) and not any(n in out for n in never)
+        if not good:
+            self.failed += 1
+        print(f"{'ok' if good else 'FAIL':4} {what}: {' / '.join(lines)}", flush=True)
+
+    def that(self, what, good, out):
+        self.checks += 1
+        self.failed += not good
+        print(f"{'ok' if good else 'FAIL':4} {what}: {out}", flush=True)
 
     def expect(self, what, out, ok, says=()):
         """out begins as success does (ok) or not, and says each of says."""
@@ -483,6 +669,9 @@ def local(t, dir):
     root, other = c.root, c.other
     if MAC:
         alone(t, root, other, chain, leaf, forged)
+    if t.nettest:
+        connections(t, root, other, {"good": (key, chain), "wrong": (wkey, wchain),
+                                     "unfit": (ukey, uchain), "forged": (fkey, ftbs)})
 
     # Through handshakes, by name and by address
     srv = serve(key, chain)
@@ -539,12 +728,199 @@ def local(t, dir):
                  ["not trusted"])
         uurl = f"https://localhost:{usrv.server_address[1]}/"
         t.expect("handshake, a key that may not sign", t.edge("get", uurl, root), False)
+        if MAC:
+            t.expect("handshake, without the system's verdict", t.edge("mute", url, root),
+                     False, ["gave no verdict"])
     finally:
         srv.shutdown()
         wsrv.shutdown()
         fsrv.shutdown()
         dsrv.shutdown()
         usrv.shutdown()
+
+
+STARTTLS = ("line", ">STARTTLS", "line", "begintls")
+BEGUN = ("up", "< * hello", "sent 10", "< OK begin")
+UNTRUSTED = "end trust: the server's certificate is not trusted: "
+
+
+def connections(t, root, other, certs):
+    """os_net, whom it trusts and how it goes on and ends."""
+    servers = {}
+
+    def server(cert="good", **kw):
+        s = Lines(*certs[cert], **kw)
+        servers[len(servers)] = s
+        return s
+
+    plain, tls = server(), server(tls=True)
+    old = server(version=ssl.TLSVersion.TLSv1_2)
+    try:
+        # Without TLS
+        t.came("a connection without TLS",
+               t.net("127.0.0.1", plain.port, "line", ">hi", "line", ">LOGOUT", "end"),
+               "up", "< * hello", "sent 4", "< OK hi", "sent 8", "end ok")
+        t.came("the second of a host's addresses", t.net("localhost", plain.port, "line"),
+               "up", "< * hello", "end closed")
+        t.came("an end that is still to be read", t.net(
+               "127.0.0.1", plain.port, "line", ">BYTES 5", ">LOGOUT", "read=5", "end"),
+               "up", "< * hello", "sent 9", "sent 8", "read 5", "end ok")
+
+        # TLS, from the start and begun late, 1.3 and 1.2
+        for what, s in (("", plain), (", 1.2", old)):
+            t.came(f"TLS begun late{what}",
+                   t.net("localhost", s.port, *STARTTLS, ">hi", "line", ">LOGOUT", "end",
+                         anchors=root),
+                   *BEGUN, "up with TLS", "sent 4", "< OK hi", "sent 8", "end ok")
+        t.came("TLS from the start",
+               t.net("localhost", tls.port, "tls", "line", ">hi", "line", ">LOGOUT", "end",
+                     anchors=root),
+               "up", "< * hello", "sent 4", "< OK hi", "sent 8", "end ok")
+        t.came("TLS by address", t.net("127.0.0.1", tls.port, "tls", "line", anchors=root),
+               "up", "< * hello", "end closed")
+
+        # Who is refused, both ways
+        for cert, trusts, name, why in (
+                ("good", None, "an unknown authority", ""),
+                ("good", other, "another authority", ""),
+                ("wrong", root, "another name",
+                 "it is not for localhost" if MAC else "The certificate Common Name"),
+                ("unfit", root, "a key that may not sign", ""),
+                ("forged", root, "an impostor's leaf in BER", "")):
+            begin, late = server(cert, tls=True), server(cert)
+            t.came(f"TLS with {name}",
+                   t.net("localhost", begin.port, "tls", "line", anchors=trusts),
+                   UNTRUSTED + why + "...")
+            t.came(f"TLS begun late with {name}",
+                   t.net("localhost", late.port, *STARTTLS, anchors=trusts),
+                   *BEGUN, "not done: begintls", UNTRUSTED + why + "...")
+        t.came("TLS with another name, by address",
+               t.net("127.0.0.1", server("wrong", tls=True).port, "tls", anchors=root),
+               UNTRUSTED + "it is not for 127.0.0.1")
+        if MAC:
+            t.came("TLS without the system's verdict",
+                   t.net("localhost", tls.port, "tls", "line", anchors=root, mute=True),
+                   UNTRUSTED + "the system gave no verdict on it")
+        t.came("TLS with a server that has none",
+               t.net("localhost", plain.port, "tls"),
+               "end connect: TLS did not begin: what the server sent is not TLS")
+
+        # What is slipped in ahead of TLS, with the go-ahead or soon after
+        t.came("a line slipped in with the go-ahead",
+               t.net("localhost", server(mode="inject").port, *STARTTLS, anchors=root),
+               *BEGUN, "more came in the clear", "not done: begintls", "left 9", "end closed")
+        out = t.net("127.0.0.1", server(mode="slip").port, "many=8", "times=250", *STARTTLS,
+                    anchors=root)
+        came = sum(int(n) for n in re.findall(r"^(\d+) times:$", out, re.M))
+        # The connection's thread finds it, or hands it on for the owner to
+        # refuse, as TLS begins or even has begun, or it spoils the handshake
+        unseen = "end io: something came before TLS began" in out
+        t.that("a line slipped in after the go-ahead, 2000 times",
+               came == 2000 and "with TLS" not in out and unseen,
+               re.sub(r"\n(?!\d+ times)", " / ", out).replace("\n", "; "))
+
+        # Records of TLS that aren't data, as the tickets that come after a
+        # handshake in 1.3, and data that stays in TLS for want of room
+        t.came("a line after a silence",
+               t.net("localhost", tls.port, "tls", "line", "sleep=300", ">LATER 700", "line",
+                     anchors=root),
+               "up", "< * hello", "sent 11", "< later", "end closed")
+        t.came("a record of TLS taken in parts",
+               t.net("localhost", tls.port, "tls", "room=9", "line", ">BYTES 16000", "more=1000",
+                     "read=1000", "sleep=200", "more=7000", "read=7000", "sleep=200",
+                     "more=8000", "read=8000", anchors=root),
+               "up", "< * hello", "sent 13", "read 1000", "read 7000", "read 8000", "end closed")
+
+        # Much, one way and both
+        size = 4 << 20
+        sent = hashlib.sha256((b"x" * 63 + b"\n") * (size // 64)).hexdigest()
+        for what, s, flags in (("without TLS", plain, ()), ("with TLS", tls, ("tls",))):
+            t.came(f"4 MiB sent {what}",
+                   t.net("localhost", s.port, *flags, "line", f">TAKE {size}", f"send={size}",
+                         "line", anchors=root),
+                   "up", "< * hello", "sent 14", f"sent {size}", f"< took {sent}", "end closed")
+            t.came(f"4 MiB both ways at once {what}",
+                   t.net("localhost", s.port, *flags, f"room={size+100}", "line",
+                         f">SWAP {size}", f"send={size}", f"read={size}", "line", anchors=root),
+                   "up", "< * hello", "sent 14", f"sent {size}", f"read {size}", "< swapped",
+                   "end closed")
+
+        # How it ends
+        t.came("a connection cut under TLS",
+               t.net("localhost", tls.port, "tls", "line", ">CUT", "end", anchors=root),
+               "up", "< * hello", "sent 5", "left 9",
+               "end io: the server hung up without TLS's goodbye")
+        for what, s, flags in (("without TLS", plain, ()), ("with TLS", tls, ("tls",))):
+            t.came(f"an answer after the client's end {what}",
+                   t.net("localhost", s.port, *flags, "line", ">AFTER", "shut", "line", "end",
+                         anchors=root),
+                   "up", "< * hello", "sent 7", "< after goodbye", "end ok")
+        before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        out = t.net("127.0.0.1", plain.port, "room=9", "line", ">AFTER", "shut", "sleep=1500")
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        took = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
+        t.that("an end there is no room for costs nothing", "end closed" in out and took < 0.75,
+               f"{took:.2f} s of CPU")
+        fresh = server(tls=True)
+        out = t.net("localhost", fresh.port, "tls", "line", anchors=root)
+        until = time.monotonic() + 10
+        while not fresh.ends and time.monotonic() < until:
+            time.sleep(0.01)
+        t.that("a connection closed says goodbye", fresh.ends == ["goodbye"], fresh.ends)
+
+        # Closed before it is up, at any time
+        deaf = socket.create_server(("127.0.0.1", 0), backlog=128)
+        (saddr, sport), socks = stuck()
+        t.came("closed while connecting", t.net(saddr, sport, "close=300"), "end closed")
+        t.came("closed during the handshake",
+               t.net("127.0.0.1", deaf.getsockname()[1], "tls", "close=300"), "end closed")
+        for s in [deaf, *socks]:
+            s.close()
+        for ms in range(0, 12, 3):
+            out = t.net("localhost", tls.port, "tls", "many=20", "times=5", f"close={ms}",
+                        anchors=root)
+            t.that(f"a hundred closed after {ms} ms",
+                   re.fullmatch(r"(\d+ times:\n(left \d+\n)?end closed\n?)+", out),
+                   out.replace("\n", " / "))
+
+        # Many: at once, and with few descriptors to lose
+        for what, s, steps in (("", tls, ("tls", "line")), (" begun late", plain, STARTTLS)):
+            out = t.net("127.0.0.1", s.port, "many=100", "times=3", *steps, ">hi", "line",
+                        ">LOGOUT", "end", anchors=root)
+            t.that(f"a hundred at once with TLS{what}",
+                   out.count("times:") == 1 and out.startswith("300 times:") and
+                   out.endswith("< OK hi\nsent 8\nend ok"), out.replace("\n", " / "))
+        nobody = socket.create_server(("127.0.0.1", 0))
+        port = nobody.getsockname()[1]
+        nobody.close()
+        for what, args, end in (
+                ("closed", ("localhost", tls.port, "tls", "times=100", "line"), "end closed"),
+                ("ended", ("localhost", tls.port, "tls", "times=100", "line", ">LOGOUT", "end"),
+                 "end ok"),
+                ("untrusted", ("localhost", server("wrong", tls=True).port, "tls", "times=100"),
+                 "end trust: "),
+                ("refused", ("localhost", port, "times=100"), "end connect: ")):
+            out = t.net(*args, anchors=root, files=40)
+            t.that(f"no descriptor is left of a hundred {what}",
+                   out.startswith("100 times:") and end in out, out.replace("\n", " / "))
+        if sys.platform == "linux" and shutil.which("ss"):
+            keepalive(t, plain)
+    finally:
+        for s in servers.values():
+            s.close()
+
+
+def keepalive(t, server):
+    """The system's own timer for a connection that is silent."""
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        run = pool.submit(t.net, "127.0.0.1", server.port, "line", "sleep=1500")
+        time.sleep(1)
+        out = subprocess.run(["ss", "-tnoH", "dport", "=", f":{server.port}"],
+                             capture_output=True, text=True).stdout
+        run.result()
+    found = re.search(r"timer:\(keepalive,(\d+)sec", out)
+    t.that("a probe after a minute of silence", bool(found) and 50 <= int(found[1]) <= 60,
+           out.strip())
 
 
 NET = [
@@ -562,10 +938,11 @@ NET = [
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--edgetest", required=True, help="prospero_edgetest")
+    ap.add_argument("--nettest", help="prospero_nettest")
     ap.add_argument("--net", action="store_true", help="real servers too")
     args = ap.parse_args()
 
-    t = T(os.path.abspath(args.edgetest))
+    t = T(os.path.abspath(args.edgetest), args.nettest and os.path.abspath(args.nettest))
     dir = tempfile.mkdtemp(prefix="prospero-sectrust-")
     try:
         local(t, dir)

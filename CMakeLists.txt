@@ -624,10 +624,24 @@ if(NOT CMAKE_CROSSCOMPILING OR PROSPERO_CROSS_TESTS)
     add_executable(prospero_edgetest src/main_edgetest.cpp)
     target_link_libraries(prospero_edgetest PRIVATE httpnet Threads::Threads)
     target_compile_options(prospero_edgetest PRIVATE -fno-exceptions)
+    # The harness itself with that edge in place of its own, for its
+    # connections (os_net), as "--selftest net|..." makes them
+    add_library(prospero_testedge OBJECT src/main_edgetest.cpp)
+    target_link_libraries(prospero_testedge PUBLIC httpnet)
+    target_compile_options(prospero_testedge PRIVATE -fno-exceptions)
+    target_compile_definitions(prospero_testedge PRIVATE EDGE_NET=1)
+    add_executable(prospero_nettest $<TARGET_OBJECTS:prospero>)
+    target_link_libraries(prospero_nettest PRIVATE prospero_testedge Threads::Threads
+      ariel prospero_core_flags wuffs swashm)
+    set_target_properties(prospero_nettest PROPERTIES LINKER_LANGUAGE CXX)
+    if(PROSPERO_GUI)
+      target_link_libraries(prospero_nettest PRIVATE imgui md4c)
+    endif()
     if(UV AND OPENSSL)
       add_test(NAME sectrust COMMAND ${UV} run
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/sectrust.py
-        --edgetest $<TARGET_FILE:prospero_edgetest>)
+        --edgetest $<TARGET_FILE:prospero_edgetest>
+        --nettest $<TARGET_FILE:prospero_nettest>)
     endif()
   endif()
   add_test(NAME selftest COMMAND prospero --selftest)
