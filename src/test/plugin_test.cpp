@@ -285,8 +285,8 @@ static void testplugunits(Test *t)
     }
 }
 
-// testtool loaded, or wasm, with the secret token, the hosts it may
-// reach, and a mailbox for its requests' records.
+// testtool loaded, or wasm, with the secret token, the hosts it
+// declares, and a mailbox for its requests' records.
 static Plugin *pttool(Os *os, Arena *a, Arena scratch, PlugNet *net, Str mode, Str token,
                       Str wasm = {})
 {
@@ -563,6 +563,20 @@ static void testplugrelay(Test *t)
             expect(t, concat(a, pre, "body"), body.tail, "hello");
             expect(t, concat(a, pre, "result"), got,
                    "200\n{\"x-echo\":\"Bearer [secret]\"}\ndone there");
+            // Another host than those it declares: refused here, unsent
+            Str far[] = {"https://example.org/x?{{token}}", "http://api.example.com/v1",
+                         "https://api.example.com:8443/v1"};
+            for (i32 i = 0; i < countof(far); i++) {
+                Str to = concat(a, concat(a, "{\"url\":\"", far[i]), "\"}");
+                expect(t, concat(a, concat(a, pre, "denied."), istr(a, i)),
+                       ptfetch(p, a, x, &pn, to, 2+i), "error -4");
+            }
+            expect(t, concat(a, pre, "unsent"), istr(a, rl.n), "1");
+            expect(t, concat(a, pre, "deniedwhy"),
+                   ptlogged(a, p, "http_open refused a request that goes to https://example.org, "
+                                  "which neither its manifest's hosts nor a url setting names, "
+                                  "as a delivered plugin's must"), "1");
+            expect(t, concat(a, pre, "hosts"), ptstatus(a, p, "/hosts"), "[\"api.example.com\"]");
         } else {
             expect(t, concat(a, pre, "unsent"), istr(a, rl.n), "0");
             expect(t, concat(a, pre, "result"), got, "error -4");
@@ -718,8 +732,8 @@ static void testplugtools(Test *t)
         plugfree(p);
     }
 
-    // HTTP: requests go where its hosts reach, the secret put in, and
-    // taken out of the response
+    // HTTP: requests go anywhere, the hosts it declares or not, the
+    // secret put in, and taken out of the response
     {
         Os     *os  = newos(a, 1<<20);
         PlugNet net = {};
@@ -741,12 +755,12 @@ static void testplugtools(Test *t)
         expect(t, "http.closed", istr(a, p->slots[1].http[0].id), "0");
         expect(t, "http.plain", ptfetch(p, a, x, &net,
                "{\"url\":\"http://localhost:8080/ping\"}", 2), "204\n{}\n");
-        expect(t, "http.denied", ptfetch(p, a, x, &net,
-               "{\"url\":\"https://example.org/\"}", 3), "error -4");
-        expect(t, "http.denied.logged", ptlogged(a, p, "http_open refused a request that goes "
-               "to https://example.org, which its [plugin] hosts doesn't grant"), "1");
+        vroute(os, "https://example.org/", 200, "", "elsewhere");
+        vroute(os, "http://api.example.com/", 200, "", "plain");
+        expect(t, "http.elsewhere", ptfetch(p, a, x, &net,
+               "{\"url\":\"https://example.org/\"}", 3), "200\n{}\nelsewhere");
         expect(t, "http.nossl", ptfetch(p, a, x, &net,
-               "{\"url\":\"http://api.example.com/\"}", 4), "error -4");
+               "{\"url\":\"http://api.example.com/\"}", 4), "200\n{}\nplain");
         expect(t, "http.unknown", ptfetch(p, a, x, &net,
                "{\"url\":\"https://api.example.com/\",\"header\":\"{{nope}}\"}", 5), "error -6");
         expect(t, "http.failed", ptfetch(p, a, x, &net,
@@ -755,8 +769,7 @@ static void testplugtools(Test *t)
                "https://api.example.com/none failed: not supported in tests"), "1");
         expect(t, "http.uses", ptstatus(a, p, "/uses"),
                "[\"files\",\"sleep\",\"http\",\"display\"]");
-        expect(t, "http.hosts", ptstatus(a, p, "/hosts"),
-               "[\"api.example.com\",\"http://localhost:8080\"]");
+        expect(t, "http.hosts", ptstatus(a, p, "/hosts"), "[]");  // any
         expect(t, "http.secrets", ptstatus(a, p, "/secrets"), "[\"token\"]");
         expect(t, "http.tools", ptstatus(a, p, "/tools"),
                "{\"names\":[\"tt_echo\",\"tt_fetch\",\"tt_wait\",\"tt_fail\",\"tt_trap\",\"tt_display\"],"

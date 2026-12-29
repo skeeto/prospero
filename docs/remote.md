@@ -310,7 +310,8 @@ and settings in all): each with its name, its module's `sha256` and
 takes records (`observe`), its non-secret settings as init's `config`,
 the names of its secret settings that are set (`secrets`), never their
 values, its `fuel`, `timeout`, `tool_timeout` (microseconds) and
-`hosts`, which of its skills `[skills]` turns off or makes the user's
+`hosts` (those its requests may reach: its `url` settings', then its
+manifest's), which of its skills `[skills]` turns off or makes the user's
 alone there (`skills_off`, `skills_hidden`), which holds here too, its
 `memory` if that is set (else it has the default of the engine that runs
 it), and `net`, 0 for a host with no network (a container without one:
@@ -337,8 +338,9 @@ module changed there: a new offer follows"), and nothing for a plugin
 it doesn't deliver. A delivered plugin's request goes as
 `plugin/NAME/http` (POST, no endpoint) to the client that delivered
 it, its body the request's JSON as `{"request": ...}`, a newline, and
-the request's body. The client's engine checks it against that
-plugin's grants as its own would be, puts in its secrets, makes it,
+the request's body. The client's engine checks it as its own would be, and that it goes to
+one of those `hosts`, which its own needn't, since any request may be
+the remote's own rather than the plugin's; puts in its secrets, makes it,
 and sends the response back as it comes, with the secrets taken out
 of the head, the body (holding back the last bytes a secret could
 begin with until more comes) and the end's text; a host with no

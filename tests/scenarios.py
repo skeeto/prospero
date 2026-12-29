@@ -32383,6 +32383,22 @@ def plugin_cancel(t):
     t.check([e["status"] for e in ends] == ["cancelled"], f"ends {ends}")
 
 
+@scenario(bound=10)
+def plugin_example_hosts(t):
+    """The shipped examples declare the hosts their requests go to, as they
+    must where they are delivered."""
+    want = {"github": ["api.github.com"], "ntfy": ["https://ntfy.sh"], "inbox": ["https://ntfy.sh"]}
+    for name in want:
+        plugin(t, name, name)
+    h = t.headless()
+    try:
+        h.call("hello", proto=0, client="scenarios")
+        got = {p["name"]: p.get("hosts") for p in h.call("config.get")["plugins"]}
+        t.check(got == want, f"hosts {got}")
+    finally:
+        h.close()
+
+
 @scenario(bound=20)
 def plugin_status(t):
     """The plugins command: each plugin with its state, problem, the tools
@@ -32392,8 +32408,7 @@ def plugin_status(t):
     plugin(t, "good", "nogrep", root="/nowhere", hint="no")
     plugin(t, "bad", "refused-unstable")
     plugin(t, "brave", "brave")
-    plugin(t, "tt", "testtool", token="tt-literal", mode="",
-           _hosts="plugin.test.example; *.example.org")
+    plugin(t, "tt", "testtool", token="tt-literal", mode="")
     h = t.headless()
     try:
         h.call("hello", proto=0, client="scenarios")
@@ -32430,7 +32445,7 @@ def plugin_status(t):
                                               "tt_trap", "tt_display"],
                                     "calls": 0, "failed": 0, "running": 0, "queued": 0,
                                     "workers": 0} and
-                tt.get("hosts") == ["plugin.test.example", "*.example.org"] and
+                tt.get("hosts") == [] and
                 tt.get("secrets") == ["token"] and "http" in tt.get("uses", []) and
                 "tt-literal" not in json.dumps(r), f"tt: {tt}")
         last = good.get("seq", 0)
@@ -34219,12 +34234,11 @@ TT_SECRET = "tt-secret-5e1f0a93"
 
 @scenario(bound=30)
 def plugin_tool_http(t):
-    """A plugin tool's requests: to a granted host, its secret filled in
-    where named and taken out of what comes back, head and body; to a host
-    not granted, refused unsent; a redirect given, not followed; a result
-    past 50 KiB cut, the whole kept in a file. The secret is in no
-    record."""
-    plugin(t, "x", "testtool", token="env:TT_TOKEN", _hosts="plugin.test.example")
+    """A plugin tool's requests: its secret filled in where named and taken
+    out of what comes back, head and body; to a host its manifest doesn't
+    name, sent too; a redirect given, not followed; a result past 50 KiB
+    cut, the whole kept in a file. The secret is in no record."""
+    plugin(t, "x", "testtool", token="env:TT_TOKEN")
     base = f"https://plugin.test.example/{t.nonce}"
     r = t.run(plugcalls(
         ("tt_fetch", {"url": f"{base}/echo", "method": "POST", "body": "hello",
@@ -34241,7 +34255,7 @@ def plugin_tool_http(t):
         t.check(status == "200" and json.loads(head or "{}").get("x-echo-token") ==
                 "Bearer [secret]" and body == "POST\nBearer [secret]\nhello",
                 f"echo {ends[0]['text']!r}")
-        t.check(ends[1]["text"] == "error -4", f"not granted {ends[1]}")
+        t.check(ends[1]["text"].startswith("404\n"), f"another host {ends[1]}")
         status, head, body = (ends[2]["text"].split("\n", 2) + ["", ""])[:3]
         t.check(status == "302" and json.loads(head or "{}").get("location") ==
                 f"{base}/target" and body == "moved", f"moved {ends[2]['text']!r}")
@@ -34252,8 +34266,10 @@ def plugin_tool_http(t):
                 whole.startswith("200\n") and len(whole) > 65536, f"big {big.get('spill')}")
     reqs = webreqs(t)
     paths = [w["path"] for w in reqs]
-    t.check(paths == [f"/web/plugin.test.example/{t.nonce}/{n}" for n in ("echo", "moved", "big")],
-            f"sent {paths}")
+    t.check(paths == [f"/web/plugin.test.example/{t.nonce}/echo",
+                      f"/web/other.example.org/{t.nonce}/echo",
+                      f"/web/plugin.test.example/{t.nonce}/moved",
+                      f"/web/plugin.test.example/{t.nonce}/big"], f"sent {paths}")
     if reqs:
         w = reqs[0]
         hs = lower(w["headers"])
@@ -35945,10 +35961,10 @@ def plugin_ntfy(t):
     its words."""
     out, a, b = outdir(t, "a.txt", "b.txt")
     topic, quiet, full = t.nonce, t.nonce + "q", t.nonce + "full"
-    plugin(t, "ntfy", "ntfy", topic=topic, token="env:NTFY_TEST_TOKEN", _hosts="ntfy.sh")
-    plugin(t, "quiet", "ntfy", topic=quiet, turns="no", _hosts="ntfy.sh")
-    plugin(t, "full", "ntfy", topic=full, _hosts="ntfy.sh")
-    plugin(t, "bad", "ntfy", topic="not a topic", _hosts="ntfy.sh")
+    plugin(t, "ntfy", "ntfy", topic=topic, token="env:NTFY_TEST_TOKEN")
+    plugin(t, "quiet", "ntfy", topic=quiet, turns="no")
+    plugin(t, "full", "ntfy", topic=full)
+    plugin(t, "bad", "ntfy", topic="not a topic")
     h = t.headless(env=webenv(t, NTFY_TEST_TOKEN=NTFY_TOKEN))
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
@@ -36036,10 +36052,10 @@ def plugin_inbox(t):
     note what it told, it fails, and tells nothing again."""
     topic, full = t.nonce, t.nonce + "full"
     # With little memory, for three such and all the sessions in 32 bits
-    plugin(t, "inbox", "inbox", topic=topic, token="env:NTFY_TEST_TOKEN", _hosts="ntfy.sh",
+    plugin(t, "inbox", "inbox", topic=topic, token="env:NTFY_TEST_TOKEN",
            _tool_timeout="2", _memory="4")
-    plugin(t, "full", "inbox", topic=full, _hosts="ntfy.sh", _memory="4")
-    plugin(t, "bad", "inbox", topic="not a topic", _hosts="ntfy.sh", _memory="4")
+    plugin(t, "full", "inbox", topic=full, _memory="4")
+    plugin(t, "bad", "inbox", topic="not a topic", _memory="4")
     t.host.mkdir(plugdata(t, "full"))
     t.host.write(plugdata(t, "full", "session"), "20200101-000000-abcd")
     env = webenv(t, NTFY_TEST_TOKEN=NTFY_TOKEN)
@@ -36174,7 +36190,7 @@ def plugin_inbox_two(t):
     and what is sent meanwhile comes once the session is closed. So it is
     in a run of one prompt, whose session has them once it's over."""
     topic = t.nonce
-    plugin(t, "inbox", "inbox", topic=topic, _hosts="ntfy.sh", _tool_timeout="2")
+    plugin(t, "inbox", "inbox", topic=topic, _tool_timeout="2")
     env = webenv(t)
     asked = f"What is published to https://ntfy.sh/{topic} comes to this session "
 
@@ -36227,8 +36243,7 @@ def plugin_github(t):
     its comments, the token sent and taken out of what comes back; a
     merged pull request; a renamed repository's redirect followed, its
     comments not asked for; a missing issue in GitHub's words; a bad
-    repo refused unsent. Without its token, requests go without; without
-    its host granted, it says how to grant it."""
+    repo refused unsent. Without its token, requests go without."""
     base = t.host.read(t.config)
     repo = f"octo/{t.nonce}"
     calls = plugcalls(("github_issue", {"repo": repo, "number": 7}),
@@ -36236,7 +36251,7 @@ def plugin_github(t):
                       ("github_issue", {"repo": repo, "number": 9, "comments": False}),
                       ("github_issue", {"repo": repo, "number": 404}),
                       ("github_issue", {"repo": "octo", "number": 1}))
-    plugin(t, "github", "github", token="env:GH_TEST_TOKEN", _hosts="api.github.com")
+    plugin(t, "github", "github", token="env:GH_TEST_TOKEN")
     r = t.run(calls, env=webenv(t, GH_TEST_TOKEN=GH_TOKEN))
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     ends = r.all("tool.end")
@@ -36285,7 +36300,7 @@ def plugin_github(t):
             GH_TOKEN not in events and GH_TOKEN not in log, "the token in no record")
 
     t.host.write(t.config, base)
-    plugin(t, "github", "github", _hosts="api.github.com")
+    plugin(t, "github", "github")
     before = len(webreqs(t))
     r = t.run(plugcalls(("github_issue", {"repo": repo, "number": 7, "comments": False})),
               env=webenv(t))
@@ -36295,16 +36310,6 @@ def plugin_github(t):
     reqs = webreqs(t)[before:]
     t.check(len(reqs) == 1 and "authorization" not in lower(reqs[0]["headers"]),
             f"no token sent {reqs}")
-
-    t.host.write(t.config, base)
-    plugin(t, "github", "github")
-    before = len(webreqs(t))
-    r = t.run(plugcalls(("github_issue", {"repo": repo, "number": 7})), env=webenv(t))
-    ends = r.all("tool.end")
-    t.check([(e["status"], e["text"]) for e in ends] ==
-            [("error", "this plugin may not reach api.github.com: add hosts = api.github.com "
-                       "to its [plugin] section")], f"no host {ends}")
-    t.check(len(webreqs(t)) == before, "nothing sent")
 
 
 def plugnotices(r, name):
@@ -41141,7 +41146,7 @@ def phone_quit(t):
     commands may run, and free once it is gone."""
     port = phoneconf(t)
     slow = 5 if via(t) else 1
-    plugin(t, "ntfy", "ntfy", topic=t.nonce + "slow", _hosts="ntfy.sh")
+    plugin(t, "ntfy", "ntfy", topic=t.nonce + "slow")
     h = t.headless(env=webenv(t))
     try:
         sid = sharesess(t, h)

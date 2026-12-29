@@ -450,7 +450,7 @@ static void relayparseplugs(RelayPeer *p, Arena *a, Json *list)
                 g.secrets = push(a, g.secrets, clone(a, key));
             }
         }
-        for (Json *h = jsonget(x, "hosts")->child; h && g.hosts.len<64; h = h->next) {
+        for (Json *h = jsonget(x, "hosts")->child; h && g.hosts.len<CFG_PLUGHOSTS; h = h->next) {
             Str host = trim(jsonstr(h));
             if (host.len && host.len<=256 && relayvalue(host) && !cut(host, ';').ok) {
                 g.hosts = push(a, g.hosts, clone(a, host));
@@ -2055,7 +2055,7 @@ static void relayplugmod(Engine *e, Arena scratch, RelayServe *v)
 }
 
 // A delivered plugin's request (plugin/NAME/http), as its thin engine
-// sent it (plugrelaybody): checked again with the plugin's grants here,
+// sent it (plugrelaybody): checked again with the plugin's hosts here,
 // its secrets filled, and made from here, its response going back as it
 // comes, with them taken out (relayrecord).
 static void relayplughttp(Engine *e, Arena scratch, RelayServe *v)
@@ -2076,7 +2076,7 @@ static void relayplughttp(Engine *e, Arena scratch, RelayServe *v)
     if (!c.ok || !req.len) {
         relayfinish(v, "connect", "not a plugin's request");
         return;
-    } else if ((q = plugreqcheck(&scratch, x, &conf, req, c.tail)).err) {
+    } else if ((q = plugreqcheck(&scratch, x, &conf, req, c.tail, 1)).err) {
         relayfinish(v, "connect", concat(&scratch, "refused there: it ", q.why));
         return;
     }

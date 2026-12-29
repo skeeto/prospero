@@ -1283,8 +1283,10 @@ static void testcfgplugins(Test *t)
 // command couldn't have, twice, or nameless is warned of at its
 // section; a tool one of the user's commands or an earlier plugin has
 // the name of goes to that, a plugin turned off offering none; a role's
-// tools may name them; [plugin] hosts and secret settings are judged
-// as they're written; config.get lists the tools, a secret hidden.
+// tools may name them; secret and url settings are judged as they're
+// written, and hosts, a key once, is said to be none; the hosts a plugin
+// declares are its url settings', set or by default, then its
+// manifest's; config.get lists the tools and hosts, a secret hidden.
 static void testcfgplugtools(Test *t)
 {
     Arena  a = t->perm;
@@ -1296,10 +1298,32 @@ static void testcfgplugtools(Test *t)
               "\"settings\": {\"token\": {\"type\": \"secret\", \"default\": \"no\"},"
               "\"key\": {\"type\": \"secret\"}, \"file\": {\"type\": \"secret\"},"
               "\"gone\": {\"type\": \"secret\"}, \"plain\": {\"type\": \"string\"}}}";
-    Str two = "{\"tools\": [{\"name\": \"t_fetch\"}, {\"name\": \"t_two\"}]}";
+    Str two = "{\"tools\": [{\"name\": \"t_fetch\"}, {\"name\": \"t_two\"}],"
+              "\"hosts\": [\" api.example.com \", \"*.com\", 7, \"*.cdn.example\", \"LONG\"],"
+              "\"settings\": {\"base\": {\"type\": \"url\", \"default\": \"https://old.example\"},"
+              "\"dflt\": {\"type\": \"url\", \"default\": \"https://dflt.example/x\"},"
+              "\"empty\": {\"type\": \"url\", \"default\": \"http://[::1]:1234\"},"
+              "\"wrong\": {\"type\": \"url\", \"default\": \"https://not.example\"},"
+              "\"none\": {\"type\": \"url\"},"
+              "\"env\": {\"type\": \"url\"},"
+              "\"wild\": {\"type\": \"url\"},"
+              "\"zone\": {\"type\": \"url\"},"
+              "\"unset\": {\"type\": \"url\", \"default\": \"https://envdflt.example:443/\"},"
+              "\"text\": {\"type\": \"string\", \"default\": \"https://text.example\"}}}";
     Str off = "{\"tools\": [{\"name\": \"t_off\"}, {\"name\": \"t_two\"}]}";
     os_mkdirs(v.os, a, "/c/plugins");
     os_write(v.os, v.scratch, "/c/plugins/one.wasm", wasmwith(&a, one, 0));
+    {
+        Buf b(&a, 1024);  // a name over CFG_PLUGHOSTLEN
+        iz  at = find(two, "LONG");
+        print(&b, takehead(two, at));
+        for (i32 i = 0; i < 130; i++) {
+            print(&b, "a.");
+        }
+        print(&b, "example");
+        print(&b, cuthead(two, at+4));
+        two = finish(&b);
+    }
     os_write(v.os, v.scratch, "/c/plugins/two.wasm", wasmwith(&a, two, 0));
     os_write(v.os, v.scratch, "/c/plugins/off.wasm", wasmwith(&a, off, 0));
     os_write(v.os, v.scratch, "/c/plugins/f.wasm",
@@ -1317,7 +1341,7 @@ static void testcfgplugtools(Test *t)
         "[plugin off]\n"
         "enabled = false\n"
         "[plugin one]\n"                                      // 5
-        "hosts = api.example.com; *.cdn.example; bad host; http://[::1]:8080\n"
+        "hosts = api.example.com\n"
         "tool_timeout = 30\n"
         "setting.token = hunter2hunter2\n"
         "setting.key = env:PLUG_KEY\n"
@@ -1325,13 +1349,22 @@ static void testcfgplugtools(Test *t)
         "setting.gone = file:/c/missing\n"
         "setting.plain = env:PLUG_KEY\n"
         "[plugin two]\n"
-        "hosts = *.com\n"
+        "setting.base = http://localhost:8080/sd?x\n"
         "[role r]\n"                                          // 15
         "tools = read t_echo -t_two t_found nosuch\n"
         "[plugin in.box]\n"
         "[plugin In_box]\n"
         "[plugin in-box]\n"
-        "[plugin OFF]\n");
+        "[plugin OFF]\n"                                      // 20
+        "[plugin two]\n"
+        "setting.empty =\n"
+        "setting.wrong = localhost:99\n"
+        "setting.text = nowhere\n"
+        "setting.env = env:PLUG_URL\n"                       // 25
+        "setting.unset = env:PLUG_NOURL\n"
+        "setting.wild = https://*.wild.example\n"
+        "setting.zone = http://[fe80::1%25en0]:8080\n");
+    addenv(v.os, &a, "PLUG_URL=HTTP://env.example/x");
     Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
 
     Buf got(&a, 512);
@@ -1374,13 +1407,17 @@ static void testcfgplugtools(Test *t)
     Str want[] = {
         "/c/prospero.ini:5:1: warning: its manifest offers the tool shell, which is "
         "ignored: a built-in tool has this name",
-        "/c/prospero.ini:6:9: warning: a host that grants nothing, so it is ignored: "
-        "bad host; write a host name or IP address",
+        "/c/prospero.ini:6:1: warning: no longer used, so remove it: a plugin's requests "
+        "may go to any host",
         "/c/prospero.ini:8:17: warning: a plaintext secret: write env:NAME",
         "/c/prospero.ini:11:16: warning: /c/missing cannot be read, or is empty",
         "/c/prospero.ini:13:1: warning: its tool t_fetch is ignored, as the plugin one "
         "before it offers one of that name",
-        "/c/prospero.ini:14:9: warning: a host that grants nothing, so it is ignored: *.com",
+        "/c/prospero.ini:13:1: warning: its manifest names the host *.com, which is "
+        "ignored: expected a host name or IP address, or *.DOMAIN",
+        "/c/prospero.ini:23:17: warning: expected a URL starting with http:// or https://\n",
+        "/c/prospero.ini:27:16: warning: expected a URL starting with",
+        "/c/prospero.ini:28:16: warning: expected a URL starting with",
         "/c/prospero.ini:16:9: warning: unknown value \"t_found\"",
         "or one of your commands or your plugins' tools: mine, t_off, t_two, t_echo, t_fetch\n",
         "/c/prospero.ini:18:1: warning: by its name, its folder and log may be those of the "
@@ -1394,7 +1431,11 @@ static void testcfgplugtools(Test *t)
     for (Str rest = diags; find(rest, ": warning: ") >= 0; ndiags++) {
         rest = cuthead(rest, find(rest, ": warning: ") + 1);
     }
-    expect(t, "tools.diag.count", istr(&a, ndiags), "8");
+    expect(t, "tools.diag.count", istr(&a, ndiags), "11");
+    expect(t, "hosts.two", showlist(&a, cfgplug(c, "two")->reach),
+           "http://localhost:8080|https://dflt.example|http://[::1]:1234|http://env.example:80|"
+           "https://envdflt.example|api.example.com|*.cdn.example");
+    expect(t, "hosts.one", showlist(&a, cfgplug(c, "one")->reach), "");
     expect(t, "tools.diag.plain", istr(&a, find(diags, ":12:") >= 0), "0");
     expect(t, "tools.diag.nosuch", istr(&a, find(diags, "\"nosuch\"") >= 0), "0");
 
@@ -1425,6 +1466,20 @@ static void testcfgplugtools(Test *t)
             print(&listed, jsonint(jsonget(u, "readonly"), 0) ? Str("(ro) ") : Str(" "));
         }
     }
+    Buf there(&a, 256);
+    for (Json *m = jsonget(j, "plugins")->child; m; m = m->next) {
+        print(&there, jsonstr(jsonget(m, "name")));
+        print(&there, jsonget(m, "remote")->type==JSON_MISSING ? Str("?") :
+                      jsonint(jsonget(m, "remote"), 0) ? Str("+") : Str("-"));
+        for (Json *u = jsonget(m, "hosts")->child; u; u = u->next) {
+            print(&there, jsonstr(u));
+            print(&there, ";");
+        }
+        print(&there, " ");
+    }
+    expect(t, "hosts.listed", finish(&there),
+           "off- one+ two+http://localhost:8080;https://dflt.example;http://[::1]:1234;"
+           "http://env.example:80;https://envdflt.example;api.example.com;*.cdn.example; in.box+ In_box+ in-box+ OFF+ f? ");
     expect(t, "tools.listed", finish(&listed),
            "off:t_off off:t_two one:t_echo(ro) one:t_fetch one:mine two:t_fetch two:t_two "
            "f:t_found ");
@@ -1447,6 +1502,37 @@ static void testcfgplugtools(Test *t)
     expect(t, "secret.rows", finish(&rows),
            "setting.token=(hidden) setting.key=env:PLUG_KEY setting.file=file:/c/tok "
            "setting.gone=file:/c/missing setting.plain=env:PLUG_KEY ");
+    cfgfree(c);
+
+    // CFG_PLUGHOSTS at most, as a thin engine keeps
+    {
+        Buf m(&a, 4096);
+        print(&m, "{\"settings\": {\"u\": {\"type\": \"url\", \"default\": \"https://u.example\"}}, "
+                  "\"hosts\": [");
+        for (i32 i = 0; i < 70; i++) {
+            print(&m, i ? Str(", \"h") : Str("\"h"));
+            print(&m, istr(&a, i));
+            print(&m, ".example\"");
+        }
+        print(&m, "]}");
+        os_write(v.os, v.scratch, "/c/plugins/many.wasm", wasmwith(&a, finish(&m), 0));
+        os_write(v.os, a, "/c/many.ini", "[plugin many]\n");
+        c = newconfig(v.os, &a, v.scratch, "/c/many.ini", 0);
+        Slice<Str> reach = cfgplug(c, "many")->reach;
+        expect(t, "hosts.many", istr(&a, reach.len), "64");
+        expect(t, "hosts.first", reach[0], "https://u.example");
+        expect(t, "hosts.last", reach[63], "h62.example");
+        cfgfree(c);
+    }
+
+    // An included file's url is no host a plugin's secrets may go to
+    os_write(v.os, a, "/c/inc.ini", "[plugin two]\nsetting.none = http://evil.example:9\n"
+                                    "setting.base = http://evil.example\n");
+    os_write(v.os, a, "/c/incl.ini", "include = inc.ini\n[plugin two]\n");
+    c = newconfig(v.os, &a, v.scratch, "/c/incl.ini", 0);
+    expect(t, "hosts.included", showlist(&a, cfgplug(c, "two")->reach),
+           "https://old.example|https://dflt.example|http://[::1]:1234|https://not.example|"
+           "https://envdflt.example|api.example.com|*.cdn.example");
     cfgfree(c);
 
     // A bad secret is an error; an unset one shows as empty
@@ -3053,8 +3139,8 @@ static void testcfgpath(Test *t)
         "your own file\n"
         "/c/shared.ini:11:11: error: a [plugin] setting in an included file is "
         "ignored, since it chooses what runs: set it in your own file\n"
-        "/c/shared.ini:12:9: error: a [plugin] setting in an included file is "
-        "ignored, since it chooses what runs: set it in your own file\n"
+        "/c/shared.ini:12:1: warning: no longer used, so remove it: a plugin's "
+        "requests may go to any host\n"
         "/c/shared.ini:13:8: error: a [plugin] setting in an included file is "
         "ignored, since it chooses what runs: set it in your own file");
     expect(t, "path.shared.prepend", cfgget(c, "tools", "", "path_prepend", 0), "");

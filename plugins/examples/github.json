@@ -2,6 +2,7 @@
   "name": "github",
   "version": "0.1",
   "description": "Reads GitHub issues and pull requests, with their comments.",
+  "hosts": ["api.github.com"],
   "settings": {
     "token": {
       "type": "secret",

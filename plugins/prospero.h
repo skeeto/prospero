@@ -4,7 +4,7 @@
 // call policies, observers, search kinds, tools, skills, and work of a
 // plugin's own. It loads a [plugin NAME] of the user's own prospero.ini
 // (path, setting.KEY, enabled, fuel, timeout, tool_timeout, memory,
-// read, write, hosts: see its docs/configuration.md, "Plugins") and
+// read, write: see its docs/configuration.md, "Plugins") and
 // calls _initialize, prospero_init, prospero_on_tool_call,
 // prospero_on_record, prospero_tool, prospero_skill, prospero_service,
 // prospero_search_encode, prospero_search_decode and prospero_fini, with
@@ -153,9 +153,10 @@
 // prospero.ini: read = DIRS to read there, write = DIRS to read and
 // write (DIRS separated by ;). Anywhere else they return
 // PROSPERO_EDENIED, as they do for a link that leads out of those: what
-// counts is where a path really is. HTTP's (http_*) reach the hosts the
-// user grants it, hosts = HOSTS (see those imports), with the plugin's
-// own authority, its secret settings put in where a request names them.
+// counts is where a path really is. HTTP's (http_*) reach any host, with
+// the plugin's own authority, its secret settings put in where a request
+// names them, so they're for the servers the plugin is for, not for URLs
+// that may come from the model.
 // The agent's (agent_*) need no grant: they act for the agent, on paths
 // and URLs that may come from the model, so they follow the rules of
 // the agent's own tools, asking the user where those would, and may
@@ -167,8 +168,9 @@
 // computer's prospero.ini has them, the module copied there. There the
 // plugin has its own directory on that machine, and no other: read and
 // write grant nothing there. Its requests go through the computer,
-// which checks them against hosts, puts in its secrets and takes them
-// out of what comes back, as for its own; where that engine has no
+// which puts in its secrets and takes them out of what comes back, as for
+// its own, but only to the hosts that the plugin declares (see Manifest),
+// as they may be that machine's own rather than the plugin's; where that engine has no
 // network, as in a container without one, they return PROSPERO_EDENIED.
 // init's os is that machine's, and its data that directory. The agent's
 // imports act for that engine's sessions, on that machine.
@@ -197,6 +199,7 @@
 //       "description": "One line for the plugin list.",
 //       "records": ["tool.end"],      (prospero_on_record's records)
 //       "tool_calls": ["shell"],      (prospero_on_tool_call's tools)
+//       "hosts": ["api.example.com"], (its requests', if delivered)
 //       "settings": {"root": {"description": "...", "type": "string",
 //                             "default": "..."}},
 //       "tools": [{"name": "...", "description": "...",
@@ -211,7 +214,7 @@
 //
 // "settings" declares the setting.KEY a plugin reads, by KEY: Settings
 // shows a row for each, its "description" as the row's tooltip, of its
-// "type" (string, bool, int, number, paths, secret, or enum with
+// "type" (string, bool, int, number, paths, secret, url, or enum with
 // "choices", a list of strings), its "default" in the empty field.
 // init's config has the default of each the user left unset or empty,
 // so the plugin and Settings agree. A setting.KEY it doesn't declare is
@@ -219,6 +222,18 @@
 // file:PATH or the value itself, and never comes to the plugin: init's
 // config leaves it out, init's secrets lists those set, and a request
 // names one as {{KEY}} (see prospero_http_open).
+//
+// A url is an http:// or https:// URL, the address of a server the plugin
+// connects to, and "hosts" lists those it connects to always, as
+// api.github.com: a host name or IP address (an IP address only as
+// written), *.DOMAIN for that domain's subdomains, with :PORT for a port
+// other than https's, and http:// before one for plain http too. On the
+// user's own computer neither limits where requests go. On another
+// machine, which a plugin may be delivered to, its requests reach only
+// the hosts, by scheme and port, of its url settings, as set or by
+// default, and those in "hosts", 64 in all: so declare them, or there
+// each is PROSPERO_EDENIED. Older versions take a url for a string, and need the
+// host in the [plugin] section's hosts, a key no longer used.
 //
 // "tools" offers the agent tools, 64 at most, each call run by
 // prospero_tool. A name is a word of letters, digits, _ and - (not
@@ -230,7 +245,7 @@
 // an object (with no properties when left out), and "readonly": true
 // says it only reads, so plan mode may run it. A session is offered the
 // tools of the user's plugins that aren't turned off, as its role
-// allows, and their calls run without asking: the plugin's grants are
+// allows, and their calls run without asking: turning the plugin on is
 // their permission, while what a call does for the agent (agent_*) is
 // asked about as the agent's own tools would be. Plugins judge them as
 // they judge any call.
@@ -549,13 +564,12 @@ int prospero_fs_remove(char *path, int pathlen);
 // Imports: HTTP, with the plugin's authority
 //
 // In the calls that may wait (see Waiting); in the others they return
-// PROSPERO_EBADCALL. A request goes only to a host the user grants the
-// plugin in its section of prospero.ini, hosts = HOSTS, separated by ;:
-// a host name or IP address (an IP address only as written), *.DOMAIN
-// for that domain's subdomains, with :PORT for a port other than the
-// scheme's default, and http:// before one to allow plain http too, as
-// https alone is otherwise. A request to another is PROSPERO_EDENIED,
-// unsent. Redirects are not followed: the plugin gets the 3xx response
+// PROSPERO_EBADCALL. A request may go to any host, and carry the plugin's
+// secrets there, so send one only where the plugin itself decides: for a
+// URL that may come from the model, prospero_agent_http_open asks the
+// user where the agent's web_fetch would. A delivered plugin's go only to
+// the hosts it declares (see Manifest), and to another each is
+// PROSPERO_EDENIED, unsent. Redirects are not followed: the plugin gets the 3xx response
 // and its location header, to follow if it will.
 
 // Send a request and wait for the head of its response. req is JSON:

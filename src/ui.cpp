@@ -18927,25 +18927,27 @@ static b32 plugusesnet(PlugRow *r)
     return 0;
 }
 
-// The hosts a plugin's requests may reach, as its page says, or that
-// it has none though it makes requests: null otherwise.
+// The hosts a plugin's requests may reach from the other machines it goes
+// to, as its page says, or that there are none: null for one that makes no
+// requests, or stays here. From here they go anywhere.
 static Str plughostsline(Gui *g, Arena *a, Str name)
 {
     PlugRow *r = 0;
     for (iz i = 0; g->plugs.h==g->main && i<g->plugs.rows.len; i++) {
         r = g->plugs.rows[i].name==name ? &g->plugs.rows[i] : r;
     }
-    Buf b(a, 256);
-    for (Str rest = cfgrowval(g, "plugin", name, "hosts"); rest.len;) {
-        Cut h = cut(rest, ';');
-        rest  = h.tail;
-        if (trim(h.head).len) {
-            print(&b, b.len ? Str(", ") : Str("It may reach "));
-            print(&b, trim(h.head));
-        }
+    Json *m = cfgplugof(g, name);
+    if (!plugusesnet(r) || !jsonint(jsonget(m, "remote"), 0)) {
+        return {};
     }
-    if (!b.len && plugusesnet(r)) {
-        print(&b, "It makes requests, but may reach no host: set hosts below");
+    Buf b(a, 256);
+    for (Json *h = jsonget(m, "hosts")->child; h; h = h->next) {
+        print(&b, b.len ? Str(", ") : Str("Run by a remote or a container, it may reach only "));
+        print(&b, jsonstr(h));
+    }
+    if (!b.len) {
+        print(&b, "Run by a remote or a container, it may reach no host, as neither its "
+                  "manifest nor a setting that is a URL names one");
     }
     return finish(&b);
 }

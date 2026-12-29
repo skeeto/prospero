@@ -928,7 +928,7 @@ static void testwebcodec(Test *t)
     expect(t, "weberrmsg.empty", webshow(weberrmsg(&a, x, "")), "(null)");
 }
 
-// A grant of [plugin] hosts as webgrant reads it: host|port|sub|http,
+// A host of a manifest's hosts as webgrant reads it: host|port|sub|http,
 // or "bad".
 static Str webshowgrant(Arena *a, Str word)
 {
@@ -947,16 +947,15 @@ static Str webshowgrant(Arena *a, Str word)
     return finish(&b);
 }
 
-// http_open's request checked against these grants, with the secret
-// token: method|url|body|uses|timeout, or the error with its denial.
+// http_open's request checked, with the secret token:
+// method|url|body|uses|timeout, or the error.
 static Str webshowhttp(Arena *a, Str reply, Str body = {})
 {
-    Str        grant[] = {"api.example.com", "*.cdn.example.net", "http://localhost:8080"};
-    Str        key[]   = {"token"};
+    Str        key[] = {"token"};
     Arena      x = carve(a, 1<<20);
-    WebPlugReq r = webplugreq(a, x, reply, body, {key, 1, 1}, {}, {grant, 3, 3}, 1);
+    WebPlugReq r = webplugreq(a, x, reply, body, {key, 1, 1}, {}, 1);
     if (r.err.data) {
-        return concat(a, r.denied ? Str("denied: ") : Str("error: "), r.err);
+        return concat(a, "error: ", r.err);
     }
     Buf b(a, 256);
     print(&b, r.method);
@@ -1042,8 +1041,11 @@ static void testwebgrant(Test *t)
         "{\"method\":\"TRACE\",\"url\":\"https://api.example.com/\"}"),
         "error: has a method other than GET, POST, HEAD, PUT, PATCH or DELETE");
     expect(t, "webplugreq.host", webshowhttp(&a,
-        "{\"url\":\"https://example.org/a?b\"}"),
-        "denied: goes to https://example.org, which its [plugin] hosts doesn't grant");
+        "{\"url\":\"http://example.org:81/a?b\"}"),
+        "GET|http://example.org:81/a?b|(none)|0|0");
+    expect(t, "webplugreq.url", webshowhttp(&a,
+        "{\"url\":\"https://user@example.org/\"}"),
+        "error: has an invalid URL");
     expect(t, "webplugreq.timeout", webshowhttp(&a,
         "{\"url\":\"https://api.example.com/\",\"timeout\":0}"),
         "error: has a timeout that isn't a count of milliseconds above 0");

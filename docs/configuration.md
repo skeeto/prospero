@@ -1245,8 +1245,8 @@ does some of these. Prospero runs it in its engine on
 Swashm, an interpreter that limits what it may use, so a plugin reaches
 nothing outside itself but what Prospero gives it: the call, the
 sessions' records, its settings, the time, random bytes, a log, files
-in its own folder and the folders you grant it, the hosts you grant
-it, for a call about a session, what that session's agent may do,
+in its own folder and the folders you grant it, requests to the web,
+for a call about a session, what that session's agent may do,
 asked about as the agent's own tools are, for a record, notices for an
 agent and its background jobs' output, for both of these, a compaction
 of the session's context before its next request, by Prospero's
@@ -1420,7 +1420,7 @@ tools offered, and their calls fail saying why. A session has the tools
 of its plugins as they were when it began; a new one, or a compaction,
 has them as they are now.
 
-A call of a plugin's tool runs without asking: the plugin's grants are
+A call of a plugin's tool runs without asking: turning the plugin on is
 its permission, and the plugins that judge calls judge it as any
 other. Plan mode runs only a tool whose manifest says it only reads.
 Each call runs in an instance of its own, up to four at once (one in
@@ -1464,22 +1464,21 @@ judging a call may read, list and fetch as the agent would, to see
 what the call would change, but it is never asked about: what would
 be is refused, and it can't write.
 
-`hosts` grants a plugin's own requests the hosts they may reach,
-separated by `;`: a host name or IP address, `*.example.com` for that
-domain's subdomains, `:PORT` after one for a port other than https's,
-and `http://` before one to allow plain http too. Nothing else is
-reachable, and a redirect is the plugin's to follow, to a host granted
-it.
+A plugin's own requests go wherever it sends them: installing one is
+trusting it with that. For an address that comes from the agent it has
+a way that follows the agent's rules, as above. A plugin that connects
+to a server of yours takes its address as a setting, and that's all
+there is to set. (Versions up to 0.27 needed its host in `hosts` too, a
+key no longer used.) A redirect is the plugin's to follow.
 
     [plugin github]
-    hosts         = api.github.com
     setting.token = env:GITHUB_TOKEN
 
 A setting the manifest declares a secret, such as an API key or a
 token, is set as `env:NAME`, `file:PATH` or the value itself, as
 `[web] key` is, and the plugin never sees it: its requests name it, as
-`{{token}}`, and Prospero puts it in on their way to a granted host and
-takes it out of what comes back. Settings shows a value written in the
+`{{token}}`, and Prospero puts it in on their way out and takes it out
+of what comes back. Settings shows a value written in the
 file as hidden, and the commands the agent runs don't get the
 variable an `env:` one names.
 
@@ -1508,7 +1507,7 @@ built with its debug info (`plugins/README.md`, "Source lines"). A
 plugin's Settings page says whether it is loaded, the search kinds its
 manifest offers, the one in use marked, the tools it offers, the skills
 it offers with the tools each brings, whether it works by itself, and
-the hosts it may reach.
+the hosts it may reach from a remote or a container.
 
 Debug, in the Plugins pane, loads a plugin built with its debug info for
 debugging, and shows the Debug pane (View → Debug): its calls stop at
@@ -1544,9 +1543,12 @@ tools are offered there. Until the module is there, the calls it
 judges wait for it, and are asked about if it doesn't come within its
 `timeout`. A delivered plugin is granted no folders there but its own,
 `plugins/data/NAME@COMPUTER` in that state directory; its requests go
-through this computer, which checks them against its `hosts`, puts its
-secrets in, and takes them out of what comes back, so they never leave
-this machine. In a container with no network, its requests are
+through this computer, which puts its secrets in, and takes them out of
+what comes back, so the other machine never has them. As it can't tell
+the plugin's requests from others that machine might make in its name,
+it lets them reach only the hosts the plugin declares: those of its
+settings that are URLs, and those its manifest names. The plugin's page
+in Settings lists them. In a container with no network, its requests are
 refused. A section of the thin engine's own file wins over a plugin of
 its name delivered to it, and when two computers deliver one, the
 first to offer it of those connected does. One that works by itself does

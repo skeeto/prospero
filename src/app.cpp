@@ -1183,7 +1183,7 @@ struct PlugRow {
     i64        running;   //   running now, waiting for a worker, workers
     i64        queued;
     i64        workers;
-    Slice<Str> hosts;     // the hosts its requests may reach
+    Slice<Str> hosts;     // the hosts its requests may reach, if delivered
     i64        seq;       // its log's latest line
     Slice<Str> lines;     // "HH:MM:SS level text"
 };
@@ -27189,7 +27189,8 @@ static DriveOp pluginsops[] = {
                                       "tt_wait (reads only), tt_fail (reads only), "
                                       "tt_trap (reads only), tt_display (reads only)"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|Roles whose tools leave them out: explore. Add"},
-    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|It may reach example.com"},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|Run by a remote or a container, it may reach "
+                                      "only https://example.com, plugin.test.example"},
     {OP_SHOT, 0, 0, 0, 300, "plugins-tools"},
     // The one with a service's page says that it works by itself
     {OP_SHOWPAGE, 0, 0, 0, 300, "plugin serve"},

@@ -34,13 +34,11 @@
 // news of each turn's end would start another turn. Settings:
 //
 //     [plugin inbox]
-//     hosts         = ntfy.sh
 //     setting.topic = prospero-SOMETHING-HARD-TO-GUESS
 //
 // or, for a server of your own that needs an access token:
 //
 //     [plugin inbox]
-//     hosts          = ntfy.example.com
 //     setting.server = https://ntfy.example.com
 //     setting.topic  = prospero-inbox
 //     setting.token  = env:NTFY_TOKEN
@@ -307,8 +305,7 @@ static i32 subscribe(Arena scratch)
                               S("}"));
     i32 h = prospero_http_open(q.data, (i32)q.len, 0, 0);
     if (h == PROSPERO_EDENIED) {
-        return reply(S("the request was refused: grant the server's host in hosts, in this "
-                       "plugin's [plugin] section, unless the log gives another reason"), h);
+        return reply(S("the request was refused (the line above says why)"), h);
     } else if (h < 0) {
         return h;  // the log says why
     }

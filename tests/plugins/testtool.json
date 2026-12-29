@@ -2,7 +2,12 @@
   "name": "testtool",
   "version": "1",
   "description": "A plugin for Prospero's tests, which offers tools.",
+  "hosts": ["plugin.test.example"],
   "settings": {
+    "server": {
+      "type": "url",
+      "description": "A server whose host its requests may reach from another machine too."
+    },
     "token": {
       "type": "secret",
       "description": "A secret its requests may name as {{token}}."

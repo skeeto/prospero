@@ -503,14 +503,13 @@ up, turn it on, and name its search kind with the key:
     key    = env:BRAVE_API_KEY
 
 `github` offers the agent a tool, `github_issue`, that reads
-an issue or pull request with its comments through GitHub's API. Its
-requests go only to the hosts granted to it, and a token, which is
-optional, goes in as `{{token}}` where its requests name it, so the
-plugin never sees it either. Set it up, grant the host, and turn it
-on:
+an issue or pull request with its comments through GitHub's API. A
+token, which is optional, goes in as `{{token}}` where its requests
+name it, so the plugin never sees it either. Its manifest names the
+host it connects to, which its requests need where it runs on another
+machine (`hosts` in `prospero.h`). Set it up, and turn it on:
 
     [plugin github]
-    hosts         = api.github.com
     setting.token = env:GITHUB_TOKEN
 
 Without a token it reads public repositories, under GitHub's lower
@@ -538,11 +537,10 @@ leaves only the asks. On ntfy.sh, anyone who knows the topic may read
 it, so pick one that's hard to guess:
 
     [plugin ntfy]
-    hosts         = ntfy.sh
     setting.topic = prospero-SOMETHING-HARD-TO-GUESS
 
-Or use a server of your own, granting its host instead, with an access
-token if it needs one (`setting.server = https://ntfy.example.com`,
+Or use a server of your own, with an access token if it needs one
+(`setting.server = https://ntfy.example.com`,
 `setting.token = env:NTFY_TOKEN`).
 
 It can't tell whether you're watching the window, so it notifies of
@@ -605,7 +603,6 @@ messages at a time, the last whose agent asked, until that calls the
 tool with `stop`:
 
     [plugin inbox]
-    hosts         = ntfy.sh
     setting.topic = prospero-SOMETHING-HARD-TO-GUESS
 
 `setting.server` and `setting.token` name a server of your own, as for

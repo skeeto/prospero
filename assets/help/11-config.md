@@ -253,7 +253,7 @@ file on Settings puts it there. The settings its manifest declares are
 rows of its page, each described in its tooltip, with its default.
 
 A plugin's tools are offered to sessions as your commands are, as
-their roles allow, and run without asking: what you grant the plugin is
+their roles allow, and run without asking: turning the plugin on is
 their permission. `offer = roles` in its section keeps them to roles
 that name them, as `tools = +NAME`: a session with no role doesn't have
 them, nor does a subagent unless its own role names them. The plugin's
@@ -268,15 +268,16 @@ A tool may come with one of the plugin's skills
 ([Skills](help:instructions#skills)): the agent doesn't have it until it
 loads that skill, or you do with `/NAME`, unless its role names the
 tool. The plugin's page lists its skills, and the tools each brings.
-Plan mode runs only those its manifest says only read. `tool_timeout` is how many seconds a call of one may take (120),
-and `hosts` names the hosts the plugin's requests may reach, separated
-by `;` (`*.DOMAIN` for subdomains, `http://` before one to allow plain
-http too). A setting its manifest declares a secret, such as a token,
-is set as `env:NAME`, `file:PATH` or the value, and the plugin never
-sees it: Prospero puts it in the requests that name it.
+Plan mode runs only those its manifest says only read. `tool_timeout` is how many seconds a call of one may take (120).
+A plugin's own requests may go to any host, but those of one that this
+computer delivers to a remote or a container
+([Hosts](help:hosts#a-remote-with-no-models-of-its-own)) only to the
+hosts of its settings that are URLs and those its manifest names. A
+setting its manifest declares a secret, such as a token, is set as
+`env:NAME`, `file:PATH` or the value, and the plugin never sees it:
+Prospero puts it in the requests that name it.
 
     [plugin github]
-    hosts         = api.github.com
     setting.token = env:GITHUB_TOKEN
 
 A plugin that fails, or takes longer than `timeout` seconds, asks about

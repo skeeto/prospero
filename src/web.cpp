@@ -1912,8 +1912,8 @@ static void webmerge(Arena *perm, WebHits *acc, WebHits more, i32 max)
 // with the secrets it names as {{NAME}} put in (webfill), and its decode
 // reads the response into hits (webcodechits). Secrets never reach the
 // plugin, nor any text shown or logged (webredact). A plugin's own
-// requests (http_open) are checked alike (webplugreq), against the hosts
-// granted to it (webgranted) instead of an origin.
+// requests (http_open) are checked alike (webplugreq), but go anywhere,
+// unless it was delivered to another machine (webgranted, plugreqcheck).
 
 enum : i32 {
     WEB_HEADERSMAX = 64,    // a plugin's request's headers
@@ -1944,7 +1944,6 @@ struct WebPlugReq {
     b32 agent;    // it sets User-Agent
     i64 timeout;  // http_open's, in milliseconds: 0 if not given
     Str err;      // why it is refused, else null
-    b32 denied;   // refused for where it goes, not for its form
 };
 
 // Append s percent-encoded, all but unreserved bytes, for a URL's path
@@ -2017,7 +2016,9 @@ static b32 websameorigin(Str a, Str b)
            equalfold(x.host, y.host);
 }
 
-// A plugin reaches the hosts its [plugin] hosts grants: each HOST or
+// A plugin's requests go anywhere from the user's own computer, but those
+// it makes delivered to another machine, which come back here to go out,
+// only to the hosts it declares (cfgplugreach): each HOST or
 // HOST:PORT, or *.DOMAIN for the hosts under DOMAIN (not DOMAIN itself,
 // and DOMAIN of two labels at least), over https, or over http too when
 // written after http://. Without a port, a grant is for the scheme's
@@ -2066,8 +2067,8 @@ static iz webhostdots(Str host)
     return dots;
 }
 
-// A grant of [plugin] hosts, not ok if malformed: it may end with a
-// slash, as a URL's origin pasted, but no path.
+// A host as a manifest's hosts has it, not ok if malformed: it may end
+// with a slash, as a URL's origin pasted, but no path.
 static WebGrant webgrant(Str word)
 {
     WebGrant r = {};
@@ -2214,11 +2215,11 @@ static Str webbadname(Arena *perm, Str bad)
 // that are not Prospero's to set; {{NAME}} only for the secrets in
 // names, in the URL's path and query and in header values; and for
 // http_open, a timeout in milliseconds above 0. A codec's request goes
-// to base's origin, http_open's where the grants reach (webgranted).
+// to base's origin, http_open's anywhere (but see plugreqcheck).
 // Results in perm, the JSON in scratch. err finishes "made a request
 // that ...".
 static WebPlugReq webplugreq(Arena *perm, Arena scratch, Str reply, Str body,
-                             Slice<Str> names, Str base, Slice<Str> grants, b32 http)
+                             Slice<Str> names, Str base, b32 http)
 {
     WebPlugReq r = {};
     JsonDoc    d = jsonparse(&scratch, reply);
@@ -2266,12 +2267,6 @@ static WebPlugReq webplugreq(Arena *perm, Arena scratch, Str reply, Str body,
     }
     if (!o.ok) {
         r.err = "has an invalid URL";
-        return r;
-    } else if (http && !webgranted(grants, url)) {
-        Str host = webline(perm, takehead(url, o.end), 300, 0);
-        r.err    = concat(perm, concat(perm, "goes to ", host),
-                          Str(", which its [plugin] hosts doesn't grant"));
-        r.denied = 1;
         return r;
     } else if (!http && !websameorigin(url, base)) {
         WebOrigin b = weborigin(base);
@@ -2364,7 +2359,7 @@ static WebPlugReq webplugreq(Arena *perm, Arena scratch, Str reply, Str body,
 static WebPlugReq webcodecreq(Arena *perm, Arena scratch, Str reply, Str body,
                               Str base, Slice<Str> names)
 {
-    return webplugreq(perm, scratch, reply, body, names, base, {}, 0);
+    return webplugreq(perm, scratch, reply, body, names, base, 0);
 }
 
 // s with each {{NAME}} that names one of names replaced by the value of

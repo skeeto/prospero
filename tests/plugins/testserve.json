@@ -2,6 +2,7 @@
   "name": "testserve",
   "version": "1",
   "description": "A plugin for Prospero's tests, with work of its own.",
+  "hosts": ["plugin.test.example"],
   "settings": {
     "mode": {
       "type": "enum",

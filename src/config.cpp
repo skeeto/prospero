@@ -1224,11 +1224,6 @@ static CfgKey cfgschema[] = {
      "Megabytes of memory it may grow to, at most 4096. A 32-bit engine, "
      "as the Windows XP one, sets them all aside at once, out of 2 GB for "
      "everything it does, so there the default is 64 and the most 512"},
-    {"plugin", "hosts", CFG_STRING, "", {}, {}, "plugin",
-     "Hosts its requests may reach, separated by ;: a host name or IP "
-     "address, *.example.com for that domain's subdomains, :PORT after "
-     "one for a port other than https's, http:// before one to allow "
-     "plain http too. Its requests may carry its secret settings"},
     {"plugin", "tool_timeout", CFG_SECONDS, "120", {}, {}, "plugin",
      "Seconds a call of a tool it offers may run, or that of a skill's "
      "text take: then the call is cancelled, and the model told so. A "
@@ -1238,7 +1233,7 @@ static CfgKey cfgschema[] = {
      "Whether the engines this computer serves that have no endpoint of "
      "their own (a container's, or a WSL or SSH host's) run it too, on "
      "their sessions: its module goes to them, without its secrets, and "
-     "its requests come back here to go out"},
+     "its requests come back here to go out, to the hosts it declares alone"},
 };
 
 // Value judgments
@@ -1255,6 +1250,8 @@ enum : i64 {
     CFG_GRACE     = 2*1000000,    // os_ticks for a cancelled fetch to end
     CFG_SECTIONSMAX = 4096,       // a module's sections looked through
     CFG_MANIFESTMAX = 1 << 16,    // a manifest's bytes
+    CFG_PLUGHOSTLEN = 256,        // one of its hosts'
+    CFG_PLUGHOSTS   = 64,         // the hosts it may declare, urls' too
     CFG_WASMMAX     = 16 << 20,   // a module's bytes, as plugins load them
     CFG_EXPORTSMAX  = 1 << 20,    // an export section's bytes looked through
 };
@@ -1337,7 +1334,7 @@ struct CfgLayer {
 // A setting a plugin's manifest declares, written setting.KEY.
 struct CfgPlugSet {
     Str        key;      // setting.KEY
-    Str        type;     // string, bool, int, number, enum, paths or secret
+    Str        type;     // string, bool, int, number, enum, paths, secret or url
     Str        dflt;
     Str        desc;
     Slice<Str> choices;  // an enum's
@@ -1416,6 +1413,10 @@ struct CfgPlug {
     Str               toolbad;   // what of its tools is ignored, if any
     Slice<CfgPlugSkill> skills;
     Str               skillbad;  // what of its skills is ignored, if any
+    Slice<Str>        hosts;     // the hosts its manifest names
+    Str               hostbad;   // the first of those that is ignored, if any
+    Slice<Str>        reach;     // an own one's, all that its requests may
+                                 //   reach from elsewhere (cfgplugreach)
     Str               problem;   // why its manifest is unread, if so
     Stat              read;      // its file as it was when read
     b32               judge;     // the handlers it exports: judging calls,
@@ -3241,7 +3242,16 @@ static void cfgplugparse(Arena *a, Arena scratch, Str text, CfgPlug *p)
     cfgplugsearches(a, root, p);
     cfgplugtools(a, root, p);
     cfgplugskills(a, root, p);
-    static Str const types[] = {"string", "bool", "int", "number", "enum", "paths", "secret"};
+    for (Json *k = jsonget(root, "hosts")->child; k; k = k->next) {
+        Str host = trim(jsonstr(k));
+        if (host.len<=CFG_PLUGHOSTLEN && webgrant(host).ok) {
+            p->hosts = push(a, p->hosts, clone(a, host));
+        } else if (!p->hostbad.len) {
+            p->hostbad = host.len ? webline(a, host, 80, 0) : Str("(not a name)");
+        }
+    }
+    static Str const types[] = {"string", "bool", "int", "number", "enum", "paths", "secret",
+                                "url"};
     for (Json *k = jsonget(root, "settings")->child; k; k = k->next) {
         // A key an INI file can hold, as written there
         if (!iniword(k->key, 1) || trim(k->key)!=k->key || k->type!=JSON_OBJECT) {
@@ -3821,21 +3831,6 @@ static void cfgrolecmds(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
     cfgreport(ini, perm, f, l, INI_WARNING, l->valbeg, msg);
 }
 
-// The first of a [plugin]'s hosts that grants nothing (webgrant), or
-// null if none.
-static Str cfghostbad(Str v)
-{
-    for (Str rest = v; rest.len;) {
-        Cut c = cut(rest, ';');
-        Str w = trim(c.head);
-        rest = c.tail;
-        if (w.len && !webgrant(w).ok) {
-            return w;
-        }
-    }
-    return {};
-}
-
 static void cfgkeyline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
                        IniLine *l, Slice<Str> ptools)
 {
@@ -3848,6 +3843,10 @@ static void cfgkeyline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
     CfgKey *key = cfgkey(s->kind, l->key);
     if (!key && cfgmuted(f)) {
         cfgreport(ini, perm, f, l, INI_WARNING, 0, {});
+        return;
+    } else if (!key && s->kind=="plugin" && l->key=="hosts") {
+        cfgreport(ini, perm, f, l, INI_WARNING, l->keybeg,  // a key up to 0.27
+                  "no longer used, so remove it: a plugin's requests may go to any host");
         return;
     } else if (!key) {
         Buf b(perm, 128);
@@ -3932,19 +3931,6 @@ static void cfgkeyline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
                   cfgmuted(f) ? Str{} :
                   Str("unused: Prospero's window runs the built-in model, "
                       "which has no url"));
-        return;
-    }
-    Str host = s->kind=="plugin" && l->key=="hosts" ? cfghostbad(l->value) : Str{};
-    if (host.len) {
-        Str msg = {};
-        if (!cfgmuted(f)) {
-            msg = concat(perm, concat(perm, "a host that grants nothing, so it is ignored: ",
-                                      webline(perm, host, 80, 0)),
-                         Str("; write a host name or IP address, *.DOMAIN for its "
-                             "subdomains, with :PORT for another port, or http:// "
-                             "before one to allow plain http too"));
-        }
-        cfgreport(ini, perm, f, l, INI_WARNING, l->valbeg, msg);
         return;
     }
     i32 j = cfgjudge(key, l->value, shared);
@@ -5395,13 +5381,68 @@ static CfgPlug *cfgplugtwin(Ini *ini, IniFile *user, Slice<CfgPlug> plugs, iz i)
     return 0;
 }
 
+// A plugin's url setting as the plugin gets it (cfgpairs), from the user's
+// own file alone, else the manifest's default.
+static Str cfgplugurl(Os *os, Arena *perm, Ini *ini, IniFile *user, CfgPlug *p, CfgPlugSet *s)
+{
+    IniEntry *e = inilookup(ini, "plugin", p->name, s->key);
+    Str       v = e && e->file==user ? trim(e->value) : Str{};
+    v = startswith(v, "env:") ? trim(os_getenv(os, perm, trim(cuthead(v, 4)))) : v;
+    return v.len ? v : trim(s->dflt);
+}
+
+// The host of a url setting's value as webgrant takes one, or null if it
+// is no URL or has no host that may be one. Its port is given, unless
+// https's own, as http:// with none would allow https's too.
+static Str cfgplugurlhost(Arena *perm, Str url)
+{
+    WebOrigin o = weborigin(url);
+    if (!o.ok) {
+        return {};
+    }
+    Buf b(perm, 32 + o.host.len);
+    print(&b, o.scheme);
+    print(&b, "://");
+    print(&b, o.host);
+    if (!(o.scheme=="https" && o.port==443)) {
+        putbyte(&b, ':');
+        print(&b, (i64)o.port);
+    }
+    Str      r = finish(&b);
+    WebGrant g = webgrant(r);
+    return g.ok && !g.sub && r.len<=CFG_PLUGHOSTLEN ? r : Str{};
+}
+
+// The hosts that a plugin of the user's own declares, all that its
+// requests may reach from another machine, which are made here with its
+// secrets (plugreqcheck): those of its url settings, set or by default,
+// and its manifest's hosts, as webgrant takes them, CFG_PLUGHOSTS at most.
+static Slice<Str> cfgplugreach(Os *os, Arena *perm, Ini *ini, IniFile *user, CfgPlug *p)
+{
+    Slice<Str> r = {};
+    for (iz i = 0; i<p->settings.len && r.len<CFG_PLUGHOSTS; i++) {
+        CfgPlugSet *s    = &p->settings[i];
+        Str         host = {};
+        if (s->type == "url") {
+            host = cfgplugurlhost(perm, cfgplugurl(os, perm, ini, user, p, s));
+        }
+        if (host.len) {
+            r = push(perm, r, host);
+        }
+    }
+    for (iz i = 0; i<p->hosts.len && r.len<CFG_PLUGHOSTS; i++) {
+        r = push(perm, r, p->hosts[i]);
+    }
+    return r;
+}
+
 // Each of the user's plugins' names, tools, skills and secrets, once the
 // manifests are read: whether its name makes an earlier one's files
 // (cfgplugtwin); what of its tools is ignored, a tool that one of the
 // user's commands or an earlier plugin has the name of (cfgtoolin); what
 // of its skills is, one an earlier plugin offers (cfgskillin); and its
 // secret settings judged as secrets are, a file:PATH one checked as
-// cfgvalidate checks one. Returns the files those name, to be stamped
+// cfgvalidate checks one; and the hosts it declares (reach). Returns the files those name, to be stamped
 // as other secrets' are (#84).
 static Slice<Str> cfgplugcheck(Os *os, Ini *ini, Arena *perm, IniFile *user,
                                Slice<CfgPlug> plugs)
@@ -5454,9 +5495,25 @@ static Slice<Str> cfgplugcheck(Os *os, Ini *ini, Arena *perm, IniFile *user,
             cfgreport(ini, perm, user, l, INI_WARNING, 0, cfgmuted(user) ? Str{} : why);
         }
 
+        p->reach = cfgplugreach(os, perm, ini, user, p);
+        if (p->hostbad.len) {
+            why = concat(perm, concat(perm, "its manifest names the host ", p->hostbad),
+                         Str(", which is ignored: expected a host name or IP address, or "
+                             "*.DOMAIN, with :PORT after or http:// before it if needed"));
+            cfgreport(ini, perm, user, l, INI_WARNING, 0, cfgmuted(user) ? Str{} : why);
+        }
+
         for (iz j = 0; j < p->settings.len; j++) {
             IniEntry *e = inilookup(ini, "plugin", p->name, p->settings[j].key);
             Str       v = e && e->file==user ? trim(e->value) : Str{};
+            if (p->settings[j].type=="url" && v.len &&
+                    !cfgplugurlhost(perm, cfgplugurl(os, perm, ini, user, p,
+                                                     &p->settings[j])).len) {
+                // The plugin gets it all the same: its default might be
+                // somebody else's server
+                cfgreport(ini, perm, user, e->line, INI_WARNING, e->line->valbeg,
+                          "expected a URL starting with http:// or https://");
+            }
             if (!(p->settings[j].type=="secret") || !v.len) {
                 continue;
             }
@@ -6376,6 +6433,16 @@ static void putcfg(JsonOut *w, Config *c)
         putstrkey(w, "version", p->version);
         putstrkey(w, "problem", p->problem);
         putintkey(w, "service", (i64)p->service);
+        if (cfgplugown(p)) {
+            // Where its requests may go from the other machines it goes to
+            putintkey(w, "remote", (i64)cfgplugremote(c->ini, c->user, p->name));
+            putkey(w, "hosts");
+            putarray(w);
+            for (iz j = 0; j < p->reach.len; j++) {
+                putstr(w, p->reach[j]);
+            }
+            putend(w);
+        }
         putkey(w, "searches");
         putarray(w);
         for (iz j = 0; j < p->searches.len; j++) {

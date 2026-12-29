@@ -4613,7 +4613,7 @@ def ctr_plugin(t):
     tt = os.path.join(PLUGINS, "testtool.wasm")
     ng = os.path.join(PLUGINS, "nogrep.wasm")
     with open(t.config, "a") as f:
-        f.write(f"[plugin tt]\npath = {tt}\nhosts = plugin.test.example\n"
+        f.write(f"[plugin tt]\npath = {tt}\n"
                 f"[plugin nogrep]\npath = {ng}\nsetting.hint = Use the index there.\n")
     b = Box(t, "ctr_plugin", env={"PROSPERO_TEST_WEB": t.args.url})
     try:
@@ -6937,7 +6937,7 @@ def relay_far_plugin(t):
     """A subagent on a thin host runs the plugins of its parent's
     computer: one's tools, whose requests that computer makes, the
     secret filled in there and taken out of what comes back, though it
-    comes in two pieces, a host not granted refused; another's judgment,
+    comes in two pieces, a host its manifest doesn't name refused; another's judgment,
     refusing a search. The modules are kept there by their hashes, with
     no secret anywhere."""
     thinconfig(t)
@@ -6954,7 +6954,6 @@ def relay_far_plugin(t):
         ("tt_fetch", {"url": f"{base}/split", "header": "Bearer {{token}}"}),
     ]
     xextra = (f"[plugin tt]\npath = {tt}\nsetting.token = env:TT_TOKEN\n"
-              f"hosts = plugin.test.example\n"
               f"[plugin nogrep]\npath = {ng}\nsetting.hint = Use the index there.\n")
     f = Far(t, "relay_far_plugin", xextra=xextra,
             xenv={"PROSPERO_TEST_WEB": t.args.url, "TT_TOKEN": TT_SECRET})
@@ -6975,7 +6974,7 @@ def relay_far_plugin(t):
             t.check(status == "200" and json.loads(head or "{}").get("x-echo-token") ==
                     "Bearer [secret]" and body == "POST\nBearer [secret]\nhello",
                     f"fetched {results[1]!r}")
-            t.check(results[2] == "error -4", f"not granted {results[2]!r}")
+            t.check(results[2] == "error -4", f"another host {results[2]!r}")
             t.check(results[3] == "Use the index there.", f"judged {results[3]!r}")
             t.check(results[4].split("\n", 2)[-1] == "before Bearer [secret] after",
                     f"in two pieces {results[4]!r}")
@@ -7530,8 +7529,8 @@ def relay_plugin_serve(t):
     module's hash, the names of its secrets that are set and never their
     values, but for one that says remote = no; it serves a module for its
     hash, refusing a stale hash and a plugin it doesn't deliver; it makes
-    a plugin's request with the plugin's grants, its secret filled in
-    and taken out of what comes back, and refuses a host not granted."""
+    a plugin's request, its secret filled in and taken out of what comes
+    back, to the hosts of its url settings and its manifest alone."""
     plugdir = os.path.join(t.root, "plugins")
     os.makedirs(plugdir, exist_ok=True)
     module = os.path.join(plugdir, "tt.wasm")
@@ -7540,10 +7539,11 @@ def relay_plugin_serve(t):
         data = f.read()
     sha = hashlib.sha256(data).hexdigest()
     t.write_config(t.args.url, f"[plugin tt]\npath = {module}\nsetting.token = env:TT_TOKEN\n"
-                               f"hosts = plugin.test.example\n"
+                               f"setting.server = env:TT_SERVER\n"
                                f"[plugin mine]\npath = {module}\nremote = no\n")
     c = Client(t)
-    c.attach(env=dict(t.env, PROSPERO_TEST_WEB=t.args.url, TT_TOKEN=TT_SECRET))
+    c.attach(env=dict(t.env, PROSPERO_TEST_WEB=t.args.url, TT_TOKEN=TT_SECRET,
+                      TT_SERVER="http://set.test.example/x"))
     c.call("hello")
     o = c.call("offer")["offer"]
     plugs = o.get("plugins", [])
@@ -7552,8 +7552,10 @@ def relay_plugin_serve(t):
     if plugs:
         p = plugs[0]
         t.check(p.get("sha256") == sha and p.get("size") == len(data) and
-                p.get("secrets") == ["token"] and p.get("hosts") == ["plugin.test.example"] and
-                p.get("net") == 1 and p.get("judge") == 0 and p.get("config") == {} and
+                p.get("secrets") == ["token"] and
+                p.get("hosts") == ["http://set.test.example:80", "plugin.test.example"] and
+                p.get("net") == 1 and p.get("judge") == 0 and
+                p.get("config") == {"server": "http://set.test.example/x"} and
                 json.loads(p.get("manifest") or "{}").get("name") == "testtool",
                 f"tt {dict(p, manifest='...')}")
 
@@ -7594,13 +7596,23 @@ def relay_plugin_serve(t):
         "x-token") == f"Bearer {TT_SECRET}" and sent[0]["body"] == "hello", f"sent {sent}")
     d, heads, _ = http("tt", {"url": f"https://other.example.org/{t.nonce}/echo"})
     t.check(d["err"] == "connect" and d["text"].startswith("refused there: it ") and
-            "other.example.org" in d["text"] and not heads, f"not granted {d}")
+            "other.example.org" in d["text"] and not heads, f"another host {d}")
     d, _, _ = http("mine", {"url": url})
     t.check(d == {"err": "connect", "text": "no plugin named mine is delivered here"},
             f"mine's request {d}")
     with fake_provider.STATE.lock:
         sent = [w for w in fake_provider.STATE.web if t.nonce in w["path"]]
     t.check(len(sent) == 1, f"sent {[w['path'] for w in sent]}")
+    # The host of its url setting, on that port alone, with https's not
+    # reached by a setting for http
+    d, heads, _ = http("tt", {"url": f"http://set.test.example/{t.nonce}/y"})
+    t.check(d["err"] == "ok" and heads and heads[0]["status"] == 404, f"its setting's {d}")
+    for other in ("https://set.test.example", "http://set.test.example:81"):
+        d, heads, _ = http("tt", {"url": f"{other}/{t.nonce}/y"})
+        t.check(d["err"] == "connect" and other in d["text"] and not heads, f"{other}: {d}")
+    with fake_provider.STATE.lock:
+        sent = [w["path"] for w in fake_provider.STATE.web if t.nonce in w["path"]]
+    t.check(sent[1:] == [f"/web/set.test.example/{t.nonce}/y"], f"sent {sent}")
 
 
 FAKE_MCP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_mcp.py")

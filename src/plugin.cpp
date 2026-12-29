@@ -178,7 +178,8 @@ struct PlugConf {
     i64        timeout;  // a call's, in microseconds (os_ticks)
     i64        tooltimeout;  // a tool call's
     i64        memory;   // bytes of linear memory, at most
-    Slice<Str> hosts;    // granted, as [plugin] hosts has them (webgrant)
+    Slice<Str> hosts;    // it declares, all that its requests may reach
+                         //   from another machine (cfgplugreach)
     Slice<Str> secretnames;   // its settings of type secret, PLUG_SECRETS at most
     Slice<Str> secretvalues;  // and their values, empty if unset
     u32        secretset;     // which are set, secretnames[i] as bit i
@@ -1816,8 +1817,9 @@ static int plug_fsremove(swashm_Call *c) { return plugfsop(c, PF_REMOVE); }
 
 // HTTP
 //
-// A plugin's requests go where its [plugin] hosts grants (webgranted),
-// each on a thread of the platform's (os_http), whose records come back
+// A plugin's requests go where it says, but a delivered one's, which its
+// computer makes, only to the hosts it declares (plugreqcheck). Each is
+// on a thread of the platform's (os_http), whose records come back
 // through the engine's mailbox to plughttprecord, by id. The secrets of
 // its settings of type secret go into a request where it names them as
 // {{NAME}} (webfill), and come out of the response (webredact) before
@@ -2168,8 +2170,9 @@ static int plughttpopened(swashm_Call *c)
 }
 
 // A plugin's http_open request, its JSON and body, checked against its
-// configuration (its hosts, and its secrets, set or not), then as it
-// goes out: its URL and headers with its secrets filled, its identity.
+// configuration (its secrets, set or not, and for a delivered plugin's,
+// far, the hosts it declares), then as it goes out: its URL and headers
+// with its secrets filled, its identity.
 // Refused: err (PLUG_EDENIED or PLUG_EINVAL) and why, to log after
 // "http_open refused a request that ".
 struct PlugReq {
@@ -2181,18 +2184,28 @@ struct PlugReq {
     Str        headers;
 };
 
-static PlugReq plugreqcheck(Arena *a, Arena x, PlugConf *c, Str req, Str body)
+// Another machine's word isn't the plugin's: whoever has that machine may
+// ask for anything in its name, so there its secrets, and this computer's
+// network, are only for the hosts that it declares.
+static PlugReq plugreqcheck(Arena *a, Arena x, PlugConf *c, Str req, Str body, b32 far)
 {
     PlugReq    r     = {};
     Slice<Str> names = c->secretnames;
-    r.q = webplugreq(a, x, req, body, names, {}, c->hosts, 1);
+    r.q = webplugreq(a, x, req, body, names, {}, 1);
     u32 unset = 0;
     for (iz i = 0; i < names.len; i++) {
         unset |= (u32)!(c->secretset>>i & 1) << i;
     }
     if (r.q.err.data) {
-        r.err = r.q.denied ? PLUG_EDENIED : PLUG_EINVAL;
+        r.err = PLUG_EINVAL;
         r.why = r.q.err;
+        return r;
+    } else if (far && !webgranted(c->hosts, r.q.url)) {
+        Str to = takehead(r.q.url, weborigin(r.q.url).end);
+        r.err = PLUG_EDENIED;
+        r.why = concat(a, concat(a, "goes to ", webline(a, to, 300, 0)),
+                       Str(", which neither its manifest's hosts nor a url setting names, "
+                           "as a delivered plugin's must"));
         return r;
     } else if (r.q.uses & unset) {
         iz i = 0;
@@ -2317,7 +2330,7 @@ static int plug_httpopen(swashm_Call *c)
 
     Arena   a = s->work;
     Arena   x = carve(&a, (iz)(1<<20) + 8*(iz)reqlen);
-    PlugReq q = plugreqcheck(&a, x, &p->conf, {req, reqlen}, {body, bodylen});
+    PlugReq q = plugreqcheck(&a, x, &p->conf, {req, reqlen}, {body, bodylen}, gift);
     if (q.err) {
         pluglogf(p, PLOG_HOST, "http_open refused a request that ", q.why);
         c->slots[0] = (u32)q.err;
@@ -7296,9 +7309,9 @@ static void putpaths(JsonOut *w, Str key, Slice<Str> paths)
 // wait for one (null without either's handler), the tools it offers and
 // their calls' counts (null without prospero_tool), the skills it offers
 // and theirs (null without prospero_skill), its service (putservice;
-// null without prospero_service), its folders, the hosts it
-// may reach, the names of its secrets that are set, the imports it uses
-// that wait, its records (null if it takes none), what its main
+// null without prospero_service), its folders, the hosts a delivered
+// one's requests may reach (empty for the user's own, which reach any),
+// the names of its secrets that are set, the imports it uses that wait, its records (null if it takes none), what its main
 // instance's call waits for (null for nothing), its log's path, and its
 // lines after since.
 static void putplugin(JsonOut *w, Plugin *p, i64 since)
@@ -7386,7 +7399,7 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     putstrkey(w, "folder", p->conf.datadir);
     putpaths(w, "read", p->conf.read);
     putpaths(w, "write", p->conf.write);
-    putpaths(w, "hosts", p->conf.hosts);
+    putpaths(w, "hosts", p->conf.sha.len ? p->conf.hosts : Slice<Str>{});  // else any
     putkey(w, "secrets");
     putarray(w);
     for (iz i = 0; i < p->conf.secretnames.len; i++) {

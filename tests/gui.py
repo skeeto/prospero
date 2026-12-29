@@ -2752,7 +2752,7 @@ def main():
         for name, module, settings in (("asker", "testplug", "setting.mode = ask\n"),
                                        ("bad", "refused-unstable", ""),
                                        ("brave", "brave", ""),
-                                       ("tools", "testtool", "hosts = example.com\n"),
+                                       ("tools", "testtool", "setting.server = https://example.com/x\n"),
                                        ("agent", "testagent", ""),
                                        ("serve", "testserve", ""),
                                        ("skills", "testskill", "")):

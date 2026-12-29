@@ -13,13 +13,11 @@
 // taken for one of yours even if it's a subagent's. Settings:
 //
 //     [plugin ntfy]
-//     hosts         = ntfy.sh
 //     setting.topic = prospero-SOMETHING-HARD-TO-GUESS
 //
 // or, for a server of your own that needs an access token:
 //
 //     [plugin ntfy]
-//     hosts          = ntfy.example.com
 //     setting.server = https://ntfy.example.com
 //     setting.topic  = prospero
 //     setting.token  = env:NTFY_TOKEN
@@ -198,8 +196,7 @@ static void publish(Arena scratch, Str title, Str message, i32 priority, Str tag
         Out o = newout(&scratch);
         print(&o, S("the request to "));
         print(&o, conf.server);
-        print(&o, S(" was refused: grant its host in hosts, in this plugin's "
-                    "[plugin] section, unless the line above gives another reason"));
+        print(&o, S(" was refused (the line above says why)"));
         logstr(PROSPERO_ERROR, outstr(&o));
         return;
     } else if (h < 0) {

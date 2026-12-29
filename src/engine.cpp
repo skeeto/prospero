@@ -23135,13 +23135,7 @@ static PlugConf plugread(Engine *e, Arena *a, Str name)
     r.timeout = cfgms(c, "plugin", name, "timeout", 0) * MS;
     r.tooltimeout = cfgms(c, "plugin", name, "tool_timeout", 0) * MS;
     r.memory  = mib << 20;
-    for (Str rest = cfgget(c, "plugin", name, "hosts", 0); rest.len;) {
-        Cut h = cut(rest, ';');
-        rest  = h.tail;
-        if (trim(h.head).len) {
-            r.hosts = push(a, r.hosts, trim(h.head));
-        }
-    }
+    r.hosts   = p ? p->reach : Slice<Str>{};
     r.enabled = cfgbool(trim(cfgget(c, "plugin", name, "enabled", 0))) != 0;
     r.debug   = debugging(e, name);
     return r;
@@ -23469,7 +23463,7 @@ static void plugquit(Engine *e, Arena scratch)
 // most, but for those held back until a skill is loaded ("Plugins'
 // skills"). A plugin that isn't working keeps its tools offered, so that
 // the prefix holds, and their calls fail saying why. A call runs without
-// asking, as the plugin's grants are its permission, and plugins judge
+// asking, as turning the plugin on is its permission, and plugins judge
 // it as they judge any call; plan mode runs only a tool whose manifest
 // says it only reads. What a call does for the agent is asked about as
 // the agent's own tools would be ("Acting for the agent"). Each call

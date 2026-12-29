@@ -3,13 +3,13 @@
 // It offers the agent github_issue, which reads an issue or a pull
 // request through GitHub's REST API: its title, state, author, labels,
 // description and first 30 comments, as text. Its requests go to
-// api.github.com alone, so grant it that host. A token is optional: it
-// reaches private repositories, under a higher rate limit, and Prospero
-// puts it into each request for the plugin, which never sees it.
+// api.github.com alone, as its manifest's hosts says. A token is
+// optional: it reaches private repositories, under a higher rate limit,
+// and Prospero puts it into each request for the plugin, which never
+// sees it.
 // Settings:
 //
 //     [plugin github]
-//     hosts         = api.github.com
 //     setting.token = env:GITHUB_TOKEN
 //
 // Build, in this directory:
@@ -106,8 +106,7 @@ static Response get(Arena *a, Str url)
         i32 h = prospero_http_open(q.data, (i32)q.len, 0, 0);
         switch (h) {
         case PROSPERO_EDENIED:
-            r.why = S("this plugin may not reach api.github.com: add hosts = "
-                      "api.github.com to its [plugin] section");
+            r.why = S("this plugin may not reach api.github.com here (its log says why)");
             return r;
         case PROSPERO_ETIMEOUT:
             r.why = S("GitHub didn't answer in time");
