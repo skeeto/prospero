@@ -334,7 +334,8 @@ if(PROSPERO_PHONE)
   # A build of its own in phone/, for its compiler is another, and asked
   # at every build whether its sources changed. It takes the libraries'
   # sources that are here already, or were named, and downloads the
-  # others only if this one may.
+  # others only if this one may. It is Release whatever this one is, which
+  # a generator of many configurations has to be told as it builds.
   find_program(PROSPERO_EMCMAKE NAMES emcmake emcmake.bat)
   if(NOT PROSPERO_EMCMAKE)
     message(FATAL_ERROR "PROSPERO_PHONE=ON needs Emscripten's emcmake on the PATH")
@@ -358,7 +359,7 @@ if(PROSPERO_PHONE)
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     VERBATIM USES_TERMINAL)
   add_custom_target(prospero_phonepage
-    COMMAND ${CMAKE_COMMAND} --build phone
+    COMMAND ${CMAKE_COMMAND} --build phone --config Release
     BYPRODUCTS ${prospero_phone_zip}
     DEPENDS phone/CMakeCache.txt
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
