@@ -267,16 +267,17 @@ class Conn:
 
     def do_uid(self, tag, arg):
         verb, uids, items = arg.split(" ", 2)
-        self.fetch(tag, items, lambda n, uid: uid == int(uids))
+        self.fetch(tag, items, lambda n, uid: uid == int(uids), seen=True)
 
     def do_fetch(self, tag, arg):
         seqs, items = arg.split(" ", 1)
         first = int(seqs.partition(":")[0])
         self.fetch(tag, items, lambda n, uid: n >= first)
 
-    def fetch(self, tag, items, wanted):
+    def fetch(self, tag, items, wanted, seen=False):
         """The UID last, as a server may have it, and flags that nobody
-        asked for before."""
+        asked for before, and with seen after it too, as when the user
+        opens the message meanwhile."""
         with self.srv.cond:
             mails = list(self.srv.mails)[:self.count]
         for n, (uid, data) in enumerate(mails, 1):
@@ -295,6 +296,8 @@ class Conn:
             got = got[:most]
             out += f"BODY[{what}]<0> {{{len(got)}}}\r\n".encode() + got
             out += f" UID {uid})\r\n".encode()
+            if seen:
+                out += f"* {n} FETCH (UID {uid} FLAGS (\\Seen))\r\n".encode()
             self.say(out)
         self.news()  # as others come meanwhile
         self.say(f"{tag} OK fetched\r\n")

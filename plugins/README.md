@@ -702,8 +702,10 @@ notice in that session, with who it's from, its subject, its date and
 its UID, and starts a turn as `inbox`'s do. Up to 16 sessions may have
 it at once, each until its agent calls the tool with `stop`. With
 `mail_read {uid}` the agent reads the text of one, up to 32 KiB, without
-its attachments. The plugin can only read: it opens the inbox for
-nothing else (`EXAMINE`), so a message it shows stays unread:
+its attachments. If a message has text in several parts, as around a
+picture, it shows the first and says that there is more. The plugin can
+only read: it opens the inbox for nothing else (`EXAMINE`), so a message
+it shows stays unread:
 
     [plugin mail]
     setting.host     = imap.example.com

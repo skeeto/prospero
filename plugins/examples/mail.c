@@ -393,9 +393,12 @@ static Str untagged(Arena *a, Str s)
         {STR("&quot;"), STR("\"")}, {STR("&#39;"),   STR("'")}, {STR("&apos;"),  STR("'")},
         {STR("&nbsp;"), STR(" ")},  {STR("&rsquo;"), STR("'")}, {STR("&mdash;"), STR("-")},
     };
-    static Str breaks[] = {
-        STR("br"), STR("p"), STR("/p"), STR("div"), STR("tr"), STR("li"), STR("table"),
-        STR("h1"), STR("h2"), STR("h3"), STR("h4"),
+    enum { CELL, LINE, BLANK };  // parts its text by a space, a line, or an empty one too
+    static struct { Str name; i32 how; } parts[] = {  // where it begins and ends
+        {STR("br"), BLANK}, {STR("p"),  BLANK}, {STR("div"),   LINE}, {STR("li"), LINE},
+        {STR("ul"), LINE},  {STR("ol"), LINE},  {STR("table"), LINE}, {STR("tr"), LINE},
+        {STR("td"), CELL},  {STR("th"), CELL},  {STR("title"), LINE}, {STR("h1"), LINE},
+        {STR("h2"), LINE},  {STR("h3"), LINE},  {STR("h4"),    LINE},
     };
     Str r     = {allocbytes(a, s.len), 0};
     i32 steps = 0;
@@ -423,16 +426,27 @@ static Str untagged(Arena *a, Str s)
             s = cuthead(s, 3);
             continue;
         } else if (c == '<') {
-            Cut tag  = cut(cuthead(s, 1), '>');
-            Str name = trimright(cut(tag.head, ' ').head);
+            Cut tag = cut(cuthead(s, 1), '>');
+            iz  end = startswith(tag.head, S("/"));
+            iz  len = end;
+            for (; len<tag.head.len && !whitespace(tag.head.data[len]) &&
+                   tag.head.data[len]!='/'; len++) {}
+            Str name = takehead(tag.head, len);
             s = tag.tail;
             if (sameword(name, S("style")) || sameword(name, S("script"))) {
                 for (; s.len && !startswith(s, S("</")); s = cuthead(s, 1)) {}
             }
-            b32 full = line && (r.len<2 || r.data[r.len-2]=='\n');  // a line left empty
-            for (iz i = 0; !full && name.len && i<countof(breaks); i++) {
-                if (lower(name.data[0])==breaks[i].data[0] && sameword(name, breaks[i])) {
-                    r.data[r.len++] = '\n';
+            name = cuthead(name, end);
+            for (iz i = 0; name.len && i<countof(parts); i++) {
+                if (lower(name.data[0])==parts[i].name.data[0] &&
+                        sameword(name, parts[i].name)) {
+                    i32 how  = parts[i].how;
+                    b32 done = how==CELL ? end || line || r.data[r.len-1]==' ' :
+                               how==LINE ? line :
+                               line && (r.len<2 || r.data[r.len-2]=='\n');
+                    if (!done) {
+                        r.data[r.len++] = how==CELL ? ' ' : '\n';
+                    }
                     break;
                 }
             }
@@ -1277,14 +1291,16 @@ typedef struct {
 } Part;
 
 typedef struct {
-    Part plain;
-    Part html;
+    Part text;
+    b32  html;  // it is
+    b32  more;  // text comes in other parts too, and not as another form of it
     Str  rest;  // what comes after the message's parts
 } Parts;
 
-// The first part of plain text, and the first of HTML, that isn't an
-// attachment, in a BODYSTRUCTURE past its first parenthesis. The numbers
-// are counted here, and nothing else of it goes back to the server.
+// The first part with text that isn't an attachment, the plain one where
+// it comes in several forms, in a BODYSTRUCTURE past its first
+// parenthesis. The numbers are counted here, and nothing else of it goes
+// back to the server.
 static Parts findtext(Arena *a, Str s, Str number, i32 depth)
 {
     Parts r = {};
@@ -1294,15 +1310,25 @@ static Parts findtext(Arena *a, Str s, Str number, i32 depth)
         return r;
     }
     if (t.kind == TOKEN_OPEN) {
+        Parts form = {};  // the best so far, if they are forms of the same
+        b32   more = 0;
         for (i64 i = 1; t.kind == TOKEN_OPEN; i++) {
             Out o = newout(a);
             print(&o, number);
             print(&o, number.len ? S(".") : S(""));
             printi64(&o, i);
             Parts p = findtext(a, t.rest, outstr(&o), depth+1);
-            r.plain = r.plain.number.data ? r.plain : p.plain;
-            r.html  = r.html.number.data  ? r.html  : p.html;
             t = token(p.rest);
+            if (p.text.number.data) {
+                more |= r.text.number.data != 0;
+                r     = r.text.number.data ? r : p;
+                form  = !form.text.number.data || (form.html && !p.html) ? p : form;
+            }
+        }
+        if (sameword(t.s, S("ALTERNATIVE"))) {
+            r = form;
+        } else {
+            r.more |= more;
         }
         r.rest = t.kind==TOKEN_CLOSE ? t.rest : pastlist(t.rest, 1);
         return r;
@@ -1333,11 +1359,8 @@ static Parts findtext(Arena *a, Str s, Str number, i32 depth)
     if (where.kind==TOKEN_OPEN && sameword(token(where.rest).s, S("ATTACHMENT"))) {
         return r;
     }
-    if (sameword(kind.s, S("PLAIN"))) {
-        r.plain = part;
-    } else if (sameword(kind.s, S("HTML"))) {
-        r.html = part;
-    }
+    r.html = sameword(kind.s, S("HTML"));
+    r.text = r.html || sameword(kind.s, S("PLAIN")) ? part : r.text;
     return r;
 }
 
@@ -1361,8 +1384,10 @@ static Fetched fetchone(Arena *a, i64 uid, Str what, i32 *err)
         }
         *err = 0;
         Fetched f = fetched(a, l.s);
-        if (f.uid == uid) {
-            r = f;
+        if (f.uid == uid) {  // one with its flags alone may come after
+            r.uid   = uid;
+            r.body  = f.body.data  ? f.body  : r.body;
+            r.parts = f.parts.data ? f.parts : r.parts;
         } else {
             a->beg = had;
         }
@@ -1398,19 +1423,17 @@ static i32 readmail(Arena scratch)
     print(&what, S("BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM TO CC DATE SUBJECT)]<0."));
     printi64(&what, HEAD_LIMIT);
     print(&what, S(">"));
-    Fetched m    = fetchone(&scratch, uid, outstr(&what), &err);
-    Str     text = {};
-    b32     more = 0;
-    b32     html = 0;
+    Fetched m     = fetchone(&scratch, uid, outstr(&what), &err);
+    Str     text  = {};
+    b32     more  = 0;
+    Parts   parts = {};
     if (!err && m.uid) {
-        Token open  = token(m.parts);
-        Parts parts = {};
-        Str   none  = {};
+        Token open = token(m.parts);
+        Str   none = {};
         if (open.kind == TOKEN_OPEN) {
             parts = findtext(&scratch, open.rest, none, 0);
         }
-        html = !parts.plain.number.data;
-        Part part = html ? parts.html : parts.plain;
+        Part part = parts.text;
         if (part.number.data) {
             what = newout(&scratch);
             print(&what, S("BODY.PEEK["));
@@ -1425,7 +1448,7 @@ static i32 readmail(Arena scratch)
                    sameword(part.encoding, S("QUOTED-PRINTABLE")) ?
                    unquoted(&scratch, raw, 0) : raw;
             text = decoded(&scratch, text, charset(part.charset));
-            text = html ? untagged(&scratch, text) : text;
+            text = parts.html ? untagged(&scratch, text) : text;
             text = trim(cleaned(&scratch, text, 1));
         }
     }
@@ -1463,12 +1486,18 @@ static i32 readmail(Arena scratch)
     print(&o, head);
     print(&o, head.len ? S("\n") : S(""));
     printmark(&o, S("end"), mark);
-    if (!head.len) {
+    if (!head.len && more) {
+        print(&o, S("\nIts first 64 KiB have no text to show, and the rest wasn't looked "
+                    "at."));
+    } else if (!head.len) {
         print(&o, S("\nIt has no text, or none that this can show."));
     } else if (more || head.len<text.len) {
         print(&o, S("\nThat is only the beginning of its text."));
-    } else if (html) {
+    } else if (parts.html) {
         print(&o, S("\nIts text was HTML, whose tags are left out."));
+    }
+    if (parts.more) {
+        print(&o, S("\nIt has more text in other parts, which isn't shown."));
     }
     return replybody(outstr(&o), 0);
 }

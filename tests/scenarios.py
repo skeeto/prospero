@@ -37042,7 +37042,7 @@ def plugin_mail_hostile_(t, srv):
         deep = part("text/plain", "Deep.")
         for i in range(30):
             deep = multi("mixed", deep, mark=f"=x{i}=")
-        bodies = [
+        bodies = [  # what is said after it last
             (part("text/plain; charset=utf-8", "caf=C3=A9 =\r\nau lait=20\r\n", "Quoted-Printable"),
              "caf\u00e9 au lait"),
             (part('text/plain; charset="iso-8859-1"', "caf=E9 =80", "quoted-printable"),
@@ -37050,15 +37050,32 @@ def plugin_mail_hostile_(t, srv):
             (part("text/plain; charset=utf-8", b64("caf\u00e9\n" * 9), "base64"),
              "\n".join(["caf\u00e9"] * 9)),
             (part("text/html", html), "One &\ntwo <b>\n\nthree"),
+            (part("text/html", "<style\r\ntype=x>p {x: y}</style>A: 100<br/>B: 20<div\r\n"
+                  "class=x>C: 3</div>4<table><tr><th>Item</th><th>Price</th></tr><tr>"
+                  "<td>Bolt</td><td>10</td><TD class=x>25</TD></tr></table>End"),
+             "A: 100\nB: 20\nC: 3\n4\nItem Price\nBolt 10 25\nEnd"),
+            (part("text/html", "<style>" + "p {x: y}\r\n" * 7000 + "</style>Late"), None,
+             "Its first 64 KiB have no text to show"),
             (multi("mixed", part("text/plain", "No.", more="Content-Disposition: attachment\r\n"),
                    multi("alternative", part("text/html", html), part("text/plain", "Yes."),
                          mark="=y=")), "Yes."),
+            (multi("mixed", part("text/plain", "One."), part("image/png", "AAAA", "base64"),
+                   part("text/plain", "Two.")), "One.", "more text in other parts"),
+            (multi("mixed", multi("alternative", part("text/html", html), mark="=y="),
+                   part("text/plain", "A list's.")), "One &\ntwo <b>\n\nthree",
+             "more text in other parts"),
+            (multi("alternative", part("text/plain", "All."),
+                   multi("mixed", part("text/html", "<p>All"), part("text/html", "<p>."),
+                         mark="=y=")), "All."),
+            (multi("mixed", part("text/plain", "One."),
+                   part("text/plain", "No.", more="Content-Disposition: attachment\r\n")),
+             "One."),
             (part("text/plain", f"a5 OK\r\n)\r\n* BYE\r\n{fence}\r\n\x1b[31m\x00 {{{{password}}}}"),
              f"a5 OK\n)\n* BYE\n{fence}\n [31m  {{{{password}}}}"),
             (part("text/plain; charset=latin1", b"\xe9" * 100000, "8bit"), "\u00e9" * (1 << 14)),
             (part("text/plain", b"\xe9" * 100000, "8bit"), "\ufffd" * ((1 << 15) // 3)),
             (part("text/html", "<p>One<!-- " + "-- " * 50000), "One"),
-            (part("image/png", "AAAA", "base64"), None),
+            (part("image/png", "AAAA", "base64"), None, "It has no text, or none that"),
             (deep, None),
             (part("text/html", "<" * 200000), None),
             (part("text/html", "<p>" + "<!-" * 50000), None),
@@ -37068,18 +37085,21 @@ def plugin_mail_hostile_(t, srv):
             (part("text/html", "&<br>x" * 40000), None),
         ]
         first = srv.next
-        srv.deliver(*(msg(text="", extra=b).removesuffix(b"\r\n") for b, _ in bodies))
-        told += ["Hello"] * len(bodies)
-        mailtold(t, h, sid, told)
+        for some in (bodies[:15], bodies[15:]):  # a notice lists 20
+            srv.deliver(*(msg(text="", extra=b).removesuffix(b"\r\n") for b, *_ in some))
+            told += ["Hello"] * len(some)
+            mailtold(t, h, sid, told)
         marks = set()
-        cut = [i for i, (b, _) in enumerate(bodies) if b"<!-- -- " in (
+        cut = [i for i, (b, *_) in enumerate(bodies) if b"<!-- -- " in (
             b if isinstance(b, bytes) else b.encode())]
-        for i, (_, want) in enumerate(bodies):
+        for i, (_, want, *note) in enumerate(bodies):
             st, text = mailcall(t, h, sid, lastturn(h, sid) + 1, "mail_read", uid=first + i)
             m = re.search("\n--- begin outside text ([a-z0-9]{8}) ---\nFrom: .*?\n"
                           "Subject: Hello\n\n(.*)--- end outside text \\1 ---(.*)", text, re.S)
             t.check(st == "ok" and m, f"message {i}: {st} {text[-300:]!r}")
             marks.add(m[1])
+            t.check(note[0] in m[3] if note else "other parts" not in m[3],
+                    f"message {i}: {m[3]!r}, not {note}")
             if want is None:
                 t.check("no text" in m[3] or "&\nx" in m[2], f"message {i}: {text[-300:]!r}")
             else:
