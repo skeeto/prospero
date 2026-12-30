@@ -10,7 +10,14 @@ The suites:
   and a fake clock (`src/main_test.cpp`).
 - `selftest`: `prospero --selftest`, the real platform layer: threads,
   the file system, and processes. On macOS, `selftest_disclaimed` runs
-  it again as its own responsible process, as an app runs.
+  it again as its own responsible process, as an app runs. Two more by
+  hand, for plugins' connections, on any system: `prospero --selftest
+  tls://HOST:PORT` also connects to a TLS server whose certificate must
+  be refused, such as `openssl s_server` with one of its own, and
+  `prospero --selftest "net|HOST|PORT|STEP|..."` makes one connection
+  alone and prints what each step came to, as in
+  `"net|imap.example.com|993|tls|line|>a LOGOUT|end"`. The words and
+  steps are listed at `NetScript` in `src/selftest_io.cpp`.
 - `scenarios`: the engine end to end against a fault-injecting fake
   provider (`tests/fake_provider.py`), and for the desktop tool, a fake
   helper (`tests/fake_desktop.py`). Mobile devices that sessions are
