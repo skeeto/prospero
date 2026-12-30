@@ -2521,7 +2521,7 @@ static Listener *portagain(Os *os, i32 port, Mailbox *m, iz lock = -1)
     b32       used = 0;
     Listener *l    = 0;
     for (i64 t0 = os_ticks(os); !l && os_ticks(os)-t0<5*SEC;) {
-        l = os_listenport(os, port, lock, m, 0, 2, &used);
+        l = os_listenport(os, port, lock, m, 0, 2, &used, 0);
         if (!l) {
             mailwait(m, 20);
         }
@@ -2590,12 +2590,12 @@ static void testports(Selftest *t, Arena *perm, Arena scratch, Str dir)
     b32       used = 0;
     for (i32 i = 0; !l && i < 20; i++) {
         port = 20000 + (i32)(os_random(os)%20000);
-        l    = os_listenport(os, port, -1, sm, 1000, 2, &used);
+        l    = os_listenport(os, port, -1, sm, 1000, 2, &used, 0);
     }
     if (!check(t, l!=0, "os_listenport")) {
         return;
     }
-    check(t, !os_listenport(os, port, -1, sm, 0, 2, &used) && used,
+    check(t, !os_listenport(os, port, -1, sm, 0, 2, &used, 0) && used,
           "a second listener on the port is refused, as it is in use");
 
     Buf url(&scratch, 64);
@@ -2711,7 +2711,7 @@ static void testports(Selftest *t, Arena *perm, Arena scratch, Str dir)
             mailwait(sm, 1);
         }
         lock = os_lockfile(os, scratch, path);
-        l    = os_listenport(os, port, lock, sm, 0, 2, &used);
+        l    = os_listenport(os, port, lock, sm, 0, 2, &used, 0);
         check(t, lock>=0 && l, "once the lock is free, so is the port");
         if (h) {
             os_httpfree(os, h);
@@ -2875,7 +2875,7 @@ static void testnet(Selftest *t, Arena *perm, Arena scratch)
     b32       used = 0;
     for (i32 i = 0; !l && i < 20; i++) {
         n.port = 20000 + (i32)(os_random(os)%10000);
-        l      = os_listenport(os, n.port, -1, n.sm, 7000, 8, &used);
+        l      = os_listenport(os, n.port, -1, n.sm, 7000, 8, &used, 0);
     }
     if (!check(t, l!=0, "a port for os_net")) {
         return;
@@ -3403,7 +3403,7 @@ static void testnets(Selftest *t, Arena *perm, Arena scratch)
     b32       used = 0;
     for (i32 i = 0; !l && i < 20; i++) {
         port = 20000 + (i32)(os_random(os)%20000);
-        l    = os_listenport(os, port, -1, sm, 1, 8, &used);
+        l    = os_listenport(os, port, -1, sm, 1, 8, &used, 0);
     }
     if (!check(t, l!=0, "a server for connections")) {
         return;

@@ -632,12 +632,13 @@ through this computer, which keeps its secrets
   [Instructions and skills](help:instructions).
 - **`[remote NAME]`** and **`[host]`**: see
   [Hosts and remotes](help:hosts).
-- **`[mobile]`**: where paired mobile devices reach the sessions shared
-  with them: `url`, the https address of what passes their requests on to
-  this computer (unset by default: nothing listens), and `port`, where
-  that finds Prospero here (8731). With a `url`, or a mobile device
-  paired, Prospero has that port for as long as it runs, so that no other
-  program can take it. `ask_timeout` is how many seconds an ask in a
+- **`[mobile]`**: how mobile devices reach the sessions you share with
+  them. `listen` is this computer's address on your own network, or `*`,
+  for plain HTTP there. `url` is the address they open otherwise, such as
+  Tailscale's. With neither, which is the default, none can connect.
+  `pairing` is whether a device must be paired first (yes), and `port` is
+  where Prospero listens (8731). It keeps that port for as long as it
+  runs, so that no other program can take it. `ask_timeout` is how many seconds an ask in a
   shared session waits at least (600). See [Mobile](help:mobile).
 - **`[desktop]`**: see [Desktop control](help:desktop).
 - **`[web]`**: see [Web search](help:web).

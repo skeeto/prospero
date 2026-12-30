@@ -8,7 +8,8 @@
 // the list, and with every share record after it.
 //
 // The dialog (phonedialog) asks for what is missing, a step at a time:
-// the address at which phones reach this computer ([mobile] url), a phone,
+// the address at which phones reach this computer ([mobile] url or listen),
+// a phone, unless none has to be paired ([mobile] pairing),
 // and then the user's word to share the session, once it said what a
 // phone may do there, and what the agent has beyond its sandbox (share
 // {ask}). Beside a new phone's code it says the same, so the session is
@@ -25,6 +26,7 @@ enum : i32 {
     PHONES_LIST_MEM,  // the answer to phones
     PHONES_ASK_MEM,   // the dialog's, from its opening on
     PHONES_CODE_MEM,  // its latest code
+    PHONES_OPEN_MEM,  // the address without pairing, and its code
     PHONES_MORE = 12, // of what an agent has beyond its sandbox, named
 };
 
@@ -206,9 +208,14 @@ static Str phonestate(Gui *g, Arena *a, u32 *color)
         return "No mobile device can connect yet: pairing one asks for this computer's address";
     }
     *color = p->listens ? g->pal->ok : g->pal->dim;
-    return concat(a, p->listens ? Str("Mobile devices connect at ")
-                                : Str("Starting, for mobile devices at "),
-                  p->url);
+    Str at = concat(a, p->listens ? Str("Mobile devices connect at ")
+                                  : Str("Starting, for mobile devices at "),
+                    p->url);
+    if (p->open) {
+        at = concat(a, concat(a, at, ". Pairing is off: anyone who can reach "), p->lan);
+        at = concat(a, at, " can read and steer the sessions you share");
+    }
+    return at;
 }
 
 // The names of the phones, those connected or all of them: "Pixel 8 and
@@ -293,6 +300,8 @@ static void drawshared(Gui *g, Arena a, GuiSession *s, View *v)
         print(&b, far ? Str(", with the devices that are paired there") : Str(""));
     } else {
         Str on = phonenames(p, &a, 1);
+        on = on.len && p->guests.len ? concat(&a, concat(&a, on, ", "), p->guests) :
+             on.len                  ? on : p->guests;
         print(&b, on.len ? Str("\n\nConnected now: ") : Str("\n\nNo device is connected now"));
         print(&b, on);
     }
@@ -374,6 +383,12 @@ static void onphones(Gui *g, Json *j, b32 ok, Str err)
     p->port    = jsonint(jsonget(j, "port"), 0);
     p->listens = jsonint(jsonget(j, "listens"), 0) != 0;
     p->page    = jsonint(jsonget(j, "page"), 0) != 0;
+    p->open    = jsonint(jsonget(j, "open"), 0) != 0;
+    p->lan     = clone(m, jsonstr(jsonget(j, "lan")));
+    p->guests  = {};
+    for (Json *k = jsonget(j, "guests")->child; k; k = k->next) {
+        p->guests = concat(m, p->guests.len ? concat(m, p->guests, ", ") : Str{}, jsonstr(k));
+    }
     p->why     = clone(m, jsonstr(jsonget(j, "why")));
     p->pairing = jsonint(jsonget(j, "pairing"), 0);
     p->list    = {};
@@ -506,6 +521,7 @@ static void phonedialog(Gui *g, GuiSession *s)
     p->urlid    = p->shareid = p->copyat = 0;
     p->askid    = s ? guishareask(g, s) : 0;
     p->field[0] = 0;
+    p->openat   = {};
     guiphones(g);
     scheddirty(&g->sched);
 }
@@ -645,13 +661,32 @@ static b32 phonestepurl(Gui *g, Arena a, b32 enter, b32 fresh)
 {
     GuiPhones *p  = &g->phones;
     f32        sc = g->scale;
-    Buf b(&a, 512);
-    print(&b, "Mobile devices open a page that Prospero serves at port ");
-    print(&b, p->port);
-    print(&b, ", to this computer alone. Something has to bring them there, over HTTPS: "
-              "Tailscale, for one, installed here and on the device. This command sets that up, "
-              "and prints the address:");
-    phonetext(finish(&b), 0);
+    phonetext("Your mobile device opens a page that Prospero serves. How should it get there?", 0);
+    ImGui::Spacing();
+    ImGui::PushFont(stylefont(&g->fonts, STYLE_BOLD), 0);
+    phonetext("On your own network", 0);
+    ImGui::PopFont();
+    phonetext("Works while the device is on the same network as this computer. It uses plain "
+              "HTTP, so anyone who can watch the network's traffic can read what you share and "
+              "act as your device. Use it only on networks you trust.", 0);
+    b32 busy = p->urlid || p->id;
+    ImGui::BeginDisabled(busy);
+    b32 lan = ImGui::Button("Use my network");
+    ImGui::EndDisabled();
+    itemnamed(g, "phone lan");
+    itemtip("Sets [mobile] listen to *: Prospero then listens at every address of this computer. "
+            "The system's firewall may ask you to allow it");
+    if (lan) {
+        guiconfigset(g, "mobile", {}, "listen", "*");
+        p->urlid = g->nextid;
+        p->err   = {};
+    }
+    ImGui::Spacing();
+    ImGui::PushFont(stylefont(&g->fonts, STYLE_BOLD), 0);
+    phonetext("From anywhere, encrypted", 0);
+    ImGui::PopFont();
+    phonetext("Install Tailscale on this computer and on the device, then run this command here. "
+              "It prints an address:", 0);
     Buf c(&a, 64);
     print(&c, "tailscale serve --bg ");
     print(&c, p->port);
@@ -673,8 +708,7 @@ static b32 phonestepurl(Gui *g, Arena a, b32 enter, b32 fresh)
     itemnamed(g, "phone command");
     itemtip("Copy the command");
     ImGui::Unindent();
-    phonetext("An HTTPS proxy of your own does as well. Enter the address that brings a mobile "
-              "device here:", 0);
+    phonetext("Enter that address, or the one of an HTTPS proxy of your own:", 0);
     ImGui::SetNextItemWidth(-1);
     if (fresh) {
         ImGui::SetKeyboardFocusHere();
@@ -689,9 +723,8 @@ static b32 phonestepurl(Gui *g, Arena a, b32 enter, b32 fresh)
     if (enter && !good) {
         ImGui::SetKeyboardFocusHere(-1);  // Enter took it from the field
     }
-    phonetext("Kept as [mobile] url in your settings. It is https:// and a name, with a port if "
-              "it isn't 443, and nothing after that. For ssh from the device, it is "
-              "http://localhost and a port.", p->bad ? g->pal->amber : g->pal->dim);
+    phonetext("It starts with https:// and has nothing after the name, or the port if there is "
+              "one. Settings keep it as [mobile] url.", p->bad ? g->pal->amber : g->pal->dim);
     if (p->err.len) {
         phonetext(concat(&a, "Not saved: ", p->err), g->pal->bad);
     }
@@ -775,7 +808,7 @@ static b32 phonesteppair(Gui *g, Arena a, b32 enter)
         p->pairid = guiphonepair(g, 1);
     }
     ImGui::Spacing();
-    if (p->s && p->list.len) {
+    if (p->s && (p->list.len || p->open)) {
         b32 back = ImGui::Button("Back", v2(120*sc, 0));
         itemnamed(g, "phone back");
         if (back) {
@@ -799,6 +832,18 @@ static b32 phonestepshare(Gui *g, Arena a, b32 enter)
     ImGui::Spacing();
     if (p->why.len || !p->listens) {
         phonetext(phonestate(g, &a, &color), g->pal->amber);
+    } else if (p->open) {
+        if (p->openat != p->lan) {
+            Arena *m  = phonesmem(g, PHONES_OPEN_MEM);
+            p->openat = clone(m, p->lan);
+            p->openqr = qrencode(m, p->openat);
+        }
+        phonetext("Pairing is off, so anyone who can reach this computer on your network can do "
+                  "that. Scan this with your device's camera, or open the address:",
+                  g->pal->amber);
+        ImGui::Spacing();
+        drawqr(g, &p->openqr, 160*sc);
+        phonetext(p->lan, 0);
     } else {
         phonetext(concat(&a, concat(&a, "With ", phonenames(p, &a, 0)),
                          p->list.len==1 ? Str(", the device paired here.")
@@ -819,7 +864,8 @@ static b32 phonestepshare(Gui *g, Arena a, b32 enter)
         p->err     = {};
     }
     ImGui::SameLine();
-    if (ImGui::Button("Pair another mobile device")) {
+    if (ImGui::Button(p->list.len ? "Pair another mobile device###another"
+                                  : "Pair a mobile device###another")) {
         p->another = 1;
         p->err     = {};
     }
@@ -861,7 +907,7 @@ static i32 phonestep(GuiPhones *p)
     return p->came.len                                           ? PHONESTEP_DONE :
            (p->s && p->s->gone) || !p->got || p->fail.len || !p->page ? PHONESTEP_WAIT :
            !p->url.len                                           ? PHONESTEP_URL :
-           p->another || !p->list.len                            ? PHONESTEP_PAIR :
+           p->another || (!p->list.len && !p->open)              ? PHONESTEP_PAIR :
                                                                    PHONESTEP_SHARE;
 }
 
@@ -887,6 +933,10 @@ static void drawphonedialog(Gui *g)
         i32   step   = phonestep(p);
         b32   fresh  = step != p->step;
         f32   height = ImGui::GetWindowHeight();
+        if (step==PHONESTEP_SHARE && p->step==PHONESTEP_PAIR && p->another==0) {
+            phonecodedrop(g);  // none has to be paired any more, say
+            p->err = {};
+        }
         p->step   = step;
         p->center = fresh || height!=p->height;
         p->height = height;
@@ -946,8 +996,11 @@ static void drawunpair(Gui *g)
     Arena a     = g->frame;
     b32   enter = modalenter();
     phonetext(concat(&a, concat(&a, "Unpair ", p->unpairname), "?"), 0);
-    phonetext("It no longer gets here, and shows nothing of this computer's any more, until it "
-              "is paired again.", g->pal->dim);
+    phonetext(p->open ? Str("Pairing is off, so it still gets here from your network, as any other "
+                            "device does. Turn [mobile] pairing on to keep it out.")
+                      : Str("It no longer gets here, and shows nothing of this computer's any "
+                            "more, until it is paired again."),
+              p->open ? g->pal->amber : g->pal->dim);
     ImGui::Spacing();
     b32 go = ImGui::Button("Unpair", v2(120*sc, 0)) || enter;
     itemnamed(g, "unpair ok");

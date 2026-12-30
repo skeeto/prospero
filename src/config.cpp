@@ -579,8 +579,8 @@ static CfgKey cfgschema[] = {
      "Local services that sandboxed programs may reach, hidden otherwise: "
      "docker (and colima, lima, orbstack, podman), tmux (and screen, "
      "zellij), display (X11, Wayland), editors (their remote control), "
-     "tailscale (its settings, hidden once there is a [mobile] url or a paired "
-     "mobile device), dbus (Linux's session bus), windows (WSL's interop: "
+     "tailscale (its settings, hidden once there is a [mobile] url or listen, or "
+     "a paired mobile device), dbus (Linux's session bus), windows (WSL's interop: "
      "Windows programs), xpc (macOS's XPC services and Xcode's simulators, where "
      "network = full: Metal, hardware video and WebKit need them, but through "
      "them a command can run a program outside the sandbox)"},
@@ -1025,14 +1025,27 @@ static CfgKey cfgschema[] = {
      "its records kept for when it comes back"},
 
     {"mobile", "url", CFG_URL, "", {}, {}, "mobile",
-     "The https:// address at which your mobile devices reach this computer: "
-     "tailscale serve's, or that of a proxy of your own, passing requests on "
-     "to the port below. Unset, no mobile device can"},
+     "The address your mobile devices open, if it isn't the one in listen: "
+     "https:// and the name that tailscale serve prints, or that of a proxy "
+     "of your own. With neither url nor listen, no mobile device can connect"},
+    {"mobile", "listen", CFG_STRING, "", {}, {}, "mobile",
+     "For your own network, without HTTPS: this computer's address there, such "
+     "as 192.168.1.20, or * for all it has. Mobile devices on that network then "
+     "open http://ADDRESS:PORT. Anyone who can watch the network's traffic can "
+     "read what you share and act as your device, so use it only on a network "
+     "you trust"},
+    {"mobile", "pairing", CFG_BOOL, "true", {}, {}, "mobile",
+     "Whether a mobile device has to be paired, by scanning a code once. If not, "
+     "anyone who can reach the address in listen can read and steer the sessions "
+     "you share, with no check at all. With * that includes everyone on a VPN "
+     "that this computer is on. What comes by way of this computer itself, such as "
+     "through Tailscale's serve or a proxy that runs here, has to be paired "
+     "still. A proxy on another computer lets in everyone who can reach it"},
     {"mobile", "port", CFG_INT, "8731", {}, {}, "mobile",
-     "The port of 127.0.0.1 and ::1, this computer's own addresses, at which "
-     "Prospero takes the devices' requests. With a url set, or a mobile device "
-     "paired, it has the port for as long as it runs, so that no other program "
-     "can get them"},
+     "The port at which Prospero takes the devices' requests: on this computer "
+     "itself (127.0.0.1 and ::1), and at the address in listen. Once mobile "
+     "devices are set up, Prospero keeps the port for as long as it runs, so "
+     "that no other program can get what they send"},
     {"mobile", "ask_timeout", CFG_SECONDS, "600", {}, {}, "mobile",
      "Seconds that what the agent asks in a shared session waits at least, as "
      "you may have to get to your mobile device first; then it is denied, or a "
@@ -1928,6 +1941,8 @@ static i32 cfgjudge(CfgKey *k, Str v, b32 shared)
         return relayname(v) ? CFG_OK : CFG_BAD;
     } else if (k->kind=="mobile" && k->key=="url") {
         return phoneurl(v).ok ? CFG_OK : CFG_BAD;
+    } else if (k->kind=="mobile" && k->key=="listen") {
+        return listenaddr(v) ? CFG_OK : CFG_BAD;
     } else if (k->kind=="mobile" && k->key=="port") {
         Int n = parseint(v);
         return n.ok && n.val>0 && n.val<=65535 ? CFG_OK : CFG_BAD;
@@ -2095,10 +2110,11 @@ static Str cfgproblem(Arena *a, CfgKey *k, Str v, b32 shared)
     } else if (k->kind=="endpoint" && k->key=="integration_id") {
         return "expected a name of letters, digits, '.', '_' and '-', at most 64";
     } else if (k->kind=="mobile" && k->key=="url") {
-        return "expected https://NAME, or https://NAME:PORT, with no path: over "
-               "plain http anyone on the way could act as your mobile device, so "
-               "that is for http://localhost:PORT alone, where the device forwards "
-               "the port by ssh";
+        return "expected an address such as https://NAME or https://NAME:PORT, "
+               "with nothing after it";
+    } else if (k->kind=="mobile" && k->key=="listen") {
+        return "expected this computer's IPv4 address on your network, such as "
+               "192.168.1.20, or * for all of them";
     } else if (k->kind=="mobile" && k->key=="port") {
         return "expected a port, 1 to 65535";
     } else if (k->kind=="sessions" && k->key=="trash_days") {

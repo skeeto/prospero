@@ -226,7 +226,7 @@ function showtext(title, text, code) {
 
 const con = {
   ctl: null,     // what ends it
-  key: '',       // the phone's, as it was asked with
+  key: null,     // the phone's, as it was asked with: none if it needs none
   live: false,   // the server has greeted,
   since: 0,      // at this time
   heard: 0,      // when anything came last: by the clock, which goes on
@@ -404,11 +404,11 @@ setInterval(watch, 5000);
 async function wake() {
   if (document.hidden || (con.halt && con.halt.stays)) return;
   if ($('pairing')) {
-    if (await paired()) location.reload();  // by another tab, or the one it is paired with is back
+    if (await known()) location.reload();  // by another tab, or the one it is paired with is back
   } else if (cur.redo) {
     cur.redo = false;
     connect();
-  } else if (load('key', '') && (!con.ctl || Date.now() - con.heard > 25000)) {
+  } else if (con.key !== null && (!con.ctl || Date.now() - con.heard > 25000)) {
     con.tries = 0;
     reconnect();
   }
@@ -675,7 +675,8 @@ function showabout() {
        el('button', {textContent: 'A−', says: 'Smaller text', onclick: step(-1)}),
        el('button', {textContent: 'A+', says: 'Larger text', onclick: step(1)})),
     el('div', {}, el('span', {textContent: `${load('name', 'This device')}, Prospero ${version}`}),
-       el('button', {textContent: 'Unpair', onclick: () => sure('Unpair this device?',
+       load('key', '') && el('button', {
+         textContent: 'Unpair', onclick: () => sure('Unpair this device?',
           'It forgets the computer, and what you typed and didn\'t send. ' +
           'At the computer it stays in Settings, Mobile, until you remove it there.',
           'Unpair', () => { forget(); pairing(); })})));
@@ -1811,22 +1812,24 @@ async function start() {
   connect();
 }
 
-// Whether Prospero knows the phone by the key that it has, which may be
-// another Prospero's
-async function paired() {
+// Whether Prospero lets this phone in (400), or not (401): by the key that
+// it has, which may be another Prospero's, or with none, where phones
+// needn't be paired. 0 if it can't be asked now
+async function standing() {
   try {
-    return !!load('key', '') && (await post('do', {})).status === 400;  // else 401
+    return (await post('do', {})).status;
   } catch (e) {
-    return false;
+    return 0;
   }
 }
+const known = async () => await standing() === 400;
 
 // Whether the phone is to be paired: it isn't yet, or a code is given and
 // it isn't there
 async function needscode() {
   const code = givencode();
-  if (!code) return !load('key', '');
-  if (!await paired()) return true;
+  if (!code) return !load('key', '') && await standing() === 401;  // else it is tried again
+  if (!load('key', '') || !await known()) return true;
   codeused();
   if (hands) {
     sheet('Paired already', [

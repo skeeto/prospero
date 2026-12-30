@@ -786,7 +786,8 @@ class PhonePart(threading.Thread):
     TEXT", until its agent asks, "deny", until that turn ends, and
     "unshare". "kid TEXT" has the agent leave a subagent at work, which
     asks, and "go" has that ask again. "askkid TEXT" prompts it, until it
-    asks, and "denykid" denies that. "save" has the configuration change."""
+    asks, and "denykid" denies that. "lan SETTING" adds that to listen in
+    the configuration, and "lan" takes both away. "save" has the configuration change."""
 
     def __init__(self, port, host, ini):
         super().__init__(daemon=True)
@@ -818,6 +819,15 @@ class PhonePart(threading.Thread):
         if r["status"] != 200 or r["name"] != name:
             raise RuntimeError(f"{r}")
         self.phone = self.phone or fake_phone.Phone(self.port, r["key"], name, via=self.via)
+
+    def do_lan(self, extra):
+        """The settings that the window made for the network: with one
+        more, or gone."""
+        with_it = "listen = *\n" + extra + "\n" if extra else ""
+        text, n = re.subn(r"(?m)^listen *=.*\n", with_it, self.host.read(self.ini))
+        if n != 1:
+            raise RuntimeError(f"{n} times listen")
+        self.host.write(self.ini, text)
 
     def do_open(self, _):
         st = self.phone.stream()
@@ -898,7 +908,7 @@ class PhonePart(threading.Thread):
         """What went wrong, once the window is gone."""
         self.lines.put(None)
         self.join(60)
-        want = ["pair", "open", "prompt", "pair", "ask", "deny", "prompt", "ask", "deny",
+        want = ["lan", "lan", "pair", "open", "prompt", "pair", "ask", "deny", "prompt", "ask", "deny",
                 "kid", "denykid", "go", "denykid", "ask", "save", "deny",
                 "askkid", "prompt", "denykid", "unshare"]
         if not self.problems and self.did != want:

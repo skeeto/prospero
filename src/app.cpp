@@ -1237,12 +1237,15 @@ struct GuiPhones {
     Str             url;       //   [mobile] url, empty while phones have none
     i64             port;
     b32             listens;
+    b32             open;      //   none has to be paired that comes to this
+    Str             lan;       //   address, and those there now
+    Str             guests;
     b32             page;      //   the page that phones open is built in
     Str             why;       //   what is wrong
     i64             pairing;   //   until when a code is good, else 0
     Slice<GuiPhone> list;
-    Arena           mem[3];    // phonesmem's
-    byte           *base[3];
+    Arena           mem[4];    // phonesmem's
+    byte           *base[4];
 
     // The dialog
     b32             want;      // to be opened
@@ -1269,6 +1272,8 @@ struct GuiPhones {
     Str             code;      // the address with the code
     i64             until;     // epoch ms: it is good until then
     QrCode          qr;
+    Str             openat;    // or without pairing, the address, and its code
+    QrCode          openqr;
     i64             copyat;    // when the address was copied, sched µs
     Str             came;      // the phone that was paired with it
     i64             shareid;   // share {on} in flight
@@ -27729,8 +27734,29 @@ static DriveOp phonesops[] = {
     ROWMENU("Share with mobile"),
     PHONES("step|url"),
     {OP_SHOT, 0, 0, 0, 300, "phones-address"},
+    // On the user's own network: a click, then a code as with any address,
+    // or without pairing none, but the address
+    PRESS(T_NAMED, "phone lan", 300),
+    PHONES("step|pair"),
+    PHONES("code|good"),
+    {OP_WAIT, W_CFGVAL, 0, 0, 5000, "mobile  listen=*"},
+    PRESS(T_NAMED, "phone cancel", 400),
+    PHONESARE("step|closed"),
+    // The engine looks at the file as commands come, once a second at most
+    {OP_SAY, 0, 0, 0, 1500, "lan pairing = no"},
+    ROWMENU("Share with mobile"),
+    PHONES("open|1"),
+    PHONES("step|share"),
+    PHONES("asked|1"),
+    {OP_SHOT, 0, 0, 0, 500, "phones-open"},
+    PRESS(T_NAMED, "phone cancel", 400),
+    {OP_SAY, 0, 0, 0, 1500, "lan"},
+    ROWMENU("Share with mobile"),
+    PHONES("url|"),
+    PHONES("step|url"),
+    PHONESARE("shared|0"),
     // Not an address of the kind it has to be
-    {OP_TEXT, 0, 0, 0, 200, "http://phone.example"},
+    {OP_TEXT, 0, 0, 0, 200, "phone.example"},
     STROKE(GKEY_ENTER, 500),
     PHONESARE("step|url"),
     CMDKEY(GKEY_A, 100),
@@ -32587,6 +32613,8 @@ static b32 phonesis(Gui *g, Arena a, Str text)
         got = p->got ? p->url : got;
     } else if (want.head=="phones" || want.head=="on") {
         got = p->got ? phonenames(p, &a, want.head=="on") : got;
+    } else if (want.head == "open") {
+        print(&n, (i64)p->open);
     } else if (want.head == "asked") {
         print(&n, (i64)p->asked);
     } else if (want.head == "pairing") {

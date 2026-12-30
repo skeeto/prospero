@@ -332,7 +332,7 @@ How each system holds them differs a little:
   out of reach with `localhost`, as they lead beyond this computer, but
   on Windows, which cannot tell ports apart.
 - **The port of your [mobile devices](help:mobile)** (`[mobile]`), once it
-  has a `url` or a mobile device is paired, is kept from commands: on
+  has a `url` or `listen`, or a device is paired, is kept from commands: on
   macOS with each `network`, on Linux with `localhost`. Where another
   program has it all the same, as a command from before may, Prospero
   serves no mobile device, and says so. Nor can a command then change

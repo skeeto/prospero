@@ -41609,7 +41609,7 @@ def phone_pair(t):
     Prospero's as soon as there is a url for phones, and stays so."""
     h = t.headless(env=QUICK)
     try:
-        refused(t, h.call("phone.pair"), "set [mobile] url first")
+        refused(t, h.call("phone.pair"), "set [mobile] url or listen first")
         t.check(h.call("phones").get("phones") == [], "none, and no url")
         port = phoneconf(t)
         r = until(h, lambda r: r["listens"])  # the engine looks at the file now and then
@@ -42625,7 +42625,7 @@ def phone_port(t):
             st.ends("off")
             r = p.post("/stream", {})
             t.check(r["status"] == 503 and "switched off" in r["err"], f"nobody is served: {r}")
-            refused(t, h.call("phone.pair"), "set [mobile] url first")
+            refused(t, h.call("phone.pair"), "set [mobile] url or listen first")
             t.check(held(t, new), "it has the port still")
             t.host.write(t.config, conf)
             until(h, lambda r: r["url"])
@@ -42883,6 +42883,178 @@ def phone_box(t):
             t.check(rc == 0, f"headless exit {rc}")
     finally:
         srv.close()
+
+
+def ownaddr():
+    """This computer's address on its network, or None."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 9))
+            return s.getsockname()[0]
+        except OSError:
+            return None
+
+
+@scenario(bound=90)
+def phone_lantaken(t):
+    """Another program that has the port at the network's address, and
+    would get what phones send there, is found out with listen = * too, and
+    as the address comes only later, with a network. Then what comes by
+    loopback was served before."""
+    addr = via(t) or ownaddr()
+    if not addr or addr.startswith("127.") or not re.fullmatch(r"[\d.]+", addr):
+        raise Skip("no network, or a host known by its name alone")
+    port = fake_phone.freeport(via(t))
+    base = t.host.read(t.config)
+    for listen, late in (("*", 0), ("*", 1), (addr, 0), (addr, 1)):
+        what = f"listen = {listen}{', later' if late else ''}"
+        t.host.write(t.config, base + f"[mobile]\nlisten = {listen}\nport = {port}\n")
+        other = fake_phone.Taker(port, addr, via(t))
+        h = None
+        try:
+            h = t.headless(env={**QUICK, **({"PROSPERO_TEST_LISTEN_LATE": "1"} if late else {})})
+            r = until(h, lambda r: "why" in r)
+            t.check(not r["listens"] and "another program has port" in r.get("why", ""),
+                    f"{what}: {r}")
+            other.close()
+            other = None
+            t.check(until(h, lambda r: r["listens"], 20)["listens"] == 1, f"{what}: once it is gone")
+            t.check(listens(t, port, True, 10, to=addr), f"{what}: it is reached there")
+            t.check(held(t, port), f"{what}: and by loopback")
+            if not via(t):
+                try:
+                    fake_phone.Taker(port, addr).close()
+                except OSError:
+                    pass
+                else:
+                    t.check(False, f"{what}: and no other gets it now")
+        finally:
+            if other:
+                other.close()
+            rc = h.close() if h else 0
+        t.check(rc == 0, f"headless exit {rc}")
+
+
+class LanPhone(FarPhone):
+    """One on this computer's network, with nothing in front of Prospero:
+    its browser is at an address, or a site there, with a page of origin."""
+
+    def __init__(self, port, addr, key="", via=None, site=None, origin=None):
+        super().__init__(port, key, via=via, to=addr)
+        self.site   = site or f"{addr}:{port}"
+        self.origin = origin or f"http://{addr}:{port}"
+
+    def head(self, method, path, length, **headers):
+        return super().head(method, path, length, **{
+            "Host": self.site, "Origin": self.origin, "X_Forwarded_For": None,
+            "X_Forwarded_Host": None, "X_Forwarded_Proto": None, **headers})
+
+
+@scenario(bound=60)
+def phone_lan(t):
+    """[mobile] listen has Prospero listen on the network too, by http,
+    and makes the address that phones open. Who comes there has to be
+    paired, unless pairing is off, and even then what comes by loopback, or
+    from this computer itself, has to be. No site's page can ask anything
+    there, by whatever name it leads its own there."""
+    addr = via(t) or ownaddr()
+    if not addr or addr.startswith("127.") or not re.fullmatch(r"[\d.]+", addr):
+        raise Skip("no network, or a host known by its name alone")
+    port = fake_phone.freeport(via(t))
+    base = t.host.read(t.config)
+
+    def conf(listen, extra=""):
+        t.host.write(t.config, base + f"[mobile]\nlisten = {listen}\nport = {port}\n" + extra)
+
+    def lan(key="", **kw):
+        return LanPhone(port, addr, key, via=via(t), **kw)
+
+    for far in (True, False):
+        conf(addr)
+        h = t.headless(env={**QUICK, **({"PROSPERO_TEST_PHONE_FAR": "1"} if far else {})})
+        try:
+            r = until(h, lambda r: r["listens"])
+            t.check(r["listens"] and r["url"] == f"http://{addr}:{port}" and "open" not in r and
+                    "why" not in r, f"at the address: {r}")
+            t.check(held(t, port), "and on this computer")
+            r = lan().post("/stream", {})
+            t.check(r["status"] == 401, f"not without a key: {r}")
+            r = h.call("phone.pair")
+            t.check(r["url"] == f"http://{addr}:{port}/#{r['code']}", f"the code's address: {r}")
+            r = lan(r["code"]).post("/pair", {"name": "Pixel"})
+            t.check(r["status"] == 200, f"paired: {r}")
+            key, name = r["key"], r["name"]
+            st = lan(key).stream()
+            t.check(st.wait(lambda x: "hello" in x)["hello"]["phone"] == name, "it streams")
+
+            # At every address, and without pairing
+            conf("*", "pairing = false\n")
+            r = until(h, lambda r: r.get("open") and r["listens"])
+            t.check(r.get("open") == 1 and r["listens"] and r["url"] == f"http://{addr}:{port}" and
+                    r["guests"] == [], f"open: {r}")
+            conf("*", f"pairing = false\nurl = {SITE}\n")
+            r = until(h, lambda r: r["url"] == SITE)
+            t.check((r["url"], r["lan"]) == (SITE, f"http://{addr}:{port}"), f"both ways: {r}")
+            conf("*", "pairing = false\n")
+            until(h, lambda r: r["url"] != SITE)
+            t.check(held(t, port, 5), "still on this computer")  # it takes the port anew
+            st = lan(key).stream()
+            t.check(st.wait(lambda x: "hello" in x)["hello"]["phone"] == name,
+                    "a paired one is itself")
+            r = LanPhone(port, "127.0.0.1", via=via(t)).post("/stream", {})
+            t.check(r["status"] == 401, f"by loopback a key is needed: {r}")
+            r = lan().post("/do", {})
+            if not far:
+                t.check(r["status"] == 401, f"and so it is from this computer: {r}")
+                continue
+            t.check(r["status"] == 400, f"let in: {r}")
+            for bad in ("", "x"*43):
+                t.check(lan(bad).post("/do", {})["status"] == 400, "whatever its key")
+
+            # A site's page isn't, by any name
+            evil = "http://evil.example"
+            t.check(lan(origin=evil).post("/do", {})["status"] == 403, "another site's page")
+            t.check(lan(origin=evil, site="evil.example").post("/do", {})["status"] == 421,
+                    "nor by a name that leads here")
+
+            r = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)
+            sid = r["sid"]
+            t.check(h.call("share", sid=sid, on=1).get("ok") == 1, "shared, with none paired")
+            st = lan().stream(sid)
+            t.check(st.wait(lambda x: "hello" in x)["hello"]["phone"] == addr, "by its address")
+            r = until(h, lambda r: r.get("guests"))
+            t.check(r["guests"] == [addr], f"it is told of: {r}")
+            r = lan().post("/do", {"do": "prompt", "sid": sid, "text": "Say hello", "once": "a1"})
+            t.check(r["status"] == 200 and r.get("ok"), f"it prompts: {r}")
+            h.wait(lambda e: e.get("ev") == "user" and e.get("sid") == sid)
+
+            conf("*")
+            until(h, lambda r: "open" not in r)
+            st.ends("unpaired", 10)
+            t.check(lan().post("/do", {})["status"] == 401, "until pairing is on again")
+
+            t.host.write(t.config, base + f"[mobile]\nurl = {SITE}\nport = {port}\n")
+            until(h, lambda r: r["url"] == SITE and r["listens"])
+            t.check(held(t, port, 5) and listens(t, port, False, 5, to=addr),
+                    "without listen, on this computer alone")
+        finally:
+            rc = h.close()
+        t.check(rc == 0, f"headless exit {rc}")
+
+    # One that this computer doesn't have
+    conf("192.0.2.77")
+    h = t.headless(env=QUICK)
+    try:
+        r = until(h, lambda r: r["listens"])
+        t.check(r["listens"] and "192.0.2.77 ([mobile] listen)" in r.get("why", ""), f"{r}")
+        t.check(held(t, port), "what comes by loopback is served all the same")
+        refused(t, h.call("phone.pair"), "doesn't have the address")
+        t.host.write(t.config, base + f"[mobile]\nurl = {SITE}\nlisten = 192.0.2.77\nport = {port}\n")
+        until(h, lambda r: r["url"] == SITE)
+        t.check(h.call("phone.pair").get("ok") == 1, "and phones are paired there")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 @scenario(bound=60)

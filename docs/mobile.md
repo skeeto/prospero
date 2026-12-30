@@ -6,14 +6,26 @@ serves the page itself: there is no app, no account, and no server of
 anybody else's. Help has a page on setting it up and using it (Mobile).
 This one is on how it works, and what keeps it yours.
 
+On a network that you trust, two lines are enough:
+
+    [mobile]
+    listen = *
+
+Right-click a session, pick Share with mobile, and scan the QR code with
+the device. That is plain HTTP: anyone who can watch the network's traffic
+can read what you share and act as your device. To go without the QR code
+as well, add `pairing = no`. Then anyone who can reach the address can
+read and steer the sessions you share, with no check at all.
+
+From anywhere, and encrypted, it takes something in front that speaks
+HTTPS. With Tailscale on both the computer and the device, run
+
     $ tailscale serve --bg 8731
 
-brings a mobile device to the page over HTTPS, in your own Tailscale
-network. An HTTPS proxy of your own does too, or `ssh -L
-8731:127.0.0.1:8731` from a mobile device with a terminal, which needs no
-HTTPS (`[mobile] url = http://localhost:8731`). Share with mobile, in a
-session's menu, asks for the address the first time, keeps it as `[mobile]
-url`, and pairs the device by a QR code. On an iPhone, Safari and the page
+and give the address it prints as `[mobile] url`, or enter it when Share
+with mobile asks (it doesn't once `listen` is set). An HTTPS proxy of your own works too, and so does `ssh
+-L 8731:127.0.0.1:8731` from a device with a terminal, with `url =
+http://localhost:8731`. On an iPhone, Safari and the page
 it added to the Home Screen share nothing, so each is paired for itself,
 with a code of its own, which Safari offers to copy for the other.
 `prospero mobile` lists the paired mobile devices, and `prospero mobile
@@ -26,11 +38,15 @@ it offers no sharing.
 
 ## Who gets in
 
-The server (`src/phoneserve.cpp`) listens on 127.0.0.1 and ::1 alone,
-and speaks HTTP/1.1 (`src/httpreq.cpp`): what isn't plainly a request is
+The server (`src/phoneserve.cpp`) listens on 127.0.0.1 and ::1, and on
+other addresses only if `[mobile] listen` names one, or all with `*`. It
+speaks HTTP/1.1 (`src/httpreq.cpp`): what isn't plainly a request is
 refused rather than guessed at. A request must name the host of `[mobile]
 url`, or this computer, and where the browser says which page sent it
-(`Origin`), that must be the server's own.
+(`Origin`), that must be the server's own. With `listen` a request may
+name an IPv4 address too. It may not name any other host, so no web site
+can point a name of its own at this computer and have your browser ask
+things here.
 
 A mobile device is paired once. The dialog shows a code of 16 random
 bytes, in the fragment of an address (`https://.../#CODE`), which a
@@ -40,10 +56,21 @@ gets a key of 32 random bytes, which its browser stores and sends with
 each request in a header of its own, never as a cookie, so that no other
 page can have it sent. The computer keeps only the key's SHA-256, in a
 file for each device (`phones/` in the state directory). Without the file
-the key opens nothing, and a stream that is open ends. The page then shows
+the key opens nothing, and a stream that is open ends. (With `pairing =
+no` the device still gets in from your network, as any other does.) The page then shows
 nothing of a session any more. It keeps the key, though, and what was
 typed and not sent, as it may have met another Prospero at that port,
 until it is paired again, or unpaired on the device itself.
+
+`pairing = no` lets in whoever comes to the address in `listen` from
+another computer, known by its address. It doesn't apply to requests from
+this computer itself, whichever address they go to, nor to what arrives at
+127.0.0.1, which includes Tailscale's and a proxy's: those still need a
+key. Otherwise a command of the agent's could approve what its own agent
+asks. A container or virtual machine on this computer has an address of its
+own, though, and counts as another computer. So does a machine that passes
+a request on: a proxy, an ssh host, a router that forwards a port. And with
+`*`, so does everyone on a VPN that this computer is on.
 
 What passes the requests on sees them as they are. `tailscale serve`
 does so on this computer itself, so nobody between it and the device can
@@ -105,7 +132,7 @@ deleted, and once no mobile device has had it open for a day.
 ## The port
 
 Whatever has the port gets the devices' keys, so Prospero has it from the
-moment there is a `[mobile] url`, or a mobile device is paired, for as
+moment there is a `[mobile] url` or `listen`, or a mobile device is paired, for as
 long as it runs, whether anything is shared or not. It has the port for
 itself alone or not at all: finding another program there, it serves no
 mobile device, says so, and marks the devices paired until then, whose

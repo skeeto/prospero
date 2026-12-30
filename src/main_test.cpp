@@ -1220,13 +1220,16 @@ static b32 os_loopback(Os *, Mailbox *, u32, u64, i32, Str, i32 *) { return 0; }
 static Conn *os_connect(Os *, Arena, Str, Mailbox *, u64) { return 0; }
 static b32   os_listening(Os *, Arena, Str) { return 0; }
 
-static Listener *os_listenport(Os *os, i32 port, iz lock, Mailbox *, u64, i32, b32 *used)
+static Listener *os_listenport(Os *os, i32 port, iz lock, Mailbox *, u64, i32, b32 *used,
+                               u32)
 {
     *used         = os->portbusy;
     os->listening = *used || os->portfault ? 0 : port;
     os->portlock  = os->listening ? lock : -1;
     return os->listening ? (Listener *)os : 0;
 }
+
+static b32 os_listenused(Os *, Listener *) { return 0; }
 
 static void os_unlisten(Os *os, Listener *)
 {
@@ -1259,6 +1262,9 @@ static b32 os_connwrite(Os *, Conn *c, Str s)
     return 1;
 }
 
+static u32  os_connfar(Os *, Conn *) { return 0; }
+static u32  os_lanaddr(Os *) { return 0xc0a80114; }  // 192.168.1.20
+static b32  os_addrours(Os *, u32) { return 1; }
 static iz   os_connqueued(Os *, Conn *c) { return c ? c->queued : 0; }
 static void os_connclose(Os *, Conn *c)  { if (c) c->closed = 1; }
 static Detached os_detach(Os *, Arena, Slice<Str>, Str, Str) { return {}; }

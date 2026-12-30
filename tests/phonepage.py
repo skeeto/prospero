@@ -637,6 +637,44 @@ def draws(r):
     p.until("$('latest').hidden && cur.state.end", "its end again")
 
 
+@case
+def lan(r):
+    """By plain http at an address of the network, which no browser takes
+    for a secure place, and with no pairing: the page shows what is shared
+    at once, prompts it, and asks for a code once pairing is on again."""
+    p, t = r.p, r.t
+    addr = scenarios.ownaddr()
+    if not addr:
+        return
+    port = fake_phone.freeport()
+    r.h.close()
+    conf = t.host.read(t.config)
+    base = conf[:conf.index("[mobile]")] + f"[mobile]\nlisten = {addr}\nport = {port}\n"
+    t.host.write(t.config, base + "pairing = no\n")
+    r.env["PROSPERO_TEST_PHONE_FAR"] = "1"
+    r.h = t.headless(env=r.env)
+    r.url = f"http://{addr}:{port}"
+    r.known.append("Cross-Origin-Opener-Policy")  # which it ignores there
+    sid = r.session("Show everything")
+    scenarios.until(r.h, lambda x: x["listens"])
+    p.go(r.url)
+    r.rests(sid)
+    r.check(p.js("isSecureContext") is False, "no secure place")
+    r.check(p.js("!$('pairing')"), "no code is asked for")
+    r.say("Say hello again")
+    r.rests(sid, turns=2)
+    r.drawn()
+    p.js("opendrawer(); 1")
+    r.check(p.js("!$('about').innerText.includes('Unpair')"), "nothing to unpair")
+    t.host.write(t.config, base)
+    scenarios.until(r.h, lambda x: not x.get("open"))
+    p.until("document.querySelector('#pairing form')", "it is to be paired now")
+    t.host.write(t.config, base + "pairing = no\n")
+    scenarios.until(r.h, lambda x: x.get("open"))
+    p.js("wake(); 1")
+    r.rests(sid, turns=2)
+
+
 @case(before="delete window.OffscreenCanvas;")
 def thread(r):
     """Where a worker can't draw, the page's own thread does."""

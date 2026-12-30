@@ -638,8 +638,24 @@ static void      os_connclose(Os *, Conn *);
 // any more, a moment after the last was closed. Null on failure, explained
 // by os_lasterr, with *used set if that is as another program has the
 // port: then the lock is the caller's still.
+//
+// With addr it listens for other computers too: at that IPv4 address of
+// this one, or at each that it has or will have (LISTEN_ANY). It is no
+// failure if this one doesn't have the address now: the listener looks
+// every few seconds, and takes it up once it does.
+enum : u32 { LISTEN_ANY = 0xffffffff };
 static Listener *os_listenport(Os *, i32 port, iz lock, Mailbox *, u64 first, i32 most,
-                               b32 *used);
+                               b32 *used, u32 addr);
+// Whether another program turned out to have the port at an address that
+// came later. It pokes the mailbox then, and the listener is to be closed.
+static b32       os_listenused(Os *, Listener *);
+// The IPv4 address of the other computer that a port's connection came
+// from, or 0 if it came from this one, by whichever of its addresses.
+static u32       os_connfar(Os *, Conn *);
+// This computer's IPv4 address on its network, rather than on a VPN, or 0
+// without one. And whether an IPv4 address is one of this computer's.
+static u32       os_lanaddr(Os *);
+static b32       os_addrours(Os *, u32 addr);
 // The bytes for a port's connection that its peer's system hasn't taken
 // yet, or where that can't be told (Windows), this one's.
 static iz        os_connqueued(Os *, Conn *);

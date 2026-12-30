@@ -734,7 +734,7 @@ asks; Windows cannot tell ports apart. So there, and on macOS whatever
 the network, the port of `[mobile]` is kept from commands too: what has it
 gets the mobile devices' keys. Prospero has it for itself alone or not at all,
 and tells you where another program has it, such as a command that began
-before there was a `url`. Tailscale's settings, by which a command could
+before there was a `url` or `listen`. Tailscale's settings, by which a command could
 have what mobile devices send brought to its own port instead (`tailscale
 serve`), are then hidden too, on every network, unless `services` names
 `tailscale`. macOS' Tailscale takes them on a port, a new one each time it

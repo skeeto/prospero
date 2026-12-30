@@ -1604,7 +1604,7 @@ static void test_phonespair(Test *t)
     ptcmd(&p, 15, CMD_PHONEPAIR, "{}");
     p.ph->want.urllen = 0;
     ptick(&p);
-    expect(t, "phonespair.no.url", ptgot(&p), "phones, 15 no: set [mobile] url first: the https "
+    expect(t, "phonespair.no.url", ptgot(&p), "phones, 15 no: set [mobile] url or listen first, the "
            "address at which mobile devices reach this computer");
     p.ph->cfgread = 0;
     ptick(&p);

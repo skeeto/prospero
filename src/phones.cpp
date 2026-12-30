@@ -244,6 +244,31 @@ static b32 phonewrite(PhoneFiles *f, Arena scratch, Phone p)
     return os_writemode(f->os, scratch, path, data, 0600);
 }
 
+// A phone that isn't paired, let in from its address where none has to be
+// ([mobile] pairing): that is its name, and with marks around it its id,
+// which no paired phone has.
+static Phone phoneguest(Arena *a, u32 addr)
+{
+    Phone p = {};
+    Buf   b(a, PHONE_IDLEN);
+    putbyte(&b, '~');
+    printipv4(&b, addr);
+    iz end = b.len;
+    while (b.len < PHONE_IDLEN) {
+        putbyte(&b, '~');
+    }
+    p.id   = finish(&b);
+    p.name = takehead(p.id, end);
+    p.name = cuthead(p.name, 1);
+    return p;
+}
+
+// The name of such a phone by its id, or null if it is a paired one's.
+static Str guestname(Str id)
+{
+    return startswith(id, "~") ? cut(cuthead(id, 1), '~').head : Str{};
+}
+
 struct PhoneNew {
     Phone phone;
     Str   key;  // the phone's to keep: this computer doesn't

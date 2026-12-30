@@ -17,6 +17,8 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>  // getaddrinfo
+#include <ifaddrs.h>
+#include <net/if.h>  // IFF_UP
 #include <netinet/in.h>
 #include <netinet/tcp.h>  // TCP_NODELAY, TCP_KEEPINTVL
 #include <poll.h>
@@ -3951,15 +3953,25 @@ struct Conn {
     u8         buf[CONN_BUFLEN];
 };
 
+enum : i32 {
+    LAN_MAX = 32,           // of this computer's addresses
+    LISTENS = 5 + LAN_MAX,
+};
+
 struct Listener {
     i32                refs;   // atomic: the owner, the thread, and each of
                                // a port's connections
-    i32                fds[4]; // a port's: 127.0.0.1 and ::1, then those
-                               // that only hold it, -1 for none
+    i32                fds[LISTENS];  // a port's: 127.0.0.1 and ::1, two that
+                                      // only hold it, and other addresses,
+                                      // -1 for none
     Event              stop;
     Mailbox           *mbox;
     u64                nextid;
     i32                most;   // a port's connections at once
+    i32                port;
+    u32                at;     // where it listens for others (os_listenport)
+    u32                has[LAN_MAX];  // the addresses of the last of fds
+    b32                used;   // atomic: os_listenused's
     iz                 lock;   // a port's, or -1
     struct sockaddr_un addr;   // as given, through any link, or no path: a port
 };
@@ -4169,6 +4181,88 @@ static Conn *newconn(Os *os, i32 fd, Mailbox *mbox, u64 id, b32 announce, Listen
     connrelease(c);
     errno = EAGAIN;
     return 0;
+}
+
+// A socket can be bound to it, then.
+static b32 os_addrours(Os *, u32 addr)
+{
+    struct sockaddr_in sa = {};
+    sa.sin_family      = AF_INET;
+    sa.sin_addr.s_addr = htonl(addr);
+    i32 fd = socket(AF_INET, SOCK_DGRAM, 0);
+    b32 r  = fd<0 || !bind(fd, (struct sockaddr *)&sa, sizeof(sa)) || errno!=EADDRNOTAVAIL;
+    if (fd >= 0) {
+        close(fd);
+    }
+    return r;
+}
+
+static u32 os_connfar(Os *os, Conn *c)
+{
+    struct sockaddr_in at = {}, by = {};
+    socklen_t n = sizeof(at), m = sizeof(by);
+    if (getsockname(c->fd, (struct sockaddr *)&at, &n) || at.sin_family!=AF_INET ||
+            getpeername(c->fd, (struct sockaddr *)&by, &m) || by.sin_family!=AF_INET) {
+        return 0;
+    }
+    u32 here = ntohl(at.sin_addr.s_addr);
+    u32 peer = ntohl(by.sin_addr.s_addr);
+    if (here>>24==127 || peer>>24==127) {
+        return 0;
+    }
+    return getenv("PROSPERO_TEST_PHONE_FAR") || !os_addrours(os, peer) ? peer : 0;
+}
+
+// This computer's IPv4 addresses but for 127.0.0.1, or with lan, those
+// that its networks give it: not a VPN's (point to point), nor one that it
+// made up itself, nor where no cable is. -1 if they can't be told.
+static i32 hostaddrs(u32 (&addrs)[LAN_MAX], b32 lan)
+{
+    i32 n = 0;
+    struct ifaddrs *list = 0;
+    if (getifaddrs(&list)) {
+        return -1;
+    }
+    for (struct ifaddrs *f = list; f && n < LAN_MAX; f = f->ifa_next) {
+        if (!f->ifa_addr || f->ifa_addr->sa_family!=AF_INET || !(f->ifa_flags & IFF_UP) ||
+                (lan && (!(f->ifa_flags & IFF_RUNNING) ||
+                         (f->ifa_flags & (IFF_LOOPBACK|IFF_POINTOPOINT))))) {
+            continue;
+        }
+        struct sockaddr_in sa;
+        copybytes(&sa, f->ifa_addr, sizeof(sa));
+        u32 addr = ntohl(sa.sin_addr.s_addr);
+        if (addr && addr>>24!=127 && !(lan && addr>>16==0xa9fe)) {  // 169.254
+            addrs[n++] = addr;
+        }
+    }
+    freeifaddrs(list);
+    return n;
+}
+
+static u32 os_lanaddr(Os *)
+{
+    struct sockaddr_in sa = {};
+    socklen_t n = sizeof(sa);
+    sa.sin_family      = AF_INET;
+    sa.sin_port        = htons(9);
+    sa.sin_addr.s_addr = htonl(0xc0000201);  // 192.0.2.1, nobody's: UDP sends
+                                             // nothing as it connects
+    i32 fd = socket(AF_INET, SOCK_DGRAM, 0);
+    b32 ok = fd>=0 && !connect(fd, (struct sockaddr *)&sa, sizeof(sa)) &&
+             !getsockname(fd, (struct sockaddr *)&sa, &n);
+    if (fd >= 0) {
+        close(fd);
+    }
+    u32 route = ok ? ntohl(sa.sin_addr.s_addr) : 0;
+    u32 addrs[LAN_MAX];
+    i32 count = hostaddrs(addrs, 1);
+    for (i32 i = 0; i < count; i++) {
+        if (addrs[i] == route) {
+            return route;
+        }
+    }
+    return count>0 ? addrs[0] : route;
 }
 
 static iz os_connqueued(Os *, Conn *c)
@@ -4492,26 +4586,39 @@ static void listentake(Listener *l, Os *os, i32 from, b32 port)
     newconn(os, fd, l->mbox, ++l->nextid, 1, port ? l : 0);
 }
 
+static void listenlook(Listener *l);
+
 static void listenthread(void *arg)
 {
     Listener *l    = (Listener *)arg;
     b32       port = !l->addr.sun_path[0];
     Os        os   = {};
+    #ifdef __APPLE__
+    b32 looks = l->at != 0;
+    #else
+    b32 looks = l->at && l->at!=LISTEN_ANY;  // else one socket has them all
+    #endif
+    i64 lookat = monotonic();
     for (;;) {
-        struct pollfd fds[3] = {};  // -1 is passed over
+        i64 now = looks ? monotonic() : 0;
+        if (looks && now>=lookat) {
+            listenlook(l);
+            lookat = now + 5*1000000;
+        }
+        struct pollfd fds[1+LISTENS] = {};  // -1 is passed over
         fds[0].fd     = (i32)l->stop.h[0];
         fds[0].events = POLLIN;
-        fds[1].fd     = l->fds[0];
-        fds[1].events = POLLIN;
-        fds[2].fd     = l->fds[1];
-        fds[2].events = POLLIN;
-        if (poll(fds, countof(fds), -1) < 0) {
+        for (i32 i = 0; i < LISTENS; i++) {
+            fds[i+1].fd     = i==2 || i==3 ? -1 : l->fds[i];
+            fds[i+1].events = POLLIN;
+        }
+        if (poll(fds, countof(fds), looks ? (int)((lookat-now)/1000)+1 : -1) < 0) {
             if (errno == EINTR) continue;
             break;
         } else if (fds[0].revents) {
             break;
         }
-        for (i32 i = 0; i < 2; i++) {
+        for (i32 i = 0; i < LISTENS; i++) {
             if (fds[i+1].revents) {
                 listentake(l, &os, l->fds[i], port);
             }
@@ -4522,15 +4629,18 @@ static void listenthread(void *arg)
 }
 
 // A listener on a socket bound to an address, or on a port's (sa without
-// a path), its thread started: the first of fds and the second, if that
-// isn't -1, listen. Null on failure, the sockets closed and the first
+// a path), its thread started: each of fds listens that isn't -1, but for
+// the third and the fourth. Null on failure, the sockets closed and the first
 // one's file gone.
-static Listener *newlistener(Os *os, i32 (&fds)[4], struct sockaddr_un sa, Mailbox *mbox,
-                             u64 first, i32 most)
+static Listener *newlistener(Os *os, i32 (&fds)[LISTENS], struct sockaddr_un sa, Mailbox *mbox,
+                             u64 first, i32 most, i32 port = 0, u32 at = 0, u32 *has = 0)
 {
-    Listener *l = (Listener *)malloc(sizeof(Listener));
-    if (listen(fds[0], 64) || (fds[1]>=0 && listen(fds[1], 64)) || !l ||
-            !os_eventinit(&l->stop)) {
+    Listener *l = (Listener *)calloc(1, sizeof(Listener));
+    b32       ok = l!=0;
+    for (i32 i = 0; ok && i < LISTENS; i++) {
+        ok = i==2 || i==3 || fds[i]<0 || !listen(fds[i], 64);
+    }
+    if (!ok || !os_eventinit(&l->stop)) {
         i32 save = l ? errno : ENOMEM;
         if (sa.sun_path[0]) {
             unlink(sa.sun_path);
@@ -4547,6 +4657,11 @@ static Listener *newlistener(Os *os, i32 (&fds)[4], struct sockaddr_un sa, Mailb
     l->mbox   = mbox;
     l->nextid = first;
     l->most   = most;
+    l->port   = port;
+    l->at     = at;
+    if (has) {
+        copybytes(l->has, has, sizeof(l->has));
+    }
     if (!os_thread(os, listenthread, l)) {
         if (sa.sun_path[0]) {
             unlink(sa.sun_path);
@@ -4588,21 +4703,27 @@ static Listener *os_listen(Os *os, Arena scratch, Str endpoint, Mailbox *mbox)
         }
     }
     chmod(sa.sun_path, 0600);
-    i32 fds[4] = {fd, -1, -1, -1};
+    i32 fds[LISTENS] = {fd};
+    for (i32 i = 1; i < LISTENS; i++) {
+        fds[i] = -1;
+    }
     return newlistener(os, fds, sa, mbox, 0, 0);
 }
 
-// A socket bound to a port of 127.0.0.1 or ::1, or with any of every
-// address, or -1. The former isn't had where another is bound to the
+// A socket bound to a port of 127.0.0.1 (or v4addr) or ::1, or with any of
+// every address, or -1. The former isn't had where another is bound to the
 // same, or connected from it, whosever it is. It never waits in accept,
 // for a connection that is gone again since poll told of it: the
 // listener's other socket has its own.
-static i32 portsocket(i32 family, i32 port, b32 any)
+//
+// With shares it is had though this program is at every address already,
+// but still not where another is at the same one (macOS).
+static i32 portsocket(i32 family, i32 port, b32 any, u32 v4addr = INADDR_LOOPBACK, b32 shares = 0)
 {
     struct sockaddr_in  v4 = {};
     struct sockaddr_in6 v6 = {};
     v4.sin_family      = AF_INET;
-    v4.sin_addr.s_addr = htonl(any ? INADDR_ANY : INADDR_LOOPBACK);
+    v4.sin_addr.s_addr = htonl(any ? INADDR_ANY : v4addr);
     v4.sin_port        = htons((uint16_t)port);
     v6.sin6_family     = AF_INET6;
     v6.sin6_addr       = any ? in6addr_any : in6addr_loopback;
@@ -4624,7 +4745,7 @@ static i32 portsocket(i32 family, i32 port, b32 any)
         setsockopt(fd, IPPROTO_IPV6, IPV6_FREEBIND, &one, sizeof(one));
         #endif
     }
-    if (any) {
+    if (any || shares) {
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     }
     if (bind(fd, sa, len) || fcntl(fd, F_SETFL, O_NONBLOCK)) {
@@ -4636,8 +4757,78 @@ static i32 portsocket(i32 family, i32 port, b32 any)
     return fd;
 }
 
+// Have a socket at each address where a port's listener is for others: at
+// that one, or on macOS at each that this computer has now. There, who is
+// at one address alone gets what comes to it, though another is at every
+// address. Late is while it listens. Returns 0 on failure, but not if this
+// computer doesn't have an address, or not any more.
+static b32 listenaddrs(i32 *fds, u32 *has, i32 port, u32 addr, b32 late)
+{
+    u32 want[LAN_MAX] = {addr};
+    i32 count  = addr != 0;
+    b32 shares = 0;
+    #ifdef __APPLE__
+    shares = late;
+    count  = addr==LISTEN_ANY ? hostaddrs(want, 0) : addr && os_addrours(0, addr);
+    if (count < 0) {
+        return 1;  // not to be told now
+    }
+    #else
+    if (addr == LISTEN_ANY) {
+        return 1;
+    }
+    #endif
+    for (i32 i = 0; i < LAN_MAX; i++) {
+        b32 there = 0;
+        for (i32 j = 0; j < count; j++) {
+            there |= want[j] == has[i];
+        }
+        if (fds[i]>=0 && !there) {
+            close(fds[i]);
+            fds[i] = -1;
+        }
+    }
+    for (i32 j = 0; j < count; j++) {
+        i32 slot = -1;
+        b32 held = 0;
+        for (i32 i = 0; i < LAN_MAX; i++) {
+            held |= fds[i]>=0 && has[i]==want[j];
+            slot  = fds[i]<0 && slot<0 ? i : slot;
+        }
+        if (held || slot<0) {
+            continue;
+        }
+        i32 fd = portsocket(AF_INET, port, 0, want[j], shares);
+        if (fd<0 && errno!=EADDRNOTAVAIL) {
+            return 0;
+        } else if (fd>=0 && late && listen(fd, 64)) {
+            i32 save = errno;
+            close(fd);
+            errno = save;
+            return 0;
+        }
+        fds[slot] = fd;
+        has[slot] = want[j];
+    }
+    return 1;
+}
+
+// Follow this computer's addresses, as networks come and go.
+static void listenlook(Listener *l)
+{
+    if (!listenaddrs(l->fds+5, l->has, l->port, l->at, 1) && errno==EADDRINUSE &&
+            !__atomic_exchange_n(&l->used, 1, __ATOMIC_RELAXED)) {
+        mailpoke(l->mbox);
+    }
+}
+
+static b32 os_listenused(Os *, Listener *l)
+{
+    return __atomic_load_n(&l->used, __ATOMIC_RELAXED);
+}
+
 static Listener *os_listenport(Os *os, i32 port, iz lock, Mailbox *mbox, u64 first, i32 most,
-                               b32 *used)
+                               b32 *used, u32 addr)
 {
     // Linux lets nobody else bind the port, at every address either,
     // while this listens. macOS does: there the port is had at every
@@ -4647,15 +4838,29 @@ static Listener *os_listenport(Os *os, i32 port, iz lock, Mailbox *mbox, u64 fir
     #else
     enum { N = 2 };
     #endif
-    i32 fds[4] = {-1, -1, -1, -1};
-    b32 ok     = 1;
+    i32 fds[LISTENS];
+    for (i32 i = 0; i < LISTENS; i++) {
+        fds[i] = -1;
+    }
+    #ifdef __APPLE__
+    u32 v4 = INADDR_LOOPBACK;
+    #else
+    u32 v4 = addr==LISTEN_ANY ? INADDR_ANY : INADDR_LOOPBACK;
+    #endif
+    u32 has[LAN_MAX] = {};
+    u32 now = !first && getenv("PROSPERO_TEST_LISTEN_LATE") ? 0 : addr;
+    b32 ok  = listenaddrs(fds+5, has, port, now, 0);  // before those at every address
     for (i32 i = 0; ok && i < N; i++) {
         i32 family = i&1 ? AF_INET6 : AF_INET;
-        fds[i] = portsocket(family, port, i>=2);
+        fds[i] = portsocket(family, port, i>=2, v4);
         ok = fds[i]>=0 || (family==AF_INET6 && (errno==EAFNOSUPPORT || errno==EPROTONOSUPPORT ||
                                                 errno==EADDRNOTAVAIL));  // no IPv6 here
     }
-    Listener *l = ok ? newlistener(os, fds, {}, mbox, first, most) : 0;
+    if (ok && addr==LISTEN_ANY) {
+        fds[4] = fds[2];  // the one that holds them all listens, on macOS
+        fds[2] = -1;
+    }
+    Listener *l = ok ? newlistener(os, fds, {}, mbox, first, most, port, addr, has) : 0;
     *used = !l && errno==EADDRINUSE;
     if (l) {
         l->lock = lock;  // looked at only once this reference is gone too

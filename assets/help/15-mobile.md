@@ -9,53 +9,106 @@ shared by itself.
 
 ## Setting it up
 
-The page is served on this computer alone, at port 8731, so something
-has to bring the device there, over HTTPS. Tailscale is the simplest.
-Install it on this computer and on the device, sign in to the same
-account on both, then run this here:
+Right-click a session in the sidebar and pick Share with mobile. The
+first time, Prospero asks how your device gets to this computer. There
+are two ways.
 
-```sh
-tailscale serve --bg 8731
+### On your own network
+
+Your device and this computer are on the same Wi-Fi or local network, and
+you trust it. Click Use my network, then scan the QR code with your
+device's camera, open the page and give the device a name.
+
+To set it up in the settings file instead:
+
+```ini
+[mobile]
+listen = *
 ```
 
-It prints the address your mobile device will use, such as
-`https://mac.tailnet-name.ts.net`. Only devices of your own Tailscale
-network reach it, and it stays, over restarts too, until you run
-`tailscale serve reset`. The first time, it may print a link instead,
-where you turn HTTPS on for your network. If Funnel is offered there as
-well, leave it off: that would put the address on the open internet.
+With `*`, Prospero listens at every address of this computer. To choose
+one, put it there instead, such as `listen = 192.168.1.20`
+([`listen`](settings:mobile#listen)). If the page doesn't open, see
+whether this computer's firewall blocks Prospero.
 
-On a Mac, take the app from Tailscale's own site, not the App Store's:
-commands can be kept from the settings of that one alone
-([Network](help:permissions#network)). The `tailscale` command comes
-from its Settings, under CLI integration.
+This uses plain HTTP, without encryption. Anyone who can watch the
+network's traffic can read what you share, and act as your device. That's
+fine at home, but not on public Wi-Fi.
 
-Then right-click a session in the sidebar and pick Share with mobile.
-The first time, a dialog asks for that address, which it keeps as
-[`[mobile] url`](settings:mobile#url), and then shows a QR code. Scan it
-with the device's camera and open the page it finds. The page asks for a
-name for the device, which pairs it, and the session is there. Later
-sessions take a click on Share, with no code.
+**To skip the QR code**, turn pairing off
+([`pairing`](settings:mobile#pairing)):
 
-A code is good for one mobile device, for two minutes. For a mobile device
-that can't scan it, Copy the address copies the address that the code
-holds. Whoever opens that first is paired, so send it only where nobody
-else reads it.
+```ini
+[mobile]
+listen = *
+pairing = no
+```
 
-**On an iPhone**, add the page to the Home Screen from Safari's Share
-menu, perhaps under More, if you want to keep it: Safari forgets what a
-page has kept, pairing included, once you haven't opened it for a week.
-To Prospero the page on the Home Screen is another mobile device, which
-needs a code of its own: scan one, tap Copy the code in Safari, and paste
-it on the Home Screen's page. The page needs iOS 16 or later, and on
-Android a browser that is up to date.
+Any device on your network then only has to open
+`http://192.168.1.20:8731`, with this computer's address in it. The
+dialog shows that address, and Settings → Mobile does too. There is no
+password: anyone who can reach that address can read the sessions you
+share and tell their agents what to do. Never make it reachable from the
+internet.
 
-**Without Tailscale**, an HTTPS proxy of your own does as well, in front
-of `http://127.0.0.1:8731`. So does ssh, with no HTTPS, from an Android
-device with a terminal such as Termux, if this computer runs an ssh
-server. Leave this running on the device, with your user name and this
-computer's address in it, and give Prospero `http://localhost:8731` as
-the address:
+- With `*`, everyone on a VPN that this computer is on gets in too. Give
+  one address in `listen` to avoid that.
+- Commands of the agent's run on this computer, and those still need a
+  paired key, so that an agent can't approve what it asks itself. But one
+  that runs in a container or a virtual machine, or goes through a proxy
+  or another computer, looks like any other device.
+
+### From anywhere, with Tailscale
+
+This is encrypted, and works away from home too. Tailscale is a private
+network between your own devices, free for personal use.
+
+1. Install Tailscale on this computer and on your device, and sign in to
+   the same account on both.
+2. Run this on this computer:
+
+   ```sh
+   tailscale serve --bg 8731
+   ```
+
+   It prints an address such as `https://mac.tailnet-name.ts.net`. The
+   first time, it may print a link instead, where you turn HTTPS on. If
+   that page offers Funnel too, leave it off: it would put the address on
+   the open internet.
+3. Pick Share with mobile and enter that address. Prospero keeps it as
+   [`[mobile] url`](settings:mobile#url). If you set up your own network
+   before, the dialog doesn't ask for it: enter it in the settings.
+4. Scan the QR code with your device's camera, open the page and give the
+   device a name.
+
+The address stays, over restarts too, until you run `tailscale serve
+reset`. On a Mac, take the app from Tailscale's own site, not the App
+Store: Prospero can't keep the agent's commands away from the settings of
+the App Store's ([Network](help:permissions#network)). The `tailscale`
+command comes from its Settings, under CLI integration.
+
+### Good to know
+
+- Each device is paired once. After that, sharing a session takes one
+  click.
+- A code works for one device and for two minutes. If your device can't
+  scan it, Copy the address gives you a link to open there. Whoever opens
+  it first is paired, so don't send it where others can read it.
+- **On an iPhone**, Safari forgets a page you haven't opened for a week,
+  its pairing included. To keep it, add the page to the Home Screen from
+  Safari's Share menu, perhaps under More. That counts as another device:
+  scan a new code, tap Copy the code in Safari, and paste it in the page
+  on the Home Screen.
+- The page needs iOS 16 or later, or an up-to-date browser on Android.
+
+### Other ways
+
+An HTTPS proxy of your own works too, in front of
+`http://127.0.0.1:8731`: enter its address as the `url`.
+
+So does ssh, from an Android device with a terminal such as Termux. Run
+this on the device, with your user name and this computer's address, and
+use `http://localhost:8731` as the `url`:
 
 ```
 ssh -N -L 8731:127.0.0.1:8731 USER@COMPUTER
@@ -137,7 +190,8 @@ open for a day.
 
 [Settings → Mobile](settings:mobile) lists the devices, each with a button
 to rename it and one to unpair it. A mobile device that is unpaired gets
-nothing more from here. If you have lost one and aren't at the computer,
+nothing more from here, unless pairing is off: then it still gets in from
+your network, as any device does. If you have lost one and aren't at the computer,
 this does it from any shell there, over ssh too:
 
 ```sh
@@ -163,7 +217,16 @@ paired again, or you tap Unpair in its own list of sessions.
   [`port`](settings:mobile#port) of its own. One with another state
   directory looks like any other program from here, so it brings the
   warning above, which a port of its own prevents too.
-- **The device finds nothing at the address.** Check that Tailscale is on
+- **The device finds nothing at an http:// address.** This computer's
+  address may have changed: Settings → Mobile shows the one it has now.
+  At a new address a device has to be paired again, so if this happens
+  often, have your router always give this computer the same one. Also
+  check that the device is on the same network, that this computer is
+  awake, and that its firewall lets Prospero in. With one address in
+  `listen`, check that it is still this computer's.
+- **An http:// address with a name is refused.** Use the one with numbers
+  that Settings → Mobile shows, or put the one with the name in `url`.
+- **The device finds nothing at Tailscale's address.** Check that it is on
   at both ends, that `tailscale serve status` names the port, and that
   this computer is awake.
 - **This computer finds names no more, or only your work's**, with

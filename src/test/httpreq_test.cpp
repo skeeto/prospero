@@ -194,9 +194,9 @@ static void test_httpreq(Test *t)
         {"http://127.0.0.1:8731/", "127.0.0.1:8731"},
         {"http://[::1]:8731", "[::1]:8731"},
         {"https://192.168.1.20", "192.168.1.20:443"},
-        {"http://192.168.1.20:8731", "no"},
-        {"http://mac.tail1234.ts.net", "no"},
-        {"http://localhost.evil.example", "no"},
+        {"http://192.168.1.20:8731", "192.168.1.20:8731"},
+        {"http://mac.tail1234.ts.net", "mac.tail1234.ts.net:80"},
+        {"http://localhost.evil.example", "localhost.evil.example:80"},
         {"https://home.example/prospero", "no"},
         {"https://home.example//", "no"},
         {"https://home.example?x", "no"},
@@ -295,6 +295,39 @@ static void test_httpreq(Test *t)
         print(&name, " ");
         print(&name, asks[i].origin);
         expect(t, finish(&name), istr(&b, httpnotours(&r, &u)), istr(&b, asks[i].want));
+    }
+
+    // Where it listens for other computers, which come to it by address,
+    // and never by a name that somebody else leads here
+    static struct {
+        Str host;
+        Str origin;
+        i32 want;
+        i32 near;  // where it doesn't
+    } const lans[] = {
+        {"192.168.1.20:8731", {}, 0, 0},
+        {"192.168.1.20:8731", "http://192.168.1.20:8731", 0, 0},
+        {"10.0.0.7:8731",     {}, 0, 421},
+        {"10.0.0.7:8731",     "http://10.0.0.7:8731", 0, 421},
+        {"10.0.0.7:8731",     "http://10.0.0.7:80", 403, 421},
+        {"10.0.0.7:8731",     "http://10.0.0.8:8731", 403, 421},
+        {"10.0.0.7:8731",     "http://evil.example", 403, 421},
+        {"10.0.0.7:8731",     "null", 403, 421},
+        {"evil.example:8731", "http://evil.example:8731", 421, 421},
+        {"10.0.0.7.evil.example", {}, 421, 421},
+        {"10.0.0.256",        {}, 421, 421},
+        {"10.0.7",            {}, 421, 421},
+        {"167772167",         {}, 421, 421},
+    };
+    for (iz i = 0; i < countof(lans); i++) {
+        Arena   b = a;
+        Url     u = phoneurl("http://192.168.1.20:8731");
+        HttpAsk r = {};
+        r.host    = lans[i].host;
+        r.origin  = lans[i].origin;
+        Str name = concat(&b, concat(&b, "httpnotours.lan.", r.host), r.origin);
+        expect(t, name, istr(&b, httpnotours(&r, &u, 1)), istr(&b, lans[i].want));
+        expect(t, name, istr(&b, httpnotours(&r, &u)), istr(&b, lans[i].near));
     }
 
     // What the user's proxy took in without TLS

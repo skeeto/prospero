@@ -134,7 +134,20 @@ static void testcfgschema(Test *t)
         {"mobile", "url", "https://mac.tail1234.ts.net", CFG_OK, 0},
         {"mobile", "url", "https://mac.tail1234.ts.net/phone", CFG_BAD, 0},
         {"mobile", "url", "http://localhost:8731", CFG_OK, 0},
-        {"mobile", "url", "http://192.168.1.20:8731", CFG_BAD, 0},
+        {"mobile", "url", "http://192.168.1.20:8731", CFG_OK, 0},
+        {"mobile", "url", "192.168.1.20:8731", CFG_BAD, 0},
+        {"mobile", "listen", "192.168.1.20", CFG_OK, 0},
+        {"mobile", "listen", "*", CFG_OK, 0},
+        {"mobile", "listen", "0.0.0.0", CFG_OK, 0},
+        {"mobile", "listen", "127.0.0.1", CFG_BAD, 0},
+        {"mobile", "listen", "192.168.1.20:8731", CFG_BAD, 0},
+        {"mobile", "listen", "192.168.1", CFG_BAD, 0},
+        {"mobile", "listen", "192.168.1.256", CFG_BAD, 0},
+        {"mobile", "listen", "192.168.1.20.", CFG_BAD, 0},
+        {"mobile", "listen", "mac.local", CFG_BAD, 0},
+        {"mobile", "listen", "*", CFG_BAD, 1},
+        {"mobile", "pairing", "false", CFG_OK, 0},
+        {"mobile", "pairing", "false", CFG_BAD, 1},
         {"mobile", "url", "https://mac.tail1234.ts.net", CFG_BAD, 1},
         {"mobile", "port", "65535", CFG_OK, 0},
         {"mobile", "port", "65536", CFG_BAD, 0},
@@ -2106,7 +2119,7 @@ static void testcfgjson(Test *t)
         "web//searches=200*\n"
         "host//idle_exit=600*\n"
         "host//grace=10800*\n"
-        "mobile//url=*\n"
+        "mobile//url=*\nmobile//listen=*\nmobile//pairing=true*\n"
         "mobile//port=8731*\n"
         "mobile//ask_timeout=600*\n"
         "container//runtime=auto*\n"

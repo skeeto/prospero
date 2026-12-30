@@ -2,7 +2,10 @@
 //
 // A browser on the phone reaches it by https through something of the
 // user's own in front ([mobile] url): tailscale serve, a proxy, or ssh's
-// forward, which passes requests on to a port of 127.0.0.1 or ::1.
+// forward, which passes requests on to a port of 127.0.0.1 or ::1. Or by
+// http, over a network that the user trusts, at an address of this
+// computer's there ([mobile] listen). Who comes to that needs no key if
+// the user says so (pairing), unless from this computer itself.
 //
 // Whatever listens there gets the phones' keys, and may leave a page of
 // its own in their browsers. So Prospero has the port for as long as it
@@ -133,6 +136,10 @@ struct PhoneWant {
     b32 closing;   // the engine stops, and refuses what is new,
     b32 quit;      // and has stopped
     i32 port;
+    u32 addr;      // where it listens for other computers too, or 0,
+    u32 lan;       // that address of this computer now, or 0 without it,
+    b32 open;      // and those that come there needn't be paired,
+    b32 lanurl;    // and url is made of it
     u32 look;      // the phones' files were changed here
     u32 pair;      // which pairing it is, so that a code works once
     i64 pairby;    // ticks, or 0: no phone is being paired
@@ -393,6 +400,7 @@ struct PhoneConn {
     u64     id;
     Conn   *c;
     i32     port;      // where it came to
+    u32     far;       // the other computer it came from, or 0
     Region *region;
     Arena   perm;
     Buf     in;        // its request, as far as it came
@@ -465,7 +473,8 @@ struct PhoneServer {
     b32        said;      // no, it differs from what was said last
     Url        url;       // of now
     Listener  *listener;
-    i32        port;      // where it listens, or tried to
+    i32        port;      // where it listens, or tried to,
+    u32        addr;      // and for whom (PhoneWant)
     i64        listenat;  // ticks: tried again then
     i32        saw;       // PHSRV_*: how that failed last,
     b32        unsure;    // which isn't told of before it did so twice
@@ -1148,9 +1157,13 @@ static b32 srvpairing(PhoneServer *sv, Arena scratch, Str code)
 static Str const srvnocode = "this code is no longer valid: show a new one at the computer";
 static Str const srvnokey  = "this device isn't paired with this computer";
 
-// Whether a connection's phone is paired still: its file is there.
+// Whether a connection's phone is paired still, its file being there, or
+// needn't be.
 static b32 srvpairs(PhoneServer *sv, PhoneConn *p, Arena scratch)
 {
+    if (guestname(p->phone.id).len) {
+        return sv->now.open;
+    }
     Str file = phonepath(&sv->files, &scratch, p->phone.id, ".json");
     return os_stat(sv->os, scratch, file).type == STAT_FILE;
 }
@@ -1289,13 +1302,18 @@ static void srvhead(PhoneServer *sv, PhoneConn *p, Arena scratch)
         srverror(sv, p, scratch, r.status, httpreason(r.status));
         return;
     }
-    i32 no = sv->url.ok ? httpnotours(&r, &sv->url) : 0;
+    i32 no = sv->url.ok ? httpnotours(&r, &sv->url, sv->now.addr!=0) : 0;
     if (!sv->url.ok) {
         srverror(sv, p, scratch, 503, srvoff);
         return;
     } else if (no) {
-        srverror(sv, p, scratch, no, no==421 ? Str("this isn't the address in [mobile] url")
-                                             : Str("only Prospero's own page may ask this, over https"));
+        srverror(sv, p, scratch, no, no==421 && sv->now.lanurl
+                                   ? Str("open this by the computer's address, as Settings shows "
+                                         "it under Mobile, not by a name") :
+                                   no==421 ? Str("this isn't the address in [mobile] url") :
+                                   sv->url.scheme=="https"
+                                   ? Str("only Prospero's own page may ask this, over https")
+                                   : Str("only Prospero's own page may ask this"));
         return;
     } else if (sv->now.closing) {
         srverror(sv, p, scratch, 503, srvcloses);
@@ -1320,7 +1338,12 @@ static void srvhead(PhoneServer *sv, PhoneConn *p, Arena scratch)
             return;
         }
     } else {
+        // Without pairing, whoever comes from elsewhere is let in. What
+        // runs on this computer isn't: it may be the agent's, which would
+        // then answer its own asks.
         p->phone = phonebykey(&sv->files, &p->perm, r.key);
+        p->phone = sv->now.open && p->far && !p->phone.id.len && !p->phone.fault
+                 ? phoneguest(&p->perm, p->far) : p->phone;
         if (p->phone.fault) {
             srverror(sv, p, scratch, 503, "this computer can't read its mobile devices now: try "
                                           "again");
@@ -1330,7 +1353,9 @@ static void srvhead(PhoneServer *sv, PhoneConn *p, Arena scratch)
             return;
         }
         srvroom(sv, p);
-        phoneseen(&sv->files, scratch, &p->phone);
+        if (!guestname(p->phone.id).len) {
+            phoneseen(&sv->files, scratch, &p->phone);
+        }
         p->by = os_ticks(sv->os) + 30*sv->sec;
     }
     if (r.length < 0) {
@@ -1398,6 +1423,7 @@ static void srvnew(PhoneServer *sv, u64 id, Conn *c)
     p->id     = id;
     p->c      = c;
     p->port   = sv->port;
+    p->far    = sv->addr ? os_connfar(sv->os, c) : 0;
     p->region = r;
     p->perm   = newarena(r);
     p->in     = Buf(&p->perm, (iz)HTTPREQ_HEAD + ((iz)64<<10));  // and what comes with it
@@ -1508,7 +1534,7 @@ static b32 srvheed(PhoneServer *sv, Arena scratch)
     sv->filesat = w.look!=sv->now.look ? 0 : sv->filesat;
     sv->now     = w;
     sv->url     = phoneurl({sv->now.url, sv->now.urllen});
-    if (!w.listen || w.port!=sv->port) {
+    if (!w.listen || w.port!=sv->port || w.addr!=sv->addr) {
         srvunlisten(sv);
         sv->saw        = PHSRV_OFF;
         sv->unsure     = 0;
@@ -1544,8 +1570,9 @@ static void srvlisten(PhoneServer *sv, Arena scratch, i64 now)
         ours = lock<0 && os_lockheld(os, scratch, path);
     }
     sv->port     = sv->now.port;
+    sv->addr     = sv->now.addr;
     sv->listener = ours ? 0 : os_listenport(os, sv->port, lock, sv->in, sv->listens++<<32,
-                                            SRV_CONNS + SRV_CLOSING, &used);
+                                            SRV_CONNS + SRV_CLOSING, &used, sv->addr);
     i32 state = sv->listener ? PHSRV_ON : ours ? PHSRV_OURS : used ? PHSRV_TAKEN : PHSRV_FAILED;
     Str err   = state==PHSRV_FAILED ? os_lasterr(os, &scratch) : Str{};
     if (sv->listener) {
@@ -1596,6 +1623,10 @@ static void srvtick(PhoneServer *sv, Region *mem)
     i64 now  = os_ticks(os);
     b32 look = now >= sv->filesat;
     b32 off  = !(sv->now.listen && sv->url.ok) && !sv->now.closing;
+    if (sv->listener && os_listenused(os, sv->listener)) {
+        srvunlisten(sv);  // as if it had been so from the start
+        sv->listenat = 0;
+    }
     if (sv->now.listen && !sv->now.closing && !sv->listener && now>=sv->listenat) {
         srvlisten(sv, newarena(mem), now);
     }
@@ -1838,6 +1869,7 @@ struct Phones {
     b32          given;      // unless it changed since
     PhoneNews    news;       // as last taken
     b32          paired;     // some phone is, as last looked,
+    i64          netat;      // ticks: which address it has, as networks change
     i64          lookat;     // ticks: again, as other processes may pair
                              // and unpair them
     i64          asked;      // phone.pair, which waits for the server to
@@ -2095,29 +2127,56 @@ static void phonesnews(Engine *e, Arena scratch, Str paired)
     emit(e, evend(&w));
 }
 
-// Take the settings, saying whether they differ from what is there.
-static b32 phonescfg(Engine *e, PhoneWant *w)
+// The address that phones on this network open (listen).
+static Str phonelanurl(Arena *a, PhoneWant *w)
 {
+    Buf b(a, 64);
+    i32 port = w->port;
+    print(&b, "http://");
+    printipv4(&b, w->lan                ? w->lan :
+                  w->addr!=LISTEN_ANY   ? w->addr : 0x7f000001);  // until there is a network
+    putbyte(&b, ':');
+    print(&b, (i64)port);
+    return finish(&b);
+}
+
+// Take the settings, saying whether they differ from what is there.
+static b32 phonescfg(Engine *e, Arena scratch, PhoneWant *w)
+{
+    u32 addr = listenaddr(trim(cfgget(e->cfg, "mobile", {}, "listen", 0)));
+    b32 open = addr && cfgbool(trim(cfgget(e->cfg, "mobile", {}, "pairing", 0)))==0;
     Str url  = trim(cfgget(e->cfg, "mobile", {}, "url", 0));
     Int port = parseint(trim(cfgget(e->cfg, "mobile", {}, "port", 0)));
     i32 at   = port.ok && port.val>0 && port.val<=65535 ? (i32)port.val : (i32)PHONE_PORT;
     url = phoneurl(url).ok && url.len<=PHONE_URLMAX ? url : Str{};
-    b32 r = at!=w->port || url!=Str{w->url, w->urllen};
-    w->port   = at;
+    u32 lan = addr==LISTEN_ANY                 ? os_lanaddr(e->os) :
+              addr && os_addrours(e->os, addr) ? addr : 0;
+    b32 r = at!=w->port || addr!=w->addr || lan!=w->lan || open!=w->open;
+    w->port = at;
+    w->addr = addr;
+    w->lan  = lan;
+    w->open = open;
+    w->lanurl = !url.len && addr;
+    url = w->lanurl ? phonelanurl(&scratch, w) : url;
+    r   = r || url!=Str{w->url, w->urllen};
     w->urllen = keepstr(w->url, countof(w->url), url);
     return r;
 }
 
-// Take up the settings, if they changed.
-static void phonesread(Engine *e)
+// Take up the settings, if they changed, or may come to another address
+// now, as this computer changes networks.
+static void phonesread(Engine *e, Arena scratch)
 {
-    Phones *ph = e->phones;
-    if (ph->cfgread && ph->cfgrev==e->cfg->rev) {
+    Phones *ph  = e->phones;
+    i64     now = os_ticks(e->os);
+    b32     due = ph->want.addr && now>=ph->netat;
+    ph->netat = due ? now+30*ph->sec : ph->netat;
+    if (ph->cfgread && ph->cfgrev==e->cfg->rev && !due) {
         return;
     }
     ph->cfgread = 1;
     ph->cfgrev  = e->cfg->rev;
-    if (phonescfg(e, &ph->want)) {
+    if (phonescfg(e, scratch, &ph->want)) {
         ph->given  = 0;
         ph->lookat = 0;
     }
@@ -2186,6 +2245,22 @@ static Str phoneswhy(Phones *ph, Arena *a, b32 known)
     return finish(&b);
 }
 
+// Why no phone comes to the address in listen now, or null.
+static Str phonesnolan(Phones *ph, Arena *a)
+{
+    PhoneWant *w = &ph->want;
+    if (!w->addr || w->lan) {
+        return {};
+    } else if (w->addr == LISTEN_ANY) {
+        return "this computer is on no network now, for mobile devices to reach it there";
+    }
+    Buf b(a, 128);
+    print(&b, "this computer doesn't have the address ");
+    printipv4(&b, w->addr);
+    print(&b, " ([mobile] listen) now, so no mobile device reaches it there");
+    return finish(&b);
+}
+
 // Refuse the phone.pair that waits, if one does.
 static void phonesunask(Engine *e, Arena scratch, Str err)
 {
@@ -2197,7 +2272,7 @@ static void phonesunask(Engine *e, Arena scratch, Str err)
 }
 
 static Str const phonesnourl =
-    "set [mobile] url first: the https address at which mobile devices reach this computer";
+    "set [mobile] url or listen first, the address at which mobile devices reach this computer";
 
 // Answer the phone.pair that waits, once the server listens, or can't.
 // There is no code before that: whoever else has the port would get it
@@ -2221,6 +2296,9 @@ static void phonesasked(Engine *e, Arena scratch, i64 now)
         if (now >= ph->askedby) {
             phonesunask(e, scratch, "the mobile server doesn't answer: try again");
         }
+        return;
+    } else if (Str none = phonesnolan(ph, &scratch); none.len && w->lanurl) {
+        phonesunask(e, scratch, none);
         return;
     } else if (!os_randbytes(e->os, raw, sizeof(raw))) {
         phonesunask(e, scratch, "this computer gives no random numbers to make a code of");
@@ -2388,7 +2466,7 @@ static b32 phoneson(Phones *ph)
 static i32 phonesport(Engine *e, Arena scratch)
 {
     PhoneWant w = {};
-    phonescfg(e, &w);
+    phonescfg(e, scratch, &w);
     PhoneFiles f = phonefiles(e->os, &scratch, e->statedir);
     return w.urllen || phonesany(&f, scratch) ? w.port : 0;
 }
@@ -2404,7 +2482,10 @@ static b32 phoneslook(Engine *e, Arena scratch, i64 now)
         ph->paired = phonesany(&ph->files, scratch, &ph->phones);
         ph->lookat = ph->paired || w->urllen ? now+60*ph->sec : I64MAX;
     }
-    u64 v[]  = {hash({w->url, w->urllen}), (u64)w->port, ph->phones, (u64)ph->paired};
+    u64 v[]  = {
+        hash({w->url, w->urllen}), (u64)w->port, ph->phones, (u64)ph->paired,
+        (u64)w->addr, (u64)w->lan, (u64)w->open,
+    };
     u64 last = ph->seen;
     ph->seen = hash({(u8 *)v, (iz)sizeof(v)}) | 1;
     return last && ph->seen!=last;
@@ -2446,7 +2527,7 @@ static void phonestick(Engine *e, Arena scratch)
         phonespairoff(ph);
         tell = 1;
     }
-    phonesread(e);
+    phonesread(e, scratch);
     tell |= phoneslook(e, scratch, now);
     if (tell) {
         phonesnews(e, scratch, who);
@@ -2506,6 +2587,7 @@ static i64 phonesnext(Engine *e)
     r = ph->pairby ? ph->pairby : r;
     r = ph->askedby && ph->askedby<r ? ph->askedby : r;
     r = ph->lookat<r ? ph->lookat : r;
+    r = ph->want.addr && ph->netat<r ? ph->netat : r;
     r = ph->want.urllen && ph->countat<r ? ph->countat : r;
     r = ph->sv && ph->news.streams && ph->listat<r ? ph->listat : r;
     return r;
@@ -2548,7 +2630,8 @@ static void phonesquit(Engine *e)
     }
 }
 
-// phones: those paired, whether each is connected, when another program
+// phones: whether any needs to be paired (open), and else which are
+// connected (guests), those paired, whether each is connected, when another program
 // was found at the port that may know its key (taken), and how the server
 // is. phone.pair {on}: a code for one more, for two minutes, and with it
 // the address that the phone opens, once the server listens (phonesasked).
@@ -2556,7 +2639,8 @@ static void phonesquit(Engine *e)
 // name.
 static void cmdphones(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
 {
-    phonesread(e);
+    e->phones->netat = 0;
+    phonesread(e, scratch);
     Phones *ph    = e->phones;
     Str     which = jsonstr(jsonget(j, "which"));
     Str     err   = {};
@@ -2606,6 +2690,7 @@ static void cmdphones(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
         }
         Str url = {ph->want.url, ph->want.urllen};
         Str why = phoneswhy(ph, &scratch, known);
+        why = why.len ? why : phonesnolan(ph, &scratch);
         putstrkey(&w.json, "url", endswith(url, "/") ? cuttail(url, 1) : url);
         putintkey(&w.json, "port", ph->want.port);
         putintkey(&w.json, "listens", ph->news.state==PHSRV_ON && ph->news.port==ph->want.port);
@@ -2615,6 +2700,19 @@ static void cmdphones(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
         }
         if (ph->pairby) {
             putintkey(&w.json, "pairing", ph->pairuntil);
+        }
+        if (ph->want.open) {
+            putintkey(&w.json, "open", 1);
+            putstrkey(&w.json, "lan", phonelanurl(&scratch, &ph->want));
+            putkey(&w.json, "guests");
+            putarray(&w.json);
+            for (i32 i = 0; i < ph->news.non; i++) {
+                Str name = guestname({ph->news.on[i], PHONE_IDLEN});
+                if (name.len) {
+                    putstr(&w.json, name);
+                }
+            }
+            putend(&w.json);
         }
         putkey(&w.json, "phones");
         putarray(&w.json);

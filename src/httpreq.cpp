@@ -279,37 +279,77 @@ static b32 hostlocal(Str host)
     return equalfold(host, "localhost") || host=="127.0.0.1" || host=="[::1]";
 }
 
+// An IPv4 address, as a number, or 0 if this is none.
+static u32 ipv4(Str s)
+{
+    u32 r = 0;
+    for (i32 i = 0; i < 4; i++) {
+        Cut c = cut(s, '.');
+        i32 v = 0;
+        b32 ok = c.ok==(i<3) && c.head.len>0 && c.head.len<=3;
+        for (iz k = 0; ok && k < c.head.len; k++) {
+            ok = digit(c.head[k]);
+            v  = v*10 + (c.head[k] - '0');
+        }
+        if (!ok || v>255) {
+            return 0;
+        }
+        r = r<<8 | (u32)v;
+        s = c.tail;
+    }
+    return r;
+}
+
+static void printipv4(Buf *b, u32 addr)
+{
+    for (i32 i = 24; i >= 0; i -= 8) {
+        print(b, (i64)(addr>>i & 255));
+        print(b, i ? Str(".") : Str{});
+    }
+}
+
+// The address to listen at for other computers ([mobile] listen), or 0 if
+// this is none, or one that they can't reach.
+static u32 listenaddr(Str v)
+{
+    u32 r = v=="*" || v=="0.0.0.0" ? (u32)LISTEN_ANY : ipv4(v);
+    return r>>24==127 || r>>24==0 ? 0 : r;
+}
+
 // Whether a request's Host names the server at url, or this computer.
-static b32 hostnamed(Str host, Url *url)
+// Where it listens for other computers (lan), any IPv4 address does too:
+// no other site can have its name lead here and still be asked for by that.
+static b32 hostnamed(Str host, Url *url, b32 lan = 0)
 {
     HostPort h    = hostport(host);
     i32      dflt = url->scheme=="https" ? 443 : 80;
-    return h.host.len && (hostlocal(h.host) ||
+    return h.host.len && (hostlocal(h.host) || (lan && ipv4(h.host)) ||
            (equalfold(h.host, url->host) && (h.port<0 ? dflt : h.port)==url->port));
 }
 
 // Whether a page of this origin, as browsers send with a POST, is the
 // server's own: at url, or on this computer at the host that its request
-// names, as through ssh's forward.
-static b32 originours(Str origin, Str host, Url *url)
+// names, as through ssh's forward, or at the address there (lan).
+static b32 originours(Str origin, Str host, Url *url, b32 lan = 0)
 {
     Url u = parseurl(origin);
     if (!u.ok || !(u.path=="/") || endswith(origin, "/")) {
         return 0;  // "null", as a sandboxed frame's, for one
     }
     Str at = cuthead(origin, find(origin, "://")+3);
-    return (equalfold(at, host) && hostlocal(hostport(at).host)) ||
+    Str to = hostport(at).host;
+    return (equalfold(at, host) && (hostlocal(to) || (lan && ipv4(to)))) ||
            (u.scheme==url->scheme && equalfold(u.host, url->host) && u.port==url->port);
 }
 
 // Whether a request is one to the server at url: 0, or the status that
 // refuses it. What a proxy took in without TLS is refused, if it says
 // so, as the key in it was there to read on the way.
-static i32 httpnotours(HttpAsk *r, Url *url)
+static i32 httpnotours(HttpAsk *r, Url *url, b32 lan = 0)
 {
-    if (!hostnamed(r->host, url)) {
+    if (!hostnamed(r->host, url, lan)) {
         return 421;
-    } else if (r->origin.data && !originours(r->origin, r->host, url)) {
+    } else if (r->origin.data && !originours(r->origin, r->host, url, lan)) {
         return 403;
     } else if (url->scheme=="https" && equalfold(trim(cut(r->proto, ',').head), "http")) {
         return 403;
@@ -317,8 +357,8 @@ static i32 httpnotours(HttpAsk *r, Url *url)
     return 0;
 }
 
-// The address in the settings (url), as phones open it: https, or for
-// ssh's forward http to the phone itself, with no path. Not ok otherwise.
+// The address in the settings (url), as phones open it: https or http,
+// with no path. Not ok otherwise.
 static Url phoneurl(Str v)
 {
     Url u    = parseurl(v);
@@ -330,6 +370,6 @@ static Url phoneurl(Str v)
         u8 c = h.host[i];
         ok = alnum(c) || c=='.' || c=='-' || c=='_' || (h.host[0]=='[' && find("[:]", Str{&c, 1})>=0);
     }
-    u.ok = ok && (u.scheme=="https" || hostlocal(h.host));
+    u.ok = ok;
     return u;
 }
