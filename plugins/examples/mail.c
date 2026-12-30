@@ -399,7 +399,11 @@ static Str untagged(Arena *a, Str s)
         {STR("br"), BLANK}, {STR("p"),  BLANK}, {STR("div"),   LINE}, {STR("li"), LINE},
         {STR("ul"), LINE},  {STR("ol"), LINE},  {STR("table"), LINE}, {STR("tr"), LINE},
         {STR("td"), CELL},  {STR("th"), CELL},  {STR("title"), LINE}, {STR("h1"), LINE},
-        {STR("h2"), LINE},  {STR("h3"), LINE},  {STR("h4"),    LINE},
+        {STR("h2"), LINE},  {STR("h3"), LINE},  {STR("h4"),    LINE}, {STR("h5"), LINE},
+        {STR("h6"), LINE},  {STR("hr"), LINE},  {STR("dt"),    LINE}, {STR("dd"), LINE},
+        {STR("dl"), LINE},  {STR("pre"), LINE}, {STR("blockquote"), LINE},
+        {STR("section"), LINE}, {STR("article"), LINE}, {STR("header"), LINE},
+        {STR("footer"),  LINE}, {STR("caption"), LINE},
     };
     Str r     = {allocbytes(a, s.len), 0};
     i32 steps = 0;
@@ -1098,8 +1102,12 @@ static Watcher owed;
 // Note how far the session of w was told. Returns 0 or an error.
 static i32 note(Arena scratch, Watcher *w)
 {
-    i32 r = prospero_fs_mkdir(prospero_lit("told"));
-    r = r ? r : putplace(scratch, file(&scratch, S("told/"), w->sid), w->at);
+    Str path = file(&scratch, S("told/"), w->sid);
+    i32 r    = putplace(scratch, path, w->at);
+    if (r == PROSPERO_ENOTFOUND) {
+        r = prospero_fs_mkdir(prospero_lit("told"));
+        r = r ? r : putplace(scratch, path, w->at);
+    }
     return r ? reply(S("a file in the plugin's folder can't be written"), r) : 0;
 }
 
@@ -1112,8 +1120,10 @@ static i32 tell(Arena scratch, Watcher *w, Newest *n)
     iz  beg  = n->len;
     for (; !anew && beg && n->data[beg-1].uid>=w->at.next; beg--) {}
     Out o = newout(&scratch);
-    i32 r = 0;
-    if (anew) {
+    i32 r = note(scratch, w);  // where it can't be, telling would never end
+    if (r) {
+        return r;
+    } else if (anew) {
         print(&o, S("The mail server has numbered the messages in the inbox anew, so of "
                     "those that came lately some may not have been told of here. New ones "
                     "from now on are. UIDs from before mean nothing now."));
@@ -1347,7 +1357,8 @@ typedef struct {
 
 typedef struct {
     Part text;
-    b32  html;  // it is
+    Part plain;  // the first plain one of all, for where that shows nothing
+    b32  html;   // text is
     b32  more;  // text comes in other parts too, and not as another form of it
     Str  rest;  // what comes after the message's parts
 } Parts;
@@ -1373,14 +1384,17 @@ static Parts findtext(Arena *a, Str s, Str number, i32 depth)
             print(&o, number.len ? S(".") : S(""));
             printi64(&o, i);
             Parts p = findtext(a, t.rest, outstr(&o), depth+1);
+            Part plain = r.plain.number.data ? r.plain : p.plain;
             t = token(p.rest);
             if (p.text.number.data) {
                 more |= r.text.number.data != 0;
                 r     = r.text.number.data ? r : p;
                 form  = !form.text.number.data || (form.html && !p.html) ? p : form;
             }
+            r.plain = plain;
         }
         if (sameword(t.s, S("ALTERNATIVE"))) {
+            form.plain = r.plain;
             r = form;
         } else {
             r.more |= more;
@@ -1416,6 +1430,7 @@ static Parts findtext(Arena *a, Str s, Str number, i32 depth)
     }
     r.html = sameword(kind.s, S("HTML"));
     r.text = r.html || sameword(kind.s, S("PLAIN")) ? part : r.text;
+    r.plain = r.html ? r.plain : r.text;
     return r;
 }
 
@@ -1489,7 +1504,7 @@ static i32 readmail(Arena scratch)
             parts = findtext(&scratch, open.rest, none, 0);
         }
         Part part = parts.text;
-        if (part.number.data) {
+        for (i32 i = 0; !err && !text.len && part.number.data && i<2; i++) {
             what = newout(&scratch);
             print(&what, S("BODY.PEEK["));
             print(&what, part.number);
@@ -1505,6 +1520,12 @@ static i32 readmail(Arena scratch)
             text = decoded(&scratch, text, charset(part.charset));
             text = parts.html ? untagged(&scratch, text) : text;
             text = trim(cleaned(&scratch, text, 1));
+            if (!text.len && parts.html && parts.plain.number.data) {
+                part       = parts.plain;
+                parts.html = 0;
+            } else {
+                break;
+            }
         }
     }
     hangup();
@@ -1544,6 +1565,8 @@ static i32 readmail(Arena scratch)
     if (!head.len && more) {
         print(&o, S("\nIts first 64 KiB have no text to show, and the rest wasn't looked "
                     "at."));
+    } else if (!head.len && parts.more) {
+        print(&o, S("\nThe part looked at has no text to show."));
     } else if (!head.len) {
         print(&o, S("\nIt has no text, or none that this can show."));
     } else if (more || head.len<text.len) {

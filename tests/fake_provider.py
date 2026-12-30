@@ -9356,7 +9356,7 @@ sc_plugin_ntfy = sc_command_calls
 sc_plugin_inbox = sc_plugin_inbox_two = sc_command_calls
 sc_plugin_mail = sc_plugin_mail_refused = sc_plugin_mail_trusted = sc_command_calls
 sc_plugin_mail_hostile = sc_plugin_mail_nouidnext = sc_command_calls
-sc_plugin_mail_broken = sc_plugin_mail_late = sc_command_calls
+sc_plugin_mail_broken = sc_plugin_mail_late = sc_plugin_mail_unnoted = sc_command_calls
 sc_plugin_agent_read = sc_command_calls
 sc_plugin_agent_write = sc_command_calls
 sc_plugin_agent_ask = sc_command_calls

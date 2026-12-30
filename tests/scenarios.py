@@ -34389,14 +34389,14 @@ def plugin_wasi_modes(t):
         t, "open 5 drop 0 0 w 0;write 6 D;open 5 drop 0 0 w 1;write 7 !;read 7 9;"
            "open 5 fixed 0 1 r 0;read 8 9;open 5 fixed 0 1 rw 0;open 5 drop 0 0 r 0;"
            "open 5 new 0 1 r 0;read 9 9;close 6;close 7;close 8;close 9",
-        f"open 5 pipes 0 2 r 0;walk 6 400;fslist {pipes};pstat 6 fifo 0;open 6 fifo 0 0 r 0;"
+        f"open 5 pipes 0 2 r 0;walk 6 400;fslist {pipes};pstat 6 fifo 0;open 6 fifo 0 0 r 0;open 6 fifo 0 2 r 0;"
         "unlink 6 a;rmdir 5 pipes;unlink 6 fifo;walk 6 400;rmdir 5 pipes", _write=d)
     root = os.geteuid() == 0  # whom no mode keeps out
     t.check(modes == "open 0 6; write 0 1; open 0 7; write 0 1; read 8; open 0 8; read 0 fixed; "
                      "open 2; open 2; open 0 9; read 0 ; close 0; close 0; close 0; close 0" or root,
             f"modes: {modes}")
     t.check(re.fullmatch(r'open 0 6; walk 0  a/4 fifo/0; fslist 0 \[\{"name":"a",[^{]*\}\]; '
-                         "pstat 0 0 0 [0-9]+; open 58; unlink 0; rmdir 55; unlink 0; walk 0; "
+                         "pstat 0 0 0 [0-9]+; open 58; open 54; unlink 0; rmdir 55; unlink 0; walk 0; "
                          "rmdir 0", fifo), f"a FIFO: {fifo}")
     os.chmod(t.host.join(d, "drop"), 0o600)
     t.check(t.host.read(t.host.join(d, "drop")) == "Drop!", "written, and appended to")
@@ -36603,11 +36603,18 @@ def plugin_net(t):
         srv.go.set()
         srv.ended(t, 0)
     with NetPeer(addr, mute=True) as srv:
-        h = begin(srv, "open PEER 1", wait="connection")
-        while not srv.rows or not srv.rows[0]["got"]:  # its hello
+        h = begin(srv, "open PEER 1")
+        end = time.monotonic() + 10
+        old = False  # Windows XP, which has no TLS for connections, and says so
+        while not old and (not srv.rows or not srv.rows[0]["got"]):  # its hello
+            t.check(time.monotonic() < end, f"no hello: {pluglog(t, 'x')!r}")
             time.sleep(0.02)
+            old = "this system has no TLS 1.2" in pluglog(t, "x")
+        if not old:
+            plugwait(h, "x", lambda p: p.get("service", {}).get("waiting") == "connection")
         netquit(t, h)
-        srv.ended(t, 0)
+        if not old:
+            srv.ended(t, 0)
 
 
 # The mail example (plugins/examples/mail.c), against an IMAP server of
@@ -36924,6 +36931,38 @@ def plugin_mail_broken(t):
 
 
 @scenario(bound=40)
+def plugin_mail_unnoted(t):
+    """The mail example where it can't note what it told: it tells nobody,
+    and says why, rather than the same again at each try; and once it
+    can, each message once."""
+    if not isinstance(t.host, LocalHost) or os.geteuid() == 0:
+        raise Skip("this takes a folder that can't be written, on this computer")
+    with imapserver(t) as srv:
+        mailplugin(t, srv)
+        h = t.headless(env={"MAIL_TEST_PASSWORD": fake_imap.PASSWORD})
+        told = plugdata(t, "mail", "told")
+        try:
+            sid = msgnew(t, h)
+            t.check(mailcall(t, h, sid, 1, "mail_watch")[0] == "ok", "asked")
+            srv.deliver(subject="First")
+            mailtold(t, h, sid, ["First"])
+            os.chmod(told, 0o500)
+            for f in os.listdir(told):
+                os.chmod(os.path.join(told, f), 0o400)
+            srv.deliver(subject="New")
+            plugwait(h, "mail", lambda p: p["service"]["fails"] >= 2)
+            mailtold(t, h, sid, ["First"])
+            t.check("a file in the plugin's folder can't be written" in pluglog(t, "mail"),
+                    "says so")
+            os.chmod(told, 0o700)
+            mailtold(t, h, sid, ["First", "New"])
+        finally:
+            os.chmod(told, 0o700)
+            rc = h.close()
+        t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
 def plugin_mail_late(t):
     """The mail example where each file it notes a place in takes a while
     (PROSPERO_TEST_FSSTALL), so that the time of most calls of its service
@@ -37149,6 +37188,13 @@ def plugin_mail_hostile_(t, srv):
                   "class=x>C: 3</div>4<table><tr><th>Item</th><th>Price</th></tr><tr>"
                   "<td>Bolt</td><td>10</td><TD class=x>25</TD></tr></table>End"),
              "A: 100\nB: 20\nC: 3\n4\nItem Price\nBolt 10 25\nEnd"),
+            (part("text/html", "<h5>Sum</h5>20<hr>30<dl><dt>Tax</dt><dd>5</dd></dl>6<blockquote>"
+                  "q</blockquote>7<pre>1</pre>2"), "Sum\n20\n30\nTax\n5\n6\nq\n7\n1\n2"),
+            (multi("mixed", part("text/html", "<html><body></body></html>"),
+                   part("image/png", "AAAA", "base64"), part("text/plain", "Real.")), "Real.",
+             "more text in other parts"),
+            (multi("mixed", part("text/html", "<p>"), part("text/html", "<p>")), None,
+             "The part looked at has no text to show."),
             (part("text/html", "<style>" + "p {x: y}\r\n" * 7000 + "</style>Late"), None,
              "Its first 64 KiB have no text to show"),
             (multi("mixed", part("text/plain", "No.", more="Content-Disposition: attachment\r\n"),
