@@ -6580,7 +6580,8 @@ static b32 netcred(Net *n)
 
 // The handshake, or later, where Schannel asks for it (again), what comes
 // after it. In connectms, not counting how long the system takes to judge
-// the certificate.
+// the certificate, nor for what comes later, as a ticket of TLS 1.3's, how
+// long the server leaves unread what is on the wire already.
 static b32 netshake(Net *n, b32 late)
 {
     Schannel *sec   = schannel();
@@ -6620,6 +6621,10 @@ static b32 netshake(Net *n, b32 late)
         } else if (!ok && r!=SEC_E_INCOMPLETE_MESSAGE) {
             netflush(n);  // its alert, if there is one
             return nettlsfail(n, r);
+        }
+
+        if (n->secure && r==SEC_E_OK) {
+            return 1;  // netpump sends what there is to send
         }
 
         // Then more is needed, or all sent
