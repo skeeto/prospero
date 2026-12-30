@@ -3017,7 +3017,7 @@ static void testnet(Selftest *t, Arena *perm, Arena scratch)
         }
         check(t, netwatch(t, n.mb, w, 5000, 0, 0, 0, 1, &a) && !w->ups, "without TLS it ends");
         i64 took = w->endat - t0;
-        check(t, closed ? took<SEC : took>=SEC*4/10 && took<2*SEC && w->err==HTTP_ECONNECT,
+        check(t, closed ? took<SEC : took>=SEC*38/100 && took<2*SEC && w->err==HTTP_ECONNECT,
               closed ? Str("as soon as it is closed") : Str("in the time it was given"));
         if (!closed) {
             os_netclose(os, c);

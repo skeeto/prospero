@@ -700,6 +700,9 @@ void prospero_http_close(int handle);
 // a minute is let go. A trap ends all of an instance's. It may have 8
 // open. A delivered plugin has none yet: PROSPERO_EDENIED.
 //
+// Windows XP has no TLS that servers still take, so there only
+// connections without it work, and the plugin's log says so.
+//
 // A server that is gone without a word, as after this computer slept, is
 // found to be within two minutes, but where something was just written to
 // it, that may take a quarter of an hour. So give each read for an answer a
