@@ -12,6 +12,9 @@
 //     big FD N                 writes N times the letter x
 //     readv FD N M             two buffers, of N and M bytes: "ab|cde"
 //     writev FD TEXT TEXT
+//     readover FD N            two buffers, the first of 16 bytes over the
+//                              very array that says where both are, the
+//                              second of N: how many
 //     seek FD OFF WHENCE, tell FD              where it is
 //     fdstat FD                its type, flags, rights and inherited rights
 //     stat FD, pstat FD PATH LOOK              type, size and time in ms
@@ -30,6 +33,7 @@
 //                              many ms from now, or t and a time in ms since
 //                              the epoch: "r7=0/5/1", each event's error, bytes
 //                              and flags
+//     pollover SUB...          the same, the events over the subscriptions
 //     recv FD N FLAGS, send FD TEXT FLAGS      as read and write
 //     shut FD HOW, accept FD
 //     net PORT FLAGS           prospero_net_open to mail.test: the number
@@ -38,6 +42,9 @@
 //                              many, and the bytes
 //     nwrite FD FLAGS TEXT     prospero_net_write
 //     fswrite PATH TEXT        prospero_fs_write
+//     fslist PATH              prospero_fs_list: its JSON
+//     rawover TEXT             prospero_json_raw of the document's "k", put
+//                              over the document from its byte 8 on
 //     sleep MS
 //
 // RIGHTS is any of r, to read, w, to write, and - for neither. What came of
@@ -168,11 +175,12 @@ static void put(u8 *p, i64 v, i32 n)
     }
 }
 
-// Poll what the words of args say, and print the events.
-static i32 polls(Out *o, Arena scratch, Str args)
+// Poll what the words of args say, and print the events, which with over
+// are put where the subscriptions are.
+static i32 polls(Out *o, Arena scratch, Str args, b32 over)
 {
     u8  *subs = new(&scratch, 48*32, u8);
-    u8  *evs  = new(&scratch, 32*32, u8);
+    u8  *evs  = over ? subs : new(&scratch, 32*32, u8);
     Str *said = new(&scratch, 32, Str);
     i32  n    = 0;
     i32  got  = 0;
@@ -277,14 +285,27 @@ static void run(Out *o, Arena scratch, Str script)
             Str data = text(&a, &args);
             err = prospero_fs_write((char *)path.data, (i32)path.len, data.data,
                                     (i32)data.len, PROSPERO_REPLACE);
+        } else if (equals(op, S("fslist"))) {
+            Str path = text(&a, &args);
+            out.data = allocbytes(&a, 1<<12);
+            n        = prospero_fs_list((char *)path.data, (i32)path.len, out.data, 1<<12);
+            err      = n<0 ? n : 0;
+            out.len  = n<0 || n>1<<12 ? 0 : n;
+        } else if (equals(op, S("rawover"))) {
+            Str doc  = text(&a, &args);
+            out.data = doc.data + 8;
+            n        = prospero_json_raw(doc.data, (i32)doc.len, "/k", 2, out.data,
+                                         (i32)doc.len - 8);
+            err      = n<0 ? n : 0;
+            out.len  = n<0 || n>doc.len-8 ? 0 : n;
         } else if (equals(op, S("sleep"))) {
             err = prospero_sleep((i32)word(&args));
-        } else if (equals(op, S("polls"))) {
+        } else if (equals(op, S("polls")) || equals(op, S("pollover"))) {
             Arena b = {0};  // the events' text's, apart from its work
             b.beg = (byte *)allocbytes(&a, 1<<12);
             b.end = b.beg + (1<<12);
             more  = newout(&b);
-            err   = polls(&more, a, args);
+            err   = polls(&more, a, args, equals(op, S("pollover")));
         } else if (equals(op, S("net"))) {
             i32 port = (i32)word(&args);
             n   = prospero_net_open("mail.test", 9, port, (i32)word(&args));
@@ -365,6 +386,13 @@ static void run(Out *o, Arena scratch, Str script)
                 printbytes(&more, (Str){(u8 *)v2[0].buf, n<one ? n : one});
                 print(&more, S("|"));
                 printbytes(&more, (Str){(u8 *)v2[1].buf, n<one ? 0 : n-one});
+            } else if (equals(op, S("readover"))) {
+                i32  two = (i32)word(&args);
+                Iov *v2  = new(&a, 2, Iov);
+                v2[0] = (Iov){v2, 16};
+                v2[1] = (Iov){allocbytes(&a, two+1), two};
+                err = fd_read(fd, v2, 2, &n);
+                v   = n;
             } else if (equals(op, S("write")) || equals(op, S("pwrite"))) {
                 Str s  = text(&a, &args);
                 Iov v1 = {s.data, (i32)s.len};

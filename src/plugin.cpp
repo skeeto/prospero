@@ -1067,8 +1067,8 @@ static i32 plugcopyout(swashm_Call *c, i32 dst, u64 cap, Str s, i32 *trap)
     if (!d) {
         return 0;
     }
-    if (s.len <= (iz)(u32)cap) {
-        copybytes(d, s.data, s.len);
+    if (s.len && s.len<=(iz)(u32)cap) {
+        __builtin_memmove(d, s.data, (uz)s.len);  // s may be the guest's, too
     }
     return (i32)s.len;
 }
@@ -1538,13 +1538,15 @@ static b32 plugbyname(Dirent **a, Dirent **b)
 // A listing as JSON, names in byte order, into the room if it fits, an
 // entry at a time: its length, or PROSPERO_ELIMIT past PLUG_FSMAX. A
 // link's isdir and size are of what it leads to (pluglinks), its size -1
-// where that is no file or folder.
+// where that is no file or folder. What is none of the three is left out.
 static i32 pluglistjson(PlugFsJob *j, Listing l, Arena a)
 {
     Dirent **ents = alloc<Dirent *>(&a, l.len + 1);
     iz       n    = 0;
     for (Dirent *d = l.head; d; d = d->next) {
-        ents[n++] = d;
+        if (!d->other) {
+            ents[n++] = d;
+        }
     }
     sort(ents, n, plugbyname, a);
     iz len = 0;
@@ -1790,11 +1792,16 @@ static void plugfsdone(void *owner, FsJob *job, Arena)
         plugfollowed(fs, job, back);
         return;
     } else if (j->op == PF_CLOSE) {
+        b32 more = fs->closing != 0;  // let go meanwhile
         fs->closer = 0;
         if (back) {
             plugfsfree(fs, (Region *)job->put.own);
         }
-        plugfilesclose(fs);  // those let go meanwhile
+        // Those it couldn't close are for the next file job's end alone, as
+        // while their file system doesn't respond another can't either
+        if (more) {
+            plugfilesclose(fs);
+        }
         return;
     }
     PlugSlot  *s    = j->s;
@@ -4195,7 +4202,7 @@ static void plugstdioflush(PlugSlot *s)
 struct PlugName {
     Str name;
     u64 ino;
-    i32 type;  // WASI_DIR, WASI_FILE or WASI_LINK
+    i32 type;  // WASI_DIR, WASI_FILE or WASI_LINK, or 0 for what is none of them
 };
 
 struct PlugNames {
@@ -4334,7 +4341,7 @@ static i32 wasidonames(FsCall *c, PlugFsJob *j, Real at, Arena a)
         copybytes(to, d->name.data, d->name.len);
         v->name = {to, d->name.len};
         v->ino  = (folder ^ hash(d->name)) | 1;  // 0 has wasi-libc look it up
-        v->type = d->isdir ? WASI_DIR : d->link ? WASI_LINK : WASI_FILE;
+        v->type = d->isdir ? WASI_DIR : d->link ? WASI_LINK : d->other ? 0 : WASI_FILE;
         to += d->name.len;
     }
     j->names = r;
@@ -4713,18 +4720,24 @@ static WasiBufs wasibufs(swashm_Call *c, u64 ptr, u64 n, i32 *trap)
 }
 
 // Copy len bytes, as many as they hold at most, from data to the buffers,
-// or, out set, from them to data.
-static void wasicopy(swashm_Call *c, WasiBufs b, u8 *data, iz len, b32 out)
+// or, out set, from them to data. Returns 0, or a trap: copied to, a buffer
+// may lie over the array itself, whose pointers are then no longer those
+// that wasibufs found in memory.
+static i32 wasicopy(swashm_Call *c, WasiBufs b, u8 *data, iz len, b32 out)
 {
     i32 t = 0;
     for (i32 i = 0; i<b.n && len; i++) {
         iz  n   = plugget32(b.v + 8*i + 4);
         u8 *mem = plugmem(c, plugget32(b.v + 8*i), (u64)n, &t);
+        if (t) {
+            return t;
+        }
         n = n<len ? n : len;
         copybytes(out ? data : mem, out ? mem : data, n);
         data += n;
         len  -= n;
     }
+    return 0;
 }
 
 // What a function asks of a worker.
@@ -4772,7 +4785,7 @@ static int wasiask(swashm_Call *c, WasiAsk *q)
         return SWASHM_OK;
     }
     PlugFsJob *j = (PlugFsJob *)put.ctx;
-    wasicopy(c, q->bufs, j->data.data, q->len, 1);
+    wasicopy(c, q->bufs, j->data.data, q->len, 1);  // each just found in memory
     j->off    = q->off;
     j->how    = q->how;
     j->sync   = q->sync;
@@ -4902,7 +4915,9 @@ static int wasi_prestatname(swashm_Call *c)
 // Rights to write are as good as a promise here: asked for where nothing may
 // be written, the file isn't opened. Nor is one there that is to be neither
 // read nor written, which is what wasi-libc makes of O_WRONLY in a folder
-// without those rights.
+// without those rights; elsewhere, such a file is opened to be read. The
+// system is asked for no more than that, as the user may not have it: some
+// files can be written but not read, and some read but not written.
 static int wasi_pathopen(swashm_Call *c)
 {
     PlugSlot *s    = (PlugSlot *)c->user;
@@ -4954,11 +4969,14 @@ static int wasi_pathopen(swashm_Call *c)
         c->slots[0] = (u32)err;
         return SWASHM_OK;
     }
-    b32 other = !(rights & WASI_RIGHTREAD) && !writes && !makes;
-    b32 reads = !other || !plugpath(s->p, &a, q.at.path, 1, HOST_WINDOWS).err;
+    b32 reads = !!(rights & WASI_RIGHTREAD);
+    writes |= !!(oflags & WASI_TRUNC);
+    if (!reads && !writes) {
+        reads = !plugpath(s->p, &a, q.at.path, 1, HOST_WINDOWS).err;
+    }
     q.at.folder |= folder;
     q.how |= reads                 ? OF_READ : 0;
-    q.how |= writes || makes       ? OF_WRITE : 0;
+    q.how |= writes                ? OF_WRITE : 0;
     q.how |= oflags&WASI_CREAT     ? OF_CREATE : 0;
     q.how |= oflags&WASI_EXCL      ? OF_NEW : 0;
     q.how |= oflags&WASI_TRUNC     ? OF_TRUNC : 0;
@@ -5399,7 +5417,7 @@ static int wasiread(swashm_Call *c, b32 at)
                 f->epoch    = j->epoch;
             }
             data = data.len>want ? takehead(data, want) : data;
-            wasicopy(c, b, data.data, data.len, 0);
+            t    = wasicopy(c, b, data.data, data.len, 0);
         }
         wasiend(c, err);
     } else {
@@ -5418,9 +5436,11 @@ static int wasiread(swashm_Call *c, b32 at)
             q.cap  = want<PLUG_AHEAD ? (iz)PLUG_AHEAD : want;
             return wasiask(c, &q);
         }
-        wasicopy(c, b, data.data, data.len, 0);
+        t = wasicopy(c, b, data.data, data.len, 0);
     }
-    if (!err) {
+    if (t) {
+        return t;
+    } else if (!err) {
         f->pos = at ? f->pos : off+data.len;
         plugput32(got, (u32)data.len);
     }
@@ -5935,8 +5955,9 @@ static int wasi_poll(swashm_Call *c)
 
     i32 count = 0;
     for (i32 i = 0; i < n; i++) {
-        u8 *sub = in + i*WASI_SUBSIZE;
+        u8  sub[WASI_SUBSIZE];  // a copy, as the events may lie over them
         i32 err = 0;
+        copybytes(sub, in + i*WASI_SUBSIZE, WASI_SUBSIZE);
         if (wasiready(s, sub, since, now, &err) <= soon) {
             wasievent(s, out + count*WASI_EVSIZE, sub, err);
             count++;

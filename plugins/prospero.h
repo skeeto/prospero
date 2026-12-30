@@ -330,9 +330,11 @@
 // too: those of write, then those of read, on Windows as "/C:/...", and for
 // a grant of "/" each folder in it. A path leads nowhere else, by ".." or
 // by a link, and a link itself can be listed, read, renamed and removed
-// wherever it leads, so that clearing a folder removes only the link. What
-// is only granted to read opens only to read, and the folders themselves
-// can't be renamed or removed.
+// wherever it leads, so that clearing a folder removes only the link. A
+// socket, a FIFO or a device is listed too, its type unknown (0), and can be
+// removed, but not opened. A folder of more than 16384 entries can't be
+// listed (EOVERFLOW), so nor can it be cleared. What is only granted to read
+// opens only to read, and the folders themselves can't be renamed or removed.
 //
 // An open file is read 64 KiB ahead, so small reads are cheap, never past
 // what the plugin wrote since, nor from one call to the next; a write goes
@@ -599,8 +601,8 @@ int prospero_fs_stat(char *path, int pathlen, prospero_Stat *st);
 // "link": true, with the type and size of what it leads to, or the type
 // "link" where that is missing or neither. What clears a directory has to
 // look at that first, and remove a link rather than what is in it: that
-// is in another directory. More than 16384 entries is PROSPERO_ELIMIT.
-// Returns its length or an error.
+// is in another directory. More than 16384 entries, special files among
+// them, is PROSPERO_ELIMIT. Returns its length or an error.
 PROSPERO_IMPORT_(fs_list)
 int prospero_fs_list(char *path, int pathlen, void *dst, int cap);
 

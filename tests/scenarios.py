@@ -34358,6 +34358,51 @@ def plugin_wasi_links(t):
                 f"{name}: the tree is gone")
 
 
+def filesdone(t, *scripts, **settings):
+    """What each of the scripts of testfiles.c's commands came to, its
+    lines joined by "; ", and [plugin x]'s settings."""
+    plugin(t, "x", "testfiles", **settings)
+    r = t.run(plugcalls(*[("tf_do", {"text": s}) for s in scripts]))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    return [e["text"].replace("\n", "; ") for e in r.all("tool.end")]
+
+
+@scenario(bound=20)
+def plugin_wasi_modes(t):
+    """A file is opened for what was asked and no more: one that the user
+    may write but not read opens to be written and appended to, and one
+    they may only read, to be read, also where it is to be made if it's
+    missing. A FIFO in a folder is listed, though not by fs_list, and
+    removed, and so its folder is cleared."""
+    if t.host.windows:
+        return
+    d = t.host.join(t.base, "granted")
+    t.host.mkdir(d)
+    for name, mode in (("drop", 0o200), ("fixed", 0o444)):
+        t.host.write(t.host.join(d, name), name)
+        os.chmod(t.host.join(d, name), mode)
+    pipes = t.host.join(d, "pipes")
+    t.host.mkdir(pipes)
+    t.host.write(t.host.join(pipes, "a"), "a")
+    os.mkfifo(t.host.join(pipes, "fifo"))
+    modes, fifo = filesdone(
+        t, "open 5 drop 0 0 w 0;write 6 D;open 5 drop 0 0 w 1;write 7 !;read 7 9;"
+           "open 5 fixed 0 1 r 0;read 8 9;open 5 fixed 0 1 rw 0;open 5 drop 0 0 r 0;"
+           "open 5 new 0 1 r 0;read 9 9;close 6;close 7;close 8;close 9",
+        f"open 5 pipes 0 2 r 0;walk 6 400;fslist {pipes};pstat 6 fifo 0;open 6 fifo 0 0 r 0;"
+        "unlink 6 a;rmdir 5 pipes;unlink 6 fifo;walk 6 400;rmdir 5 pipes", _write=d)
+    root = os.geteuid() == 0  # whom no mode keeps out
+    t.check(modes == "open 0 6; write 0 1; open 0 7; write 0 1; read 8; open 0 8; read 0 fixed; "
+                     "open 2; open 2; open 0 9; read 0 ; close 0; close 0; close 0; close 0" or root,
+            f"modes: {modes}")
+    t.check(re.fullmatch(r'open 0 6; walk 0  a/4 fifo/0; fslist 0 \[\{"name":"a",[^{]*\}\]; '
+                         "pstat 0 0 0 [0-9]+; open 58; unlink 0; rmdir 55; unlink 0; walk 0; "
+                         "rmdir 0", fifo), f"a FIFO: {fifo}")
+    os.chmod(t.host.join(d, "drop"), 0o600)
+    t.check(t.host.read(t.host.join(d, "drop")) == "Drop!", "written, and appended to")
+    t.check(not os.path.exists(pipes), "its folder is gone")
+
+
 @scenario(bound=40)
 def plugin_wasi_net(t):
     """A connection of prospero_net_open's as a descriptor, by each

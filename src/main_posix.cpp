@@ -945,7 +945,8 @@ static Dirent *os_list(Os *os, Arena *a, Real path)
     return listfd(a, fd, 0, 0);
 }
 
-// links: each as itself, for os_listlinks, else as what it leads to.
+// links: each as itself, for os_listlinks, and sockets, FIFOs and devices
+// too, else as what it leads to.
 static Listing listallfd(Arena *a, i32 fd, b32 links, b32 dirs, iz max,
                          void (*beat)(void *), void *ctx)
 {
@@ -972,8 +973,9 @@ static Listing listallfd(Arena *a, i32 fd, b32 links, b32 dirs, iz max,
         if (fstatat(fd, e->d_name, &st, links ? AT_SYMLINK_NOFOLLOW : 0)) {
             continue;  // a broken link, or gone since
         }
-        b32 link = links && S_ISLNK(st.st_mode);
-        if (!link && !S_ISDIR(st.st_mode) && (dirs || !S_ISREG(st.st_mode))) {
+        b32 link  = links && S_ISLNK(st.st_mode);
+        b32 other = !link && !S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode);
+        if ((other && !links) || (dirs && !S_ISDIR(st.st_mode))) {
             continue;
         }
         if (r.len == max) {
@@ -986,6 +988,7 @@ static Listing listallfd(Arena *a, i32 fd, b32 links, b32 dirs, iz max,
         d->mtime = mtimems(&st);
         d->isdir = S_ISDIR(st.st_mode);
         d->link  = link;
+        d->other = other;
         d->next  = r.head;
         r.head = d;
         r.len++;

@@ -1052,8 +1052,9 @@ static Str fileall(FileTest *f, Arena *a, iz fd)
     return n<0 ? Str{} : Str{buf, n};
 }
 
-// A folder's entries in byte order, "name/", "name@" for a link, or
-// "name:size", and " more" where some were left out.
+// A folder's entries in byte order, "name/", "name@" for a link, "name?"
+// for what is none of these nor a file, or "name:size", and " more" where
+// some were left out.
 static Str linkshow(FileTest *f, Arena *a, Real dir, iz max)
 {
     Listing l = os_listlinks(f->os, a, dir, max);
@@ -1072,8 +1073,8 @@ static Str linkshow(FileTest *f, Arena *a, Real dir, iz max)
         print(&b, ents[i]->name);
         if (ents[i]->link) {
             print(&b, ents[i]->isdir ? Str("@/") : Str("@"));
-        } else if (ents[i]->isdir) {
-            putbyte(&b, '/');
+        } else if (ents[i]->isdir || ents[i]->other) {
+            putbyte(&b, ents[i]->isdir ? '/' : '?');
         } else {
             putbyte(&b, ':');
             print(&b, ents[i]->size);
@@ -1167,6 +1168,18 @@ static void testopenfiles(FileTest *f, Arena scratch)
               os_filestat(os, a.fd).size==9 &&
               filetry(f, scratch, one, rw|OF_TRUNC)==FILE_OK && !os_filestat(os, a.fd).size,
               "OF_TRUNC alone empties, and only to write");
+
+    // To read, and made if it is missing
+    filecheck(f, filetry(f, scratch, two, OF_READ|OF_CREATE)==FILE_OK &&
+              os_lstat(os, scratch, two).type==STAT_FILE &&
+              os_filewrite(os, a.fd, 0, "kept") &&
+              filetry(f, scratch, one, OF_READ|OF_CREATE|OF_NEW)==FILE_EEXIST,
+              "a new file opened to read");
+    b = os_fileopen(os, scratch, one, OF_READ|OF_CREATE);
+    filecheck(f, b.fd!=-1 && fileall(f, &scratch, b.fd)=="kept" &&
+              !os_filewrite(os, b.fd, 0, "bad") && os_filesize(os, a.fd, 0) &&
+              os_unlink(os, scratch, two)==FILE_OK, "one that is there opened to read");
+    os_fileclose(os, b.fd);
 
     // Open while its name goes to another file, or away
     os_filewrite(os, a.fd, 0, "first");
@@ -1519,7 +1532,7 @@ static void testfilecalls(ProcTest *p, Arena *perm, Arena scratch)
             Str("ln -s ../out link && ln -s ../../out deep/link && ln -s .. deep/up && "
                 "ln -s ../out swaplink && "
                 "ln -s ../out/secret file && ln -s ../out/secret swapfilelink && "
-                "ln -s gone nowhere && mkfifo ../fifo swapfifoother");
+                "ln -s gone nowhere && mkdir ../pipes && mkfifo ../pipes/fifo swapfifoother");
         cmd = concat(&names, old ? Str("cd files1/ws && ") : Str("cd files0/ws && "), cmd);
         Str       log = join(&names, top, "links.log");
         ProcWatch w   = {};
@@ -1533,12 +1546,19 @@ static void testfilecalls(ProcTest *p, Arena *perm, Arena scratch)
         } else if (!check(p->t, ok, "links made by the shell")) {
             say(os, os_read(os, &a, log, 1<<12).data);
         } else {
-            Real fifo = filein(&names, normpath(&names, real, ".", win), "fifo");
-            i64  t0   = os_ticks(os);
+            Real pipes = filein(&names, normpath(&names, real, ".", win), "pipes");
+            Real fifo  = filein(&names, pipes.path, "fifo");
+            i64  t0    = os_ticks(os);
             filecheck(&f, win || (filetry(&f, a, fifo, OF_READ)==FILE_ETYPE &&
                       filetry(&f, a, fifo, OF_WRITE)==FILE_ETYPE &&
                       filetry(&f, a, fifo, OF_READ|OF_WRITE)==FILE_ETYPE &&
                       os_ticks(os)-t0<1000000), "a FIFO opened");
+            filecheck(&f, win || (linkshow(&f, &a, pipes, 9)=="fifo?" &&
+                      os_listall(os, &a, pipes, 0, 9).ok && !os_listall(os, &a, pipes, 0, 9).len &&
+                      os_lstat(os, a, fifo).type==STAT_OTHER &&
+                      os_rmdir(os, a, pipes)==FILE_ENOTEMPTY &&
+                      os_unlink(os, a, fifo)==FILE_OK && os_rmdir(os, a, pipes)==FILE_OK),
+                      "a FIFO listed by os_listlinks alone, and its folder cleared");
             f.files = os_stat(os, a, join(&names, f.ws, "file")).type == STAT_FILE;
             testfileswap(&f, perm, a, "swap", "swaplink", "secret");
             if (f.files) {

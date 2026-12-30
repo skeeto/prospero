@@ -3179,6 +3179,32 @@ static void testplugfiles(Test *t)
                "size 8\nopen 0 11\nopen 31\nopen 31\n"
                "open 31\nopen 20\npstat 0 4 2 0\npstat 0 4 5 0\n"
                "close 0\npstat 8\nsync 0\nadvise 0\ndir 54");
+        // What the system is asked for: no more than what is meant to be done,
+        // and to read what is meant to have neither
+        struct {
+            Str how;
+            i32 want;
+        } asks[] = {
+            {"0 0 w 0", OF_WRITE},
+            {"0 0 w 1", OF_WRITE},
+            {"0 0 r 0", OF_READ},
+            {"0 1 r 0", OF_READ|OF_CREATE},
+            {"0 1 w 0", OF_WRITE|OF_CREATE},
+            {"0 1 rw 0", OF_READ|OF_WRITE|OF_CREATE},
+            {"0 8 r 0", OF_READ|OF_WRITE|OF_TRUNC},
+            {"0 8 - 0", OF_WRITE|OF_TRUNC},
+            {"0 1 - 0", OF_READ|OF_CREATE},
+            {"0 0 - 0", OF_READ},
+        };
+        PtFiles *q = ptfiles(&a);
+        for (i32 i = 0; i < countof(asks); i++) {
+            Str what = concat(&a, "open.asks ", asks[i].how);
+            expect(t, what, ptfilesdo(q, concat(&a, "open 5 a.txt ", asks[i].how)),
+                   "open 0 7");
+            expect(t, what, istr(&a, q->os->opens[0].how), istr(&a, asks[i].want));
+            ptfilesdo(q, "close 7");
+        }
+        plugfree(q->p);
         // Seek, set_flags, sync, tell, advise, filestat_get, poll: 136314044,
         // and to read 2, to write 4194625. A folder's are its own
         expect(t, "open.rights", ptfilesdo(r,
@@ -3268,6 +3294,30 @@ static void testplugfiles(Test *t)
         expect(t, "rw.readfails", ptfilesdo(r, "seek 9 0 0;read 9 3;tell 9"),
                "seek 0 0\nread 29\ntell 0 0");
         r->os->failreads = 0;
+
+        // A buffer over the array that says where the next is: what the file
+        // has there is no pointer of the plugin's. From a worker, then from
+        // what was read ahead; and the next call has a new instance
+        ptmade(r, "/w/over", Str{(u8 *)"\0\0\0\0\0\0\0\0\xf0\xff\xff\xff\x40\0\0\0more", 20});
+        Str outside = "a pointer and length outside memory";
+        Str over    = ptfilesdo(r, "open 5 over 0 0 r 0;readover 10 64");
+        expect(t, "rw.over", istr(&a, startswith(over, "failed: ") && find(over, outside)>=0),
+               "1");
+        over = ptfilesdo(r, "open 5 over 0 0 r 0;read 7 1;seek 7 0 0;readover 7 64");
+        expect(t, "rw.over.ahead", istr(&a, startswith(over, "failed: ") &&
+                                            find(over, outside)>=0), "1");
+        expect(t, "rw.over.next", ptfilesdo(r, "open 5 over 0 0 r 0;seek 7 16 0;read 7 9"),
+               "open 0 7\nseek 0 16\nread 0 more");
+        expect(t, "rw.over.short", ptfilesdo(r, "seek 7 16 0;readover 7 64;close 7"),
+               "seek 0 16\nreadover 0 4\nclose 0");
+        // And other results over what they are made of
+        Str val = concat(&a, concat(&a, "\"", ptrepeat(&a, "0123456789", 9)), "\"");
+        Str doc = concat(&a, concat(&a, "{\"k\":", val), ",\"z\":\"0123456789\"}");
+        expect(t, "rw.over.json", ptfilesdo(r, concat(&a, "rawover ", doc)),
+               concat(&a, "rawover 0 ", val));
+        expect(t, "rw.over.poll", ptfilesdo(r, "pollover r5 r50 w1 m0"),
+               "pollover 0 r5=0/0/0 r50=8/0/0 w1=0/0/0 m0=0/0/0");
+        ptfilesdo(r, "open 5 w.txt 0 0 rw 0;open 5 w.txt 0 0 rw 0;open 5 w.txt 0 0 rw 0");
 
         // Past 16 MiB, a write is short, and so is a read
         expect(t, "rw.big", ptfilesdo(r,
@@ -3385,6 +3435,25 @@ static void testplugfiles(Test *t)
             n += endswith(c.head, "/4");
         }
         expect(t, "dir.many", istr(&a, n + endswith(s, "/4")), "301");
+
+        // As many as may be, and one more
+        Str most = ptpath(&a, "/w/most");
+        os_mkdirs(r->os, r->x, most);
+        for (i32 i = 0; i < PLUG_LISTMAX; i++) {
+            VFile *f = alloc<VFile>(&r->os->mem);
+            f->path      = concat(&r->os->mem, concat(&r->os->mem, most, "/"),
+                                  istr(&r->os->mem, i));
+            f->exists    = 1;
+            f->next      = r->os->files;
+            r->os->files = f;
+        }
+        Str list = concat(&a, "fslist ", most);
+        expect(t, "dir.most", ptfilesdo(r, "open 5 most 0 2 r 0;dir 8 30 0"),
+               "open 0 8\ndir 0 30 0/4/1 ...");
+        expect(t, "dir.most.fs_list", ptfilesdo(r, list), "fslist 0 ");
+        ptmade(r, "/w/most/more", "");
+        expect(t, "dir.toomany", ptfilesdo(r, "dir 8 30 0"), "dir 61");
+        expect(t, "dir.toomany.fs_list", ptfilesdo(r, list), "fslist -7");
         plugfree(r->p);
     }
 
@@ -3647,6 +3716,50 @@ static void testplugfiles(Test *t)
         expect(t, "close.none", concat(&a, istr(&a, r->fs->closer), istr(&a, !!r->fs->closing)),
                "01");
         plugfree(r->p);
+    }
+
+    // Closed while its path is marked as not responding, by its number or as
+    // the instance ends: it is asked for once, and again only as the next
+    // file job ends, until the mark is gone
+    for (i32 ends = 0; ends < 2; ends++) {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        ptfilesdo(r, "open 5 a.txt 0 0 r 0;open 5 sub/b.txt 0 0 r 0");
+        FsPool *q = r->fs->pool;
+        q->manual = 1;
+        ptfilesdo(r, "pstat 5 a.txt 0");
+        i32 at = fsbegin(q);
+        q->workers[at].given = ptpath(&a, "/w/a.txt");  // as fsat has it, there by now
+        r->os->now += FS_STUCK;
+        fstick(q, r->x, r->os->now);
+        expect(t, "marked", ptfilesrun(r), "pstat 73");
+        i64 was = r->fs->serial;
+        if (ends) {
+            plugunload(r->p, r->x, ptdone, &r->seen);
+        } else {
+            ptfilesdo(r, "close 7");
+        }
+        i32 runs = 0;
+        for (i32 w; runs<9 && (w = fsbegin(q))>=0; runs++) {
+            ptfilesend(r, w);
+        }
+        expect(t, "marked.once", concat(&a, istr(&a, runs), istr(&a, r->fs->serial-was)), "11");
+        expect(t, "marked.kept", concat(&a, istr(&a, ptopens(r->os)),
+                                        istr(&a, !!r->fs->closing)), ends ? Str("11") : Str("21"));
+        if (!ends) {  // another job, elsewhere, and the mark is still there
+            ptfilesdo(r, "pstat 5 sub 0");
+            for (runs = 0; runs<9 && (was = fsbegin(q))>=0; runs++) {
+                ptfilesend(r, (i32)was);
+                ptfilesrun(r);
+            }
+            expect(t, "marked.again", concat(&a, istr(&a, runs), istr(&a, ptopens(r->os))), "22");
+        }
+        ptfilesend(r, at);  // the file system responds
+        ptfilespool(r);
+        expect(t, "marked.closed", istr(&a, ptopens(r->os)), ends ? Str("0") : Str("1"));
+        plugfree(r->p);
+        ptfilespool(r);
+        expect(t, "marked.ends", istr(&a, ptopens(r->os)), "0");
     }
 
     // The names of paths, for each system

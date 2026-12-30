@@ -87,6 +87,7 @@ struct Dirent {
     i64     mtime;  // Unix epoch milliseconds
     b32     isdir;
     b32     link;   // a link itself, which only LIST_LINKS lists
+    b32     other;  // a socket, a FIFO or a device, which only os_listlinks lists
 };
 
 // What os_list lists too, any of these.
@@ -453,7 +454,8 @@ static i32     os_rmdir(Os *, Arena, Real);         // an empty folder
 // Over an existing file or link, or a folder over an empty one.
 static i32     os_rename(Os *, Arena, Real from, Real to);
 // As os_listall, but a link is listed as one (Dirent.link), wherever it
-// leads and if it leads nowhere.
+// leads and if it leads nowhere, and what is neither file nor folder is
+// listed too (Dirent.other; Windows has none).
 static Listing os_listlinks(Os *, Arena *, Real, iz max, void (*beat)(void *) = 0,
                             void *ctx = 0);
 
