@@ -506,15 +506,19 @@ static Str capnames[] = {
                        // though sent again. share {sid, seen: 1, phone}
                        // says that one has it open. share {sid, ask: 1}
                        // only tells what it would mean: steer or why not,
+                       // any, if a phone may do all that the user may, and
+                       // why no sandbox holds that (unboxed),
                        // the commands' network, what the agent has beyond
                        // the sandbox with no ask (more [{kind, name}]), and
                        // how many other sessions, which it may message,
                        // have no limits (free). Records share {on,
-                       // until, steer, why?, ask: {req, allow, why?}} say
+                       // until, steer, why?, any?, ask: {req, allow,
+                       // why?}} say
                        // what a phone may do now, also to a frontend that
                        // opens the session (none comes if it isn't shared);
                        // list has shared (until), and status counts them
-                       // (shared). Where one may steer, the desktop asks
+                       // (shared). Where one may steer, but not do all
+                       // that the user may, the desktop asks
                        // each time, and so do subagents on other hosts
                        // (asks of kind host)
     "phones",          // phones: those paired [{id, name, paired, seen?,

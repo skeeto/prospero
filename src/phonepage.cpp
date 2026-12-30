@@ -457,6 +457,21 @@ static f32 pageask(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw)
         }
         y += ws.y + gap;
     }
+    // What one Allow holds for beyond this once, which the window says in
+    // its tooltip
+    Str holds = !allow                 ? Str{} :
+                t->scope=="approve"     ? Str("Allow holds from now on, for every session, until a "
+                                              "web include changes a url.") :
+                t->scope=="mcp.project" ? Str("Allow holds for this session and its subagents.") :
+                                          Str{};
+    if (holds.len) {
+        ImVec2 ws = textsize(font, size, holds, width);
+        if (draw) {
+            dl->AddText(font, size, v2(o.x, o.y+y), g->pal->amber,
+                        holds.cdata, holds.cdata+holds.len, width);
+        }
+        y += ws.y + gap;
+    }
 
     // Only where they lie still under the finger (Page.askkey)
     if (draw) {

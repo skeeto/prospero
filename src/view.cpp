@@ -492,7 +492,8 @@ struct ViewShare {
     b32 on;
     i64 until;      // epoch ms: it ends then, if no phone has it open before
     b32 steer;      // a phone may steer it,
-    Str why;        //   or why not
+    Str why;        //   or why not,
+    b32 any;        //   and do all that the user may
     Str req;        // the ask that waits, which a phone may allow,
     b32 allow;
     Str no;         //   or why not
@@ -4642,6 +4643,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         h.until  = jsonint(jsonget(j, "until"), 0);
         h.steer  = jsonflag(jsonget(j, "steer"), 0);
         h.why    = clone(&v->aux, jsonstr(jsonget(j, "why")));
+        h.any    = jsonflag(jsonget(j, "any"), 0);
         h.req    = clone(&v->aux, jsonstr(jsonget(k, "req")));
         h.allow  = jsonflag(jsonget(k, "allow"), 0);
         h.no     = clone(&v->aux, jsonstr(jsonget(k, "why")));

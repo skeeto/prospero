@@ -18,7 +18,12 @@
 // phone may do. That is as far as the session's sandbox reaches, and
 // what the user allowed the session for good, so a session in Bypass
 // mode, or whose commands run unsandboxed, a phone only watches, stops
-// and denies (phonesteer). Two things that no sandbox holds ask first
+// and denies (phonesteer). With [mobile] steer = any none of that holds:
+// a phone may do there what the user may, but for the answers that allow
+// for good. A plain allow of credentials holds for good all the same, and
+// one of a project's servers for the session, as at the computer.
+//
+// Two things that no sandbox holds ask first
 // where a phone may steer (phoned), whatever was allowed: the desktop,
 // from which the agent could click in Prospero's own window, and
 // subagents on other hosts. A phone allows neither (phoneallow), and the
@@ -369,11 +374,18 @@ static i64 sharenext(Engine *e)
 
 // What a phone may do
 
-// Why a phone may not steer a session, nor allow its asks, or null, in
-// words to follow "a phone can't ...: ". The session's own mode and
-// shells decide, and those of the sessions it works for: any shell the
-// agent may name (shellcall), as each command picks one.
-static Str phonesteer(Session *s)
+// Whether phones may do in a shared session what the user may, whatever
+// holds its commands, for one who has a sandbox around Prospero, say.
+static b32 phonesany(Engine *e)
+{
+    return e->cfg && trim(cfgget(e->cfg, "mobile", {}, "steer", 0))=="any";
+}
+
+// Why no sandbox holds a session, or null, in words to follow "a phone
+// can't ...: ". The session's own mode and shells decide, and those of
+// the sessions it works for: any shell the agent may name (shellcall),
+// as each command picks one.
+static Str phonefree(Session *s)
 {
     for (i32 n = 0; s && n<=TASK_DEPTH+8; s = s->parent, n++) {
         Engine *e = s->e;
@@ -395,6 +407,13 @@ static Str phonesteer(Session *s)
     return {};
 }
 
+// Why a phone may not steer a session, nor allow its asks, or null, as
+// for one that isn't in memory (s null).
+static Str phonesteer(Session *s)
+{
+    return !s || phonesany(s->e) ? Str{} : phonefree(s);
+}
+
 // The phone that what a session does goes back to, by its name: the
 // latest message or answer there is from it, or in a session that this
 // one works for. Null if it is the user's at the computer, or nobody's.
@@ -409,10 +428,11 @@ static Str phoneword(Session *s)
 
 // Whether a phone may steer the session now, or did last, shared still
 // or not. What no sandbox holds is then the user's to allow, each time,
-// whatever was allowed for good (deskcall, taskneedsask).
+// whatever was allowed for good (deskcall, taskneedsask). Not where
+// phones may do all that the user may.
 static b32 phoned(Session *s)
 {
-    return (shared(s) || phoneword(s).len) && !phonesteer(s).len;
+    return !phonesany(s->e) && (shared(s) || phoneword(s).len) && !phonesteer(s).len;
 }
 
 // Whether the sandbox hides from the session's commands what an ask is
@@ -453,9 +473,13 @@ static b32 phonehides(Session *s, Arena scratch, GuardPath *gp)
 // Why a phone may not allow the ask that waits in a session it may
 // steer, or null, in words to follow "a phone can't allow this: ". It
 // allows what the session's commands could do without asking, plans, the
-// agent's questions, and what a plugin wants the user to decide.
+// agent's questions, and what a plugin wants the user to decide, or with
+// [mobile] steer = any whatever it is.
 static Str phoneallow(Session *s, Arena scratch)
 {
+    if (phonesany(s->e)) {
+        return {};
+    }
     Ask *k   = &s->ask;
     Str  net = shellnet(s->e, s, &s->te.shell)==SBNET_FULL
                ? Str{} : Str("the session's commands don't have the whole network");
@@ -536,6 +560,9 @@ static void sharetell(Session *s, Arena scratch)
         putintkey(&w.json, "steer", !why.len);
         if (why.len) {
             putstrkey(&w.json, "why", why);
+        }
+        if (phonesany(e)) {
+            putintkey(&w.json, "any", 1);
         }
     }
     if (ask) {
@@ -778,7 +805,7 @@ static b32 phonegate(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
 
 // What the user may want to know before sharing a session
 
-// Whether a session has no limits (phonesteer). One that isn't in memory
+// Whether a session has no limits (phonefree). One that isn't in memory
 // is as its log leaves it, but for its role's tools, and runs its commands
 // as the settings are now.
 static b32 sharefree(Engine *e, Arena scratch, Str sid)
@@ -786,7 +813,7 @@ static b32 sharefree(Engine *e, Arena scratch, Str sid)
     Session *s     = findsession(e, sid);
     Session *ghost = s ? 0 : ghostsession(e, scratch, sid, {});
     s = s ? s : ghost;
-    b32 r = s && phonesteer(s).len;
+    b32 r = s && phonefree(s).len;
     if (ghost) {
         dropsession(e, ghost);
     }
@@ -942,7 +969,9 @@ static Slice<ShareMore> sharemore(Session *s, Arena *a, Arena scratch)
 
 // share {sid, ask}: nothing changes, but the reply says what sharing the
 // session means, for the user to decide: whether a phone could steer it,
-// or why not, the network of its commands, if it has any, what its agent
+// or why not, whether it could do all that the user can (any) and why no
+// sandbox holds that (unboxed), the network of its commands, if it has
+// any, what its agent
 // has beyond the sandbox with no ask (more), and how many other sessions
 // it may message that have no limits (free).
 static void shareask(Engine *e, Arena scratch, i64 id, Str sid)
@@ -962,6 +991,7 @@ static void shareask(Engine *e, Arena scratch, i64 id, Str sid)
     }
     i64   free = sharefrees(e, scratch, sid);
     Str   why  = phonesteer(s);
+    Str   box  = phonefree(s);
     Buf   b(&scratch, 1<<14);
     EvOut w = evbegin(&b, sid, 0, os_time(e->os), EV_REPLY);
     putintkey(&w.json, "id", id);
@@ -969,6 +999,12 @@ static void shareask(Engine *e, Arena scratch, i64 id, Str sid)
     putintkey(&w.json, "steer", !why.len);
     if (why.len) {
         putstrkey(&w.json, "why", why);
+    }
+    if (phonesany(e)) {
+        putintkey(&w.json, "any", 1);
+        if (box.len) {
+            putstrkey(&w.json, "unboxed", box);
+        }
     }
     if (tooloffered(&s->te, TOOL_SHELL)) {
         putstrkey(&w.json, "network", sbnetnames[shellnet(e, s, &s->te.shell)]);

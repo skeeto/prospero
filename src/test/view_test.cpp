@@ -1328,6 +1328,9 @@ static void test_viewphones(Test *t)
     expect(t, "viewshare.bypass", v->share.why, "Bypass mode is on");
     expect(t, "viewshare.bypass.steer", istr(&a, v->share.steer), istr(&a, 0));
     expect(t, "viewshare.bypass.req", v->share.req, "");
+    expect(t, "viewshare.any.not", istr(&a, v->share.any), istr(&a, 0));
+    apply(v, a, R"({"sid":"s","ts":0,"ev":"share","on":1,"until":86400000,"steer":1,"any":1})");
+    expect(t, "viewshare.any", istr(&a, v->share.any), istr(&a, 1));
     apply(v, a, R"({"sid":"s","ts":0,"ev":"share","on":0})");
     expect(t, "viewshare.off", istr(&a, v->share.on), istr(&a, 0));
     expect(t, "viewshare.off.why", v->share.why, "");

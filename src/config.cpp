@@ -1041,6 +1041,14 @@ static CfgKey cfgschema[] = {
      "that this computer is on. What comes by way of this computer itself, such as "
      "through Tailscale's serve or a proxy that runs here, has to be paired "
      "still. A proxy on another computer lets in everyone who can reach it"},
+    {"mobile", "steer", CFG_ENUM, "sandboxed", {}, "sandboxed any", "mobile",
+     "Which shared sessions a mobile device may steer. sandboxed: those whose "
+     "commands the sandbox holds, and it may allow only what they could do "
+     "without asking. any: all of them, in Bypass mode too, and it may allow "
+     "whatever you may at the computer, so whoever has the device can do "
+     "anything on this computer that you can. With pairing off, so can anyone "
+     "who reaches the address in listen. Meant for a Prospero that runs in a "
+     "sandbox of your own"},
     {"mobile", "port", CFG_INT, "8731", {}, {}, "mobile",
      "The port at which Prospero takes the devices' requests: on this computer "
      "itself (127.0.0.1 and ::1), and at the address in listen. Once mobile "

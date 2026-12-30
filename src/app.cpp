@@ -1260,7 +1260,9 @@ struct GuiPhones {
     Str             askerr;    //   what it said:
     b32             asked;
     b32             steer;     //   a phone may steer it,
-    Str             nowhy;     //   or why not
+    Str             nowhy;     //   or why not,
+    b32             any;       //   or do all that the user may, and why no
+    Str             unboxed;   //   sandbox holds that
     Str             network;   //   its commands', if it has any
     Str             more;      //   what its agent has beyond the sandbox
     i64             free;      //   other sessions that have no limits
@@ -27743,11 +27745,12 @@ static DriveOp phonesops[] = {
     PRESS(T_NAMED, "phone cancel", 400),
     PHONESARE("step|closed"),
     // The engine looks at the file as commands come, once a second at most
-    {OP_SAY, 0, 0, 0, 1500, "lan pairing = no"},
+    {OP_SAY, 0, 0, 0, 1500, "lan pairing = no; steer = any"},
     ROWMENU("Share with mobile"),
     PHONES("open|1"),
     PHONES("step|share"),
     PHONES("asked|1"),
+    PHONESARE("any|1"),
     {OP_SHOT, 0, 0, 0, 500, "phones-open"},
     PRESS(T_NAMED, "phone cancel", 400),
     {OP_SAY, 0, 0, 0, 1500, "lan"},
@@ -32615,6 +32618,8 @@ static b32 phonesis(Gui *g, Arena a, Str text)
         got = p->got ? phonenames(p, &a, want.head=="on") : got;
     } else if (want.head == "open") {
         print(&n, (i64)p->open);
+    } else if (want.head == "any") {
+        print(&n, (i64)p->any);
     } else if (want.head == "asked") {
         print(&n, (i64)p->asked);
     } else if (want.head == "pairing") {

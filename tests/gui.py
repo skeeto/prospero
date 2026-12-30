@@ -821,10 +821,11 @@ class PhonePart(threading.Thread):
         self.phone = self.phone or fake_phone.Phone(self.port, r["key"], name, via=self.via)
 
     def do_lan(self, extra):
-        """The settings that the window made for the network: with one
-        more, or gone."""
-        with_it = "listen = *\n" + extra + "\n" if extra else ""
-        text, n = re.subn(r"(?m)^listen *=.*\n", with_it, self.host.read(self.ini))
+        """The settings that the window made for the network: with more,
+        each after a ";", or gone."""
+        with_it = "listen = *\n" + extra.replace("; ", "\n") + "\n" if extra else ""
+        text, n = re.subn(r"(?m)^listen *=.*\n((pairing|steer) *=.*\n)*", with_it,
+                          self.host.read(self.ini))
         if n != 1:
             raise RuntimeError(f"{n} times listen")
         self.host.write(self.ini, text)

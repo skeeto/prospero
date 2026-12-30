@@ -124,12 +124,32 @@ allow or deny what the agent asks, but it allows only what the session's
 own commands could do without asking: what the sandbox holds
 ([The sandbox](help:permissions#the-sandbox)). A write outside the
 folder, an MCP server or the desktop waits for you at the computer, and
-the device says so. Nothing is allowed for good from a mobile device.
+the device says so. Nothing is allowed for good from a mobile device
+under these limits.
 
 **Without the sandbox** a mobile device can't steer. In Bypass mode, or
 where a session's commands run outside the sandbox, it can only read, stop
 the agent, deny what it asks, and end the sharing. Turn Bypass off at the
 computer, and the device can steer again.
+
+**To lift these limits**, set [`steer`](settings:mobile#steer):
+
+```ini
+[mobile]
+steer = any
+```
+
+A mobile device can then steer every session you share, in Bypass mode
+too, and allow whatever you could allow at the computer, each time it is
+asked. Two answers hold longer, and the page says so: sending
+credentials to a web include's address is allowed for good, and starting
+a project's MCP servers for the session.
+
+This is for when you run all of Prospero in a sandbox or a virtual
+machine of your own. Without one, whoever has the device can do anything
+on this computer that you can, and with pairing off, so can anyone who
+reaches the address in `listen`. What a subagent on another host asks
+can still be answered only at the computer.
 
 **Messages only**, in the page's menu at the top right (⋮), makes each
 turn's work one line, which a tap opens, as the button of that name does
@@ -173,7 +193,7 @@ tooltip says what mobile devices may do and which one is connected.
 - Mobile devices reach the session only while Prospero runs. Closing the
   window asks whether to go on in the background, where it still does.
 - Controlling the desktop, and subagents on other hosts, ask first even
-  if you had allowed them for good.
+  if you had allowed them for good, unless `steer` is `any`.
 - The page tells you what waits only while you look at it. The example
   plugin `ntfy`, which you build from Prospero's source, sends your
   mobile device a notification instead, with the beginning of what the

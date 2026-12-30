@@ -40657,6 +40657,87 @@ def share_unboxed(t):
         t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(conf=DESKALL, bound=40)
+def share_any(t):
+    """[mobile] steer = any: a phone steers a session that no sandbox
+    holds, in Bypass mode too, and allows a write outside and the desktop,
+    once each time, and what was allowed for good asks no more than
+    before. As the setting goes, so does all of that, an ask that waits
+    included."""
+    boxed(t, mode="off")
+    env = deskenv(t)
+    base = t.host.read(t.config)
+    free = base + "[mobile]\nsteer = any\n"
+    asked = t.host.join(t.work, "..", "asked.txt")
+    t.host.write(t.config, free)
+    h = t.headless(env=env)
+    try:
+        sid = sharesess(t, h)
+        r = h.call("share", sid=sid, ask=1)
+        t.check(r["steer"] == 1 and r.get("any") == 1 and "outside the sandbox" in r["unboxed"],
+                f"what it would mean: {r}")
+        share(t, h, sid)
+        e = sharerec(h, sid)
+        t.check(e["steer"] == 1 and e.get("any") == 1 and "why" not in e, f"{e}")
+
+        t.check(phone(h, "prompt", sid, text=OUTSIDE).get("ok") == 1, "it steers")
+        ask = nextask(h, sid)
+        t.check(sharewait(h, sid, ask)["allow"] == 1, "a write outside is its to allow")
+        refused(t, phone(h, "answer", sid, req=ask["req"], decision="always"), "never for good")
+        t.check(phone(h, "answer", sid, req=ask["req"], decision="allow").get("ok") == 1, "allowed")
+        ended(h, sid, 1)
+        t.check(t.host.read(asked) == "outside\n", "written")
+
+        # No ask that there wouldn't be without a phone (DESKALL: ask = false)
+        n = len(h.all("ask", sid))
+        t.check(phone(h, "prompt", sid, text=json.dumps(
+            [["desktop", {"action": "screenshot"}]])).get("ok") == 1, "the desktop")
+        ended(h, sid, 2)
+        t.check(len(h.all("ask", sid)) == n and h.all("tool.end", sid)[-1]["status"] == "ok",
+                "as the user has it")
+
+        # And where the user is asked, a phone may answer
+        t.host.write(t.config, re.sub(r"(?m)^ask *= *false$", "ask = true", free))
+        time.sleep(1.2)  # the engine looks once a second at most
+        t.check(phone(h, "prompt", sid, text=json.dumps(
+            [["desktop", {"action": "screenshot"}]])).get("ok") == 1, "again")
+        ask = nextask(h, sid, ask["seq"])
+        t.check(ask["kind"] == "desktop" and sharewait(h, sid, ask)["allow"] == 1, f"{ask}")
+        t.check(phone(h, "answer", sid, req=ask["req"], decision="allow").get("ok") == 1, "allowed")
+        ended(h, sid, 3)
+        t.check(h.all("tool.end", sid)[-1]["status"] == "ok", "it looked")
+        n += 1
+
+        h.call("mode", sid=sid, mode="bypass")
+        t.check("Bypass" in h.call("share", sid=sid, ask=1)["unboxed"], "it is said")
+        t.check(phone(h, "prompt", sid, text=OUTSIDE.replace('"outside"', '"again"'))
+                .get("ok") == 1, "it steers in Bypass mode")
+        ended(h, sid, 4)
+        t.check(t.host.read(asked) == "again\n" and len(h.all("ask", sid)) == n, "with no ask")
+        h.call("mode", sid=sid, mode="default")
+
+        # It ends while an ask waits
+        t.check(phone(h, "prompt", sid, text=OUTSIDE).get("ok") == 1, "one more")
+        ask = nextask(h, sid, ask["seq"])
+        t.check(sharewait(h, sid, ask)["allow"] == 1, "its to allow")
+        t.host.write(t.config, base)
+        deadline = time.monotonic() + 8
+        while h.all("share", sid)[-1]["steer"]:
+            t.check(time.monotonic() < deadline, "told as the setting goes")
+            time.sleep(0.05)
+            h.call("status")
+        e = h.all("share", sid)[-1]
+        t.check("any" not in e and not e["ask"]["allow"], f"{e}")
+        refused(t, phone(h, "answer", sid, req=ask["req"], decision="allow"), "outside the sandbox")
+        refused(t, phone(h, "prompt", sid, text="hi"), "can't steer")
+        t.check(phone(h, "answer", sid, req=ask["req"], decision="deny").get("ok") == 1, "denied")
+        ended(h, sid, 5)
+        t.check(t.host.read(asked) == "again\n", "not written")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=40)
 def share_allow(t):
     """What a phone may allow: to read what commands can read anyway, once,

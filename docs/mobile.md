@@ -110,6 +110,17 @@ computer.
 Where there is no sandbox, in Bypass mode or with commands outside it, a
 mobile device only reads, stops, denies, and ends the sharing.
 
+`[mobile] steer = any` lifts all of that, for a Prospero that runs in a
+sandbox of your own: a mobile device then steers every shared session,
+in Bypass mode too, and may allow whatever you may at the computer, but
+without the answers that allow for good. Two plain ones hold longer than
+once, there as at the computer: credentials for a url from a web
+include, for good, and a project's MCP servers, for the session. Nor do
+the desktop and subagents on other hosts ask again. So it can do on this
+computer all that you can, and with `pairing = no` so can anyone who
+reaches the address in `listen`. Only your own settings file can set it,
+not one that it includes.
+
 The session's agent can still message your other sessions, as any agent
 can, and what those do is held by their own sandboxes. Share with mobile
 says so before you share, with how many of them run without one, and

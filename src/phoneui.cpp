@@ -284,6 +284,9 @@ static void drawshared(Gui *g, Arena a, GuiSession *s, View *v)
     if (why.len) {
         print(&b, ". One can only read it, stop it, and deny what its agent asks: ");
         print(&b, why);
+    } else if (v->share.on && v->share.any) {
+        print(&b, ". One can read it, prompt it, stop it, and allow whatever its agent asks "
+                  "([mobile] steer = any)");
     } else {
         print(&b, ". One can read it, prompt it, stop it, and answer what its agent asks, "
                   "as far as its sandbox reaches");
@@ -466,6 +469,8 @@ static b32 onphonecmd(Gui *g, Arena scratch, i64 id, Request q, Json *j, b32 ok,
         p->askerr  = ok ? Str{} : clone(m, err);
         p->steer   = jsonint(jsonget(j, "steer"), 0) != 0;
         p->nowhy   = clone(m, jsonstr(jsonget(j, "why")));
+        p->any     = jsonint(jsonget(j, "any"), 0) != 0;
+        p->unboxed = clone(m, jsonstr(jsonget(j, "unboxed")));
         p->network = clone(m, jsonstr(jsonget(j, "network")));
         p->more    = phonemore(g, m, scratch, jsonget(j, "more"));
         p->free    = jsonint(jsonget(j, "free"), 0);
@@ -517,6 +522,7 @@ static void phonedialog(Gui *g, GuiSession *s)
     p->want     = 1;
     p->another  = !s;
     p->came     = p->err = p->askerr = p->nowhy = p->network = p->more = {};
+    p->unboxed  = {};
     p->asked    = p->shared = p->bad = 0;
     p->urlid    = p->shareid = p->copyat = 0;
     p->askid    = s ? guishareask(g, s) : 0;
@@ -570,7 +576,10 @@ static void phonesmeans(Gui *g, Arena a)
         print(&t, "On a mobile device you can only read it, with its subagents, stop it, "
                   "deny what its agent asks, and end the sharing: ");
         print(&t, p->nowhy);
-        print(&t, ".");
+        print(&t, ". The setting [mobile] steer = any lifts that.");
+    } else if (p->any) {
+        print(&t, "On a mobile device you can read it, with its subagents, prompt it, stop it, "
+                  "and allow whatever its agent asks, as you can here.");
     } else {
         Str net = p->network=="full"      ? Str("have the whole network") :
                   p->network=="external"  ? Str("have the internet and your local network") :
@@ -588,7 +597,23 @@ static void phonesmeans(Gui *g, Arena a)
     phonetext(finish(&t), 0);
     itemnamed(g, "phone may");
 
-    if (p->steer && p->more.len) {
+    if (p->any) {
+        Buf m(&a, 512);
+        print(&m, p->open ? Str("So with pairing off, anyone who reaches this computer's address can ")
+                          : Str("So whoever has the device can "));
+        print(&m, "do anything on this computer that you can. ");
+        if (p->unboxed.len) {
+            print(&m, "No sandbox holds this session: ");
+            print(&m, p->unboxed);
+            print(&m, ". ");
+        }
+        print(&m, "To change that, set [mobile] steer to sandboxed.");
+        ImGui::Spacing();
+        phonetext(finish(&m), g->pal->amber);
+        itemnamed(g, "phone any");
+    }
+
+    if (p->steer && !p->any && p->more.len) {
         ImGui::Spacing();
         phonetext(concat(&a, concat(&a, "Beyond that, its agent has with no ask: ", p->more), "."),
                   0);

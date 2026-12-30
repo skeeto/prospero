@@ -528,7 +528,14 @@ static void testphonesteer(Test *t)
         s->mode = MODE_BYPASS;
         expect(t, concat(&a, "phonesteer in Bypass mode: ", cases[i].what), phonesteer(s),
                "Bypass mode is on");
+        Str any = concat(&a, ini, "[mobile]\nsteer = any\n");
+        os_write(v.os, a, "/r/any.ini", any);
+        e->cfg = newconfig(v.os, &a, v.scratch, "/r/any.ini", 0);
+        expect(t, concat(&a, "phonesteer, any: ", cases[i].what), phonesteer(s), "");
+        expect(t, concat(&a, "phonefree, any: ", cases[i].what), phonefree(s),
+               "Bypass mode is on");
     }
+    expect(t, "phonesteer: not in memory", phonesteer(0), "");
 }
 
 // Sessions in a state directory of the test platform, each a session

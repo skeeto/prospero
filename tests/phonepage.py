@@ -675,6 +675,48 @@ def lan(r):
     r.rests(sid, turns=2)
 
 
+@case
+def unboxed(r):
+    """A session that no sandbox holds can't be steered from the page, and
+    with [mobile] steer = any it can, and a write outside is allowed."""
+    p, t = r.p, r.t
+    conf = t.host.read(t.config) + "[sandbox]\nmode = off\n"
+    r.h.close()
+    t.host.write(t.config, conf)
+    r.h = t.headless(env=r.env)
+    sid = r.session("Say hello")
+    r.pair()
+    r.rests(sid)
+    r.check(p.js("!cur.state.steer && text.disabled"), "nothing can be typed")
+    t.host.write(t.config, conf.replace("[mobile]\n", "[mobile]\nsteer = any\n"))
+    r.until(lambda: r.h.call("status") and p.js("!!cur.state.steer && !text.disabled"), "now it can")
+    r.say("Write outside")
+    p.until("cur.state.asks", "an ask")
+    b = p.area(ALLOW, "a button to allow it")
+    time.sleep(0.6)  # it answers only once it lies still
+    p.touch(b["x"] + b["w"]/2, b["y"] + 8)
+    a = r.logged(sid, "answer", lambda e: e["decision"] == "allow", "allowed")
+    r.check(a.get("phone") == "Test phone", f"{a}")
+    r.rests(sid, turns=2)
+    r.check(r.log(sid, "tool.end")[-1]["status"] == "ok", "it was written")
+
+    # Credentials for a web include's url: to allow them holds for good
+    scenarios.webinclude(t, "team.ini", f"[endpoint team]\nurl = {t.epurl}\nkey = env:TEAM_KEY\n")
+    r.h.close()
+    r.h = t.headless(env=dict(r.env, TEAM_KEY="k3y"))
+    own = r.h.call("new", cwd=t.work, model=t.model, endpoint="team", attended=1)["sid"]
+    r.h.call("share", sid=own, on=1)
+    r.h.call("prompt", sid=own, text="Say hello")
+    r.h.call("share", sid=sid, on=0)
+    p.go(r.url)  # which opens the only one
+    p.until(f"cur && cur.sid === '{own}' && cur.state.asks", "asks to send them")
+    b = p.area(ALLOW, "a button to allow it")
+    time.sleep(0.6)
+    p.touch(b["x"] + b["w"]/2, b["y"] + 8)
+    r.logged(own, "answer", lambda e: e["decision"] == "allow", "allowed")
+    r.rests(own)
+
+
 @case(before="delete window.OffscreenCanvas;")
 def thread(r):
     """Where a worker can't draw, the page's own thread does."""
