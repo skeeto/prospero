@@ -2948,11 +2948,19 @@ static void testnet(Selftest *t, Arena *perm, Arena scratch)
         os_connclose(os, s->c);
     }
 
-    // TLS with a server that has none
+    // TLS with a server that has none, unless this system has none itself
     a = scratch;
     c = nettest(&n, &a, 1<<16, w, s);
+    b32 old = 0;  // Windows XP
     if (c) {
         os_nettls(os, c);
+        netwatch(t, n.mb, w, 200, 1, 0, 0, 1, &a);
+        old = w->ends && w->err==HTTP_ECONNECT && find(w->why, "Windows 7")>=0;
+    }
+    if (old) {
+        os_netclose(os, c);
+        os_connclose(os, s->c);
+    } else if (c) {
         connwatch(os, n.sm, s, 5000, has10);
         check(t, s->got.len>=10 && s->got.data[0]==22, "TLS begins with a handshake");
         os_connwrite(os, s->c, "* BAD what is that?\r\n");
@@ -2963,7 +2971,7 @@ static void testnet(Selftest *t, Arena *perm, Arena scratch)
     }
 
     // One that doesn't answer: given up in time, or closed before that
-    for (i32 closed = 0; closed < 2; closed++) {
+    for (i32 closed = 0; closed < 2 && !old; closed++) {
         a  = scratch;
         *w = {};
         w->id  = ++n.id;
