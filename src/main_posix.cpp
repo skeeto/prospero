@@ -4242,8 +4242,13 @@ static b32 sockaddr(struct sockaddr_un *sa, Str path)
     return 1;
 }
 
+// A socket that no process spawned by another thread inherits: on Linux
+// it is so from the start, and on macOS none inherits any (os_spawn).
 static i32 cloexecsocket(i32 family = AF_UNIX)
 {
+    #ifdef __linux__
+    return socket(family, SOCK_STREAM|SOCK_CLOEXEC, 0);
+    #else
     i32 fd = socket(family, SOCK_STREAM, 0);
     if (fd >= 0) {
         fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -4253,6 +4258,21 @@ static i32 cloexecsocket(i32 family = AF_UNIX)
         #endif
     }
     return fd;
+    #endif
+}
+
+// The same of a connection accepted.
+static i32 cloexecaccept(i32 from)
+{
+    #ifdef __linux__
+    return accept4(from, 0, 0, SOCK_CLOEXEC);
+    #else
+    i32 fd = accept(from, 0, 0);
+    if (fd >= 0) {
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    return fd;
+    #endif
 }
 
 // The directory exists, is this user's alone, and is no link.
@@ -4446,7 +4466,7 @@ static void listentake(Listener *l, Os *os, i32 from, b32 port)
         nanosleep(&ts, 0);  // until one is freed
         return;
     }
-    i32 fd = accept(from, 0, 0);
+    i32 fd = cloexecaccept(from);
     if (fd < 0) {
         if (errno!=EINTR && errno!=ECONNABORTED && errno!=EAGAIN) {
             struct timespec ts = {0, 100000000};
@@ -4454,7 +4474,6 @@ static void listentake(Listener *l, Os *os, i32 from, b32 port)
         }
         return;
     }
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
     #ifdef SO_NOSIGPIPE
     i32 one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -4673,7 +4692,7 @@ static void loopthread(void *arg)
         if (!left || poll(&p, 1, (int)left)<=0) {
             break;
         }
-        i32 c = accept(l->fd, 0, 0);
+        i32 c = cloexecaccept(l->fd);
         if (c < 0) {
             continue;
         }
@@ -4708,11 +4727,10 @@ static b32 os_loopback(Os *os, Mailbox *mbox, u32 type, u64 id, i32 ms, Str path
     if (path.len > (iz)sizeof(Loopback::path)) {
         return 0;
     }
-    i32 fd = socket(AF_INET, SOCK_STREAM, 0);
+    i32 fd = cloexecsocket(AF_INET);
     if (fd < 0) {
         return 0;
     }
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
     if (*port) {
         int one = 1;  // the last sign-in's connections may linger there
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -5603,7 +5621,10 @@ static void netgot(Net *n, iz len)
 
 // Each line goes as it is written, without waiting for more, and a
 // server that is gone without a word, as after the computer slept, is
-// found so within two minutes.
+// found so within two minutes, if all that was sent had arrived. Else on
+// Linux there are no probes, and it is TCP that gives up sending it again,
+// after a quarter of an hour or so: whoever reads for an answer gives that
+// a time limit.
 static void netoptions(i32 fd)
 {
     i32 on = 1, idle = NET_IDLE, probe = NET_PROBE, probes = NET_PROBES;
