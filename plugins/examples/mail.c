@@ -20,8 +20,9 @@
 //
 // A message is known by its UID, which only grows, so what came between
 // two calls, or while Prospero wasn't running, is told as soon as it is
-// connected again, and once. Only if the service is stopped between
-// telling of a message and noting so is it told of twice. If the server
+// connected again, and once. Only if the plugin is stopped between
+// telling of a message and noting so is it told of twice: a call whose
+// time is up just then leaves the note to the next. If the server
 // numbers its messages anew (UIDVALIDITY), nobody can say which are new,
 // and the sessions are told that.
 //
@@ -1067,6 +1068,18 @@ static i32 fetchnewest(Arena scratch, Newest *r)
     return err;
 }
 
+// The place of a session that was told, but whose file wasn't written, as
+// the call's time was up: the next one writes it before it tells anyone.
+static Watcher owed;
+
+// Note how far the session of w was told. Returns 0 or an error.
+static i32 note(Arena scratch, Watcher *w)
+{
+    i32 r = prospero_fs_mkdir(prospero_lit("told"));
+    r = r ? r : putplace(scratch, file(&scratch, S("told/"), w->sid), w->at);
+    return r ? reply(S("a file in the plugin's folder can't be written"), r) : 0;
+}
+
 // Tell the session of w what is new to it. Returns 0, also when that has
 // to wait, or an error.
 static i32 tell(Arena scratch, Watcher *w, Newest *n)
@@ -1107,11 +1120,15 @@ static i32 tell(Arena scratch, Watcher *w, Newest *n)
     if (r == PROSPERO_ENOTFOUND) {
         dropwatcher(scratch, w->sid);  // the session was deleted
         return 0;
-    } else if (r==PROSPERO_EDENIED || r==PROSPERO_ELIMIT) {
+    } else if (r==PROSPERO_EDENIED || r==PROSPERO_ELIMIT || r==PROSPERO_EIO) {
         if (!refused) {
-            logstr(PROSPERO_WARN, S("new mail waits, as a session can't be told now: it's "
-                                    "archived, in the Trash or open in another Prospero, "
-                                    "has 8 notices to read, or is too long to take more"));
+            o = newout(&scratch);
+            print(&o, S("new mail waits, as the session "));
+            print(&o, w->sid);
+            print(&o, S(" can't be told now: it's archived, in the Trash or open in another "
+                        "Prospero, has 8 notices to read, is too long to take more, or "
+                        "can't be loaded"));
+            logstr(PROSPERO_WARN, outstr(&o));
         }
         refused = 1;
         return 0;  // each call of the service tries again
@@ -1121,9 +1138,15 @@ static i32 tell(Arena scratch, Watcher *w, Newest *n)
     refused = 0;
     w->at.validity = box.validity;
     w->at.next     = box.next;
-    r = prospero_fs_mkdir(prospero_lit("told"));
-    r = r ? r : putplace(scratch, file(&scratch, S("told/"), w->sid), w->at);
-    return r ? reply(S("a file in the plugin's folder can't be written"), r) : 0;
+    r = note(scratch, w);
+    if (r) {
+        static byte mem[1<<10];  // for a session's id and a time
+        Arena keep   = {mem, mem+countof(mem)};
+        owed         = *w;
+        owed.sid     = clone(&keep, w->sid);
+        owed.at.when = clone(&keep, w->at.when);
+    }
+    return r;
 }
 
 static b32 behind(Watcher *w)
@@ -1186,8 +1209,13 @@ static i32 idle(Arena scratch)
 int prospero_service(int len)
 {
     (void)len;  // nothing in it
-    Arena    scratch = perm;
-    Watchers w       = watchers(&scratch);
+    Arena scratch = perm;
+    i32   r       = owed.sid.len ? note(scratch, &owed) : 0;
+    if (r) {
+        return r;
+    }
+    owed.sid.len = 0;
+    Watchers w = watchers(&scratch);
     if (w.err) {
         return reply(S("the files in the plugin's folder can't be read"), w.err);
     } else if (!w.len) {
@@ -1195,7 +1223,7 @@ int prospero_service(int len)
         hangup();
         return PAUSE_MS;
     }
-    i32 r = box.sock ? 0 : begin(scratch);
+    r = box.sock ? 0 : begin(scratch);
     for (iz i = 0; !r && i<w.len; i++) {
         box.more |= behind(w.data+i);  // as one that couldn't be told
     }

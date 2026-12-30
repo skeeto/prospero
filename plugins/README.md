@@ -744,8 +744,8 @@ Its service logs in once, and waits for the server to speak up (`IDLE`),
 through call after call. Nearly all servers can do that, and the log
 says so of one that can't. Which message is the next to tell of is in a
 file for each session, so that what came while Prospero wasn't running
-is told once it is, and none twice unless Prospero is stopped just as it
-tells of one. The notice names the newest 20 at most, and says so if
-there were more. If the server numbers its messages anew
-(`UIDVALIDITY`), nobody can say which are new, and the session is told
-that instead.
+is told once it is, and none twice unless Prospero quits, or the plugin
+is turned off or reloaded, just as it tells of one. The notice names the
+newest 20 at most, and says so if there were more. If the server numbers
+its messages anew (`UIDVALIDITY`), nobody can say which are new, and the
+session is told that instead.

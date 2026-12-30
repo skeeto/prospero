@@ -36782,7 +36782,7 @@ def plugin_mail_(t, srv):
         srv.deliver(subject="Archived")
         mailtold(t, h, one, told + ["For both", "Archived"])
         end = time.monotonic() + 15
-        while "new mail waits, as a session can't be told now" not in pluglog(t, "mail"):
+        while f"new mail waits, as the session {two} can't be told now" not in pluglog(t, "mail"):
             t.check(time.monotonic() < end, "it says that it waits")
             time.sleep(0.05)
         t.check(h.call("archive", sid=two, on=0).get("ok") == 1, "no longer")
@@ -36853,6 +36853,72 @@ def plugin_mail_(t, srv):
     t.check(srv.said(maillogin(srv)), "the password came to the server")
     for secret in (fake_imap.PASSWORD, maillogin(srv)):
         t.check(secret not in pluglog(t, "mail") + str(h.events), "and shows nowhere else")
+
+
+@scenario(bound=40, posix=True)
+def plugin_mail_broken(t):
+    """The mail example with a session whose log can't be read: the
+    others are told of new mail all the same, whether they come before it
+    or after, over the same connection, and it is once it can be loaded."""
+    if not isinstance(t.host, LocalHost) or os.geteuid() == 0:
+        raise Skip("this takes files that can't be read, on this computer")
+    env = {"MAIL_TEST_PASSWORD": fake_imap.PASSWORD}
+    with imapserver(t) as srv:
+        mailplugin(t, srv)
+        h = t.headless(env=env)
+        try:
+            sids = sorted([msgnew(t, h), msgnew(t, h)])
+            for sid in sids:
+                t.check(mailcall(t, h, sid, 1, "mail_watch")[0] == "ok", "asked")
+        finally:
+            h.close()
+        for bad, good in (sids, sids[::-1]):
+            log = os.path.join(t.state, "sessions", bad, "events.jsonl")
+            os.chmod(log, 0)
+            srv.deliver(subject="New")
+            logins = srv.logins
+            h = t.headless(env=env)
+            try:
+                mailtold(t, h, good, ["New"])
+                v = plugwait(h, "mail", lambda p: p["service"]["calls"] >= 2 and
+                             p["service"].get("waiting") == "connection")["service"]
+                t.check(v["failed"] == 0 and srv.logins == logins+1,
+                        f"it goes on: {v}, {srv.logins-logins} logins")
+                t.check(f"the session {bad} can't be told now" in pluglog(t, "mail"), "says so")
+                os.chmod(log, 0o600)
+                mailtold(t, h, bad, ["New"])
+                mailtold(t, h, good, ["New"])
+            finally:
+                os.chmod(log, 0o600)
+                rc = h.close()
+            t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def plugin_mail_late(t):
+    """The mail example where each file it notes a place in takes a while
+    (PROSPERO_TEST_FSSTALL), so that the time of most calls of its service
+    is up once a session was told, but before that is noted: the next call
+    notes it, and none is told of a message twice."""
+    with imapserver(t) as srv:
+        mailplugin(t, srv, _tool_timeout="1")
+        h = t.headless(env={"MAIL_TEST_PASSWORD": fake_imap.PASSWORD,
+                            "PROSPERO_TEST_FSSTALL": "told=250"})
+        try:
+            sid = msgnew(t, h)
+            t.check(mailcall(t, h, sid, 1, "mail_watch")[0] == "ok", "asked")
+            told = [f"No. {i}" for i in range(8)]
+            for subject in told:
+                srv.deliver(subject=subject)
+                time.sleep(1.3)
+            mailtold(t, h, sid, told)
+            time.sleep(2)
+            mailtold(t, h, sid, told)
+            v = plugrow(h, "mail")["service"]
+            t.check(v["failed"] == 0, f"no call failed: {v}")
+        finally:
+            rc = h.close()
+        t.check(rc == 0, f"headless exit {rc}")
 
 
 def mailwatched(t, name):
