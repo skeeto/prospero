@@ -8,6 +8,7 @@ and may misbehave (modes):
     preauth    says that nobody need log in
     noidle     no IDLE
     sasl       refuses the login whatever it is
+    nouidnext  doesn't say which UID comes next, as a server needn't
 
 By hand, each line on stdin a new message with that subject:
 
@@ -257,8 +258,9 @@ class Conn:
         with self.srv.cond:
             self.count = len(self.srv.mails)
             nxt, validity = self.srv.next, self.srv.validity
+        nxt = "" if "nouidnext" in self.srv.modes else f"* OK [UIDNEXT {nxt}] ok {{12}}\r\n"
         self.say(f"* FLAGS (\\Seen)\r\n* {self.count} EXISTS\r\n* 0 RECENT\r\n"
-                 f"* OK [UIDVALIDITY {validity}] ok\r\n* OK [UIDNEXT {nxt}] ok {{12}}\r\n"
+                 f"* OK [UIDVALIDITY {validity}] ok\r\n{nxt}"
                  f"{tag} OK [READ-ONLY] examined\r\n")
 
     def do_noop(self, tag, arg):
@@ -271,7 +273,7 @@ class Conn:
 
     def do_fetch(self, tag, arg):
         seqs, items = arg.split(" ", 1)
-        first = int(seqs.partition(":")[0])
+        first = self.count if seqs == "*" else int(seqs.partition(":")[0])
         self.fetch(tag, items, lambda n, uid: n >= first)
 
     def fetch(self, tag, items, wanted, seen=False):
@@ -287,14 +289,15 @@ class Conn:
             if "BODYSTRUCTURE" in items:
                 tree = structure(email.message_from_bytes(data))
                 out += b"BODYSTRUCTURE " + tree.encode() + b" "
-            what = items[items.index("BODY.PEEK[")+10:].partition("]")[0]
-            most = int(items.rpartition("<0.")[2].partition(">")[0])
-            if what.startswith("HEADER.FIELDS ("):
-                got = self.fields(data, what[15:-1].lower().encode().split())
-            else:
-                got = section(data, what)
-            got = got[:most]
-            out += f"BODY[{what}]<0> {{{len(got)}}}\r\n".encode() + got
+            if "BODY.PEEK[" in items:
+                what = items[items.index("BODY.PEEK[")+10:].partition("]")[0]
+                most = int(items.rpartition("<0.")[2].partition(">")[0])
+                if what.startswith("HEADER.FIELDS ("):
+                    got = self.fields(data, what[15:-1].lower().encode().split())
+                else:
+                    got = section(data, what)
+                got = got[:most]
+                out += f"BODY[{what}]<0> {{{len(got)}}}\r\n".encode() + got
             out += f" UID {uid})\r\n".encode()
             if seen:
                 out += f"* {n} FETCH (UID {uid} FLAGS (\\Seen))\r\n".encode()

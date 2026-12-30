@@ -732,9 +732,8 @@ static i32 begin(Arena scratch)
     }
     box.validity = box.next = 0;
     r = ask(scratch, S("EXAMINE INBOX"), S("the server didn't open the inbox"));
-    if (!r && (box.validity<=0 || box.next<=0)) {
-        r = reply(S("the server doesn't number its messages (UIDVALIDITY, UIDNEXT)"),
-                  PROSPERO_EFAIL);
+    if (!r && box.validity<=0) {
+        r = reply(S("the server doesn't number its messages (UIDVALIDITY)"), PROSPERO_EFAIL);
     }
     return r;
 }
@@ -870,6 +869,30 @@ static Fetched fetched(Arena *a, Str s)
         }
     }
     return r;
+}
+
+// Have box.next after begin, also from a server that doesn't say it
+// (UIDNEXT), by the last message's UID. Returns 0 or an error.
+static i32 findnext(Arena scratch)
+{
+    Str what = S("the server didn't show the last message's number (UID)");
+    if (box.next>0 || !box.exists) {
+        box.next = box.next>0 ? box.next : 1;
+        return 0;
+    }
+    i32 r = command(scratch, S("FETCH * (UID)"));
+    while (!r) {
+        Arena  tmp = scratch;
+        Answer a   = hear(&tmp, REPLY_MS);
+        r = a.err ? a.err : verdict(tmp, a.s, what);
+        if (r <= 0) {
+            break;
+        }
+        r = 0;
+        i64 uid  = fetched(&tmp, a.s).uid;
+        box.next = uid && uid>=box.next ? uid+1 : box.next;
+    }
+    return r ? r : box.next ? 0 : reply(what, PROSPERO_EFAIL);
 }
 
 
@@ -1223,7 +1246,10 @@ int prospero_service(int len)
         hangup();
         return PAUSE_MS;
     }
-    r = box.sock ? 0 : begin(scratch);
+    if (!box.sock) {
+        r = begin(scratch);
+        r = r ? r : findnext(scratch);
+    }
     for (iz i = 0; !r && i<w.len; i++) {
         box.more |= behind(w.data+i);  // as one that couldn't be told
     }
@@ -1279,6 +1305,7 @@ static i32 watch(Arena scratch)
         // From the next message on, by asking the server which that is,
         // which also shows whether the settings are right
         i32   r  = begin(scratch);
+        r        = r ? r : findnext(scratch);
         Place at = {};
         Out   o  = newout(&scratch);
         printi64(&o, prospero_time());

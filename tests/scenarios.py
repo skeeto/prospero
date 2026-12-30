@@ -36855,6 +36855,35 @@ def plugin_mail_(t, srv):
         t.check(secret not in pluglog(t, "mail") + str(h.events), "and shows nowhere else")
 
 
+@scenario(bound=30)
+def plugin_mail_nouidnext(t):
+    """The mail example with a server that doesn't say which UID comes
+    next: a session is told of what comes after it asked, not of what was
+    there, whether the inbox was empty or not, and also after the server
+    was away. A message is read as ever."""
+    with imapserver(t, modes=["nouidnext"]) as srv:
+        mailplugin(t, srv)
+        h = t.headless(env={"MAIL_TEST_PASSWORD": fake_imap.PASSWORD})
+        try:
+            one, two = msgnew(t, h), msgnew(t, h)
+            st, text = mailcall(t, h, one, 1, "mail_watch")
+            t.check(st == "ok", f"empty: {text}")
+            uid = srv.deliver(subject="First")
+            mailtold(t, h, one, ["First"])
+            st, text = mailcall(t, h, two, 1, "mail_watch")
+            t.check(st == "ok", f"not empty: {text}")
+            st, text = mailcall(t, h, two, 2, "mail_read", uid=uid)
+            t.check(st == "ok" and "\nSubject: First\n\nHi.\n" in text, f"read: {text!r}")
+            srv.stop()
+            srv.deliver(subject="Away")
+            srv.start()
+            mailtold(t, h, two, ["Away"])
+            mailtold(t, h, one, ["First", "Away"])
+        finally:
+            rc = h.close()
+        t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=40, posix=True)
 def plugin_mail_broken(t):
     """The mail example with a session whose log can't be read: the
