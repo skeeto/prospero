@@ -8343,7 +8343,8 @@ def linkdirs(t, extra=""):
 
 
 def linkmade(t, link, to):
-    """Make link one to the folder to, or turn it: a junction on Windows."""
+    """Make link one to the folder to, or turn it: a junction on Windows,
+    where XP has no command to make one, and the scenario is skipped."""
     if not getattr(t.host, "windows", False):
         if os.path.lexists(link):
             os.unlink(link)
@@ -8355,6 +8356,8 @@ def linkmade(t, link, to):
             os.rmdir(link)
         subprocess.run(["cmd", "/c", "mklink", "/J", win(link), win(to)], check=True,
                        stdout=subprocess.DEVNULL)
+    elif t.host.sh("cmd /c ver").find("Version 5.") >= 0:
+        raise Skip("no links made on Windows XP")
     else:
         t.host.sh(f'cmd /c rmdir "{win(link)}" 2>/dev/null\n'
                   f'cmd /c mklink /J "{win(link)}" "{win(to)}" >/dev/null')
