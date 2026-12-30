@@ -356,10 +356,14 @@
 // login is prospero_net_write's.
 //
 // It waits as prospero_net_* do, until the call's limit, which gives
-// ECANCELED and loses nothing that came; and where a call may not wait, what
-// would returns ENOTSUP. With O_NONBLOCK, it is EAGAIN instead, and a write
-// takes 64 KiB at most and returns before that is sent, the next one EAGAIN
-// until it is; a close then waits up to 5 seconds for it. poll_oneoff waits
+// ECANCELED and loses nothing that came. With O_NONBLOCK, what would wait
+// returns EAGAIN instead, and a write takes 64 KiB at most and returns before
+// that is sent, the next one EAGAIN until it is; a close then waits up to 5
+// seconds for it. Where a call may not wait at all (prospero_fini, a codec),
+// every read and write returns ENOTSUP, with O_NONBLOCK too, and whatever
+// poll says, as prospero_net_* return PROSPERO_EBADCALL: so say goodbye to a
+// server before that. After shutdown for reading, what still comes is
+// dropped, 4 MiB of it, past which the server waits. poll_oneoff waits
 // for any of several, and a clock, and tells how much there is to read, and
 // a hangup. A read at its end returns 0, and one after it broke EIO; a write
 // after its end, or after shutdown, EPIPE. No connection is accepted
@@ -696,6 +700,11 @@ void prospero_http_close(int handle);
 // a minute is let go. A trap ends all of an instance's. It may have 8
 // open. A delivered plugin has none yet: PROSPERO_EDENIED.
 //
+// A server that is gone without a word, as after this computer slept, is
+// found to be within two minutes, but where something was just written to
+// it, that may take a quarter of an hour. So give each read for an answer a
+// time limit, and past that close the connection.
+//
 // To a handle that isn't open, all but prospero_net_close return
 // PROSPERO_ENOTFOUND.
 
@@ -751,8 +760,8 @@ int prospero_net_line(int handle, void *dst, int cap, int ms);
 
 // Write len bytes, at most 16 MiB, waiting until they're sent. Read the
 // answers between writes: a server may take no more until they are read.
-// Returns 0 or an error: after PROSPERO_EDENIED nothing was sent, and
-// after any other, close the connection, as part may be out.
+// Returns 0 or an error: after PROSPERO_EDENIED or PROSPERO_ELIMIT nothing
+// was sent, and after any other, close the connection, as part may be out.
 //
 // The flags are for a login. PROSPERO_FILL puts in a secret wherever
 // {{NAME}} stands, as http_open does in headers, so the bytes must have
@@ -760,8 +769,11 @@ int prospero_net_line(int handle, void *dst, int cap, int ms);
 // What comes back isn't searched for secrets: a server that repeats one
 // gives it to the plugin. PROSPERO_EDENIED if the secret isn't set, or may
 // not go out here (see above), PROSPERO_EINVAL if the manifest declares
-// none of that name. PROSPERO_BASE64 is refused too without TLS, but for
-// PROSPERO_PLAIN. A login by SASL PLAIN, as mail has it:
+// none of that name, and PROSPERO_ELIMIT if it could be too large once they
+// are filled in: past 256 MiB, or 12 MiB in a 32-bit Prospero, counting as
+// many bytes at each {{ as the longest secret has. PROSPERO_BASE64 is refused
+// too without TLS, but for PROSPERO_PLAIN. A login by SASL PLAIN, as mail has
+// it:
 //
 //     static char auth[] = "\0me\0{{password}}";
 //     prospero_net_write(h, auth, (int)sizeof(auth)-1,

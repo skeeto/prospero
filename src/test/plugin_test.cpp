@@ -3927,6 +3927,49 @@ static void testplugconns(Test *t)
         plugfree(r->p);
     }
 
+    // What was read and is still owed is given back too as a try without
+    // waiting finds less than the plugin is after: a line, or bytes that it
+    // only peeks at or polls for. What is held needs that room to end
+    {
+        Arena a       = perm;
+        Str   line    = concat(&a, ptrepeat(&a, "x", 2999), "\n");
+        Str   rest    = ptrepeat(&a, "y", PLUG_NETBUF-3000);
+        Str   tries[] = {"nline 7 65536 0", "recv 7 65536 1", "flags 7 4;recv 7 65536 1",
+                         "flags 7 4;recv 7 65536 3", "polls r7"};
+        for (i32 i = 0; i < countof(tries); i++) {
+            Arena    b = a;
+            PtFiles *r = ptconn(&b);
+            ptconnpost(r, NET_DATA, line);
+            ptconnpost(r, NET_DATA, rest);
+            ptfilesdo(r, "nline 7 65536 0");
+            expect(t, "owed", istr(&b, r->os->net->room), istr(&b, PLUG_NETBUF));
+            ptfilesdo(r, tries[i]);
+            expect(t, tries[i], istr(&b, r->os->net->room), istr(&b, PLUG_NETBUF + 3000));
+            if (!i) {
+                expect(t, "owed.line", r->seen.reply, "nline -9");
+                ptconnpost(r, NET_DATA, "z\n");
+                expect(t, "owed.line.whole", takehead(ptfilesdo(r, tries[i]), 14),
+                       "nline 0 62538 ");
+            }
+            plugfree(r->p);
+        }
+    }
+
+    // A buffer over the array that says where the next is, as with a file,
+    // by bytes that the server chose
+    {
+        Arena    a = perm;
+        PtFiles *r = ptconn(&a);
+        ptconnpost(r, NET_DATA,
+                   Str{(u8 *)"\0\0\0\0\0\0\0\0\xf0\xff\xff\xff\x40\0\0\0more", 20});
+        Str s = ptfilesdo(r, "readover 7 64");
+        expect(t, "read.over", istr(&a, startswith(s, "failed: ") &&
+                                        find(s, "a pointer and length outside memory")>=0), "1");
+        expect(t, "read.over.closed", istr(&a, r->os->net->closes), "1");
+        expect(t, "read.over.next", ptfilesdo(r, "read 7 9;stat 5"), "read 8\nstat 0 3 0 0");
+        plugfree(r->p);
+    }
+
     // Writes: of several buffers, out before they end, and as they are
     {
         Arena    a = perm;
@@ -4078,6 +4121,22 @@ static void testplugconns(Test *t)
         ptconnpost(r, NET_UP);
         ptconnend(r, HTTP_EIO);
         expect(t, "shut.broke", ptfilesdo(r, "read 7 9;close 7"), "read 0 \nclose 0");
+
+        // So much of it, and then the server waits, as it does for a reader
+        ptfilesdo(r, "net 143 0;shut 7 1");
+        ptconnpost(r, NET_UP);
+        Str full = ptrepeat(&a, "x", PLUG_NETBUF);
+        for (i32 i = 0; i < PLUG_NETDROP/PLUG_NETBUF; i++) {
+            ptconnpost(r, NET_DATA, full);
+        }
+        expect(t, "shut.most", istr(&a, r->os->net->room), istr(&a, PLUG_NETBUF + PLUG_NETDROP));
+        ptconnpost(r, NET_DATA, full);
+        expect(t, "shut.toomuch", istr(&a, r->os->net->room),
+               istr(&a, PLUG_NETBUF + PLUG_NETDROP));
+        expect(t, "shut.toomuch.reads", ptfilesdo(r, "read 7 9;polls r7"),
+               "read 0 \npolls 0 r7=0/0/0");
+        expect(t, "shut.toomuch.still", istr(&a, r->os->net->room),
+               istr(&a, PLUG_NETBUF + PLUG_NETDROP));
         plugfree(r->p);
     }
 
@@ -4204,6 +4263,20 @@ static void testplugconns(Test *t)
         expect(t, "renumber.stdout.back", ptconnpost(r, NET_SENT),
                "close 0\nnet 0 7\nrenumber 0\nwrite 0 3\nclose 0\nwrite 0 5");
         expect(t, "renumber.stdout.said", ptlogged(&a, r->p, "said"), "1");
+        // As number 0 it is polled only where it is asked for
+        ptfilesdo(r, "net 143 0;net 143 0;renumber 8 0;polls r7 m50000");
+        ptconnpost(r, NET_UP);
+        ptconnpost(r, NET_UP);
+        expect(t, "renumber.poll.other", ptconnend(r, HTTP_OK), "(waits for connection)");
+        r->os->now += 50*PLUG_TICKS;
+        expect(t, "renumber.poll.late", ptfilesrun(r),
+               "net 0 7\nnet 0 8\nrenumber 0\npolls 0 m50000=0/0/0");
+        ptfilesdo(r, "close 0;net 143 0;renumber 8 0;polls r7 r0");
+        expect(t, "renumber.poll.waits", ptconnpost(r, NET_UP), "(waits for connection)");
+        expect(t, "renumber.poll", ptconnend(r, HTTP_OK),
+               "close 0\nnet 0 8\nrenumber 0\npolls 0 r0=0/0/1");
+        ptfilesdo(r, "close 0;close 7");
+
         ptfilesdo(r, "net 143 0;renumber 7 1;renumber 7 1");  // and with the instance
         ptconnpost(r, NET_UP);
         plugunload(r->p, r->x, ptdone, &r->seen);
@@ -4211,29 +4284,37 @@ static void testplugconns(Test *t)
         plugfree(r->p);
     }
 
-    // Where a call may not wait, but for what doesn't
+    // Where a call may not wait: no read nor write, though bytes are held
+    // and it is set not to block, but what else there is
     {
         Arena    a = perm;
         PtFiles *r = ptfiles(&a, "fini", "read 7 9;recv 7 9 0;write 7 x;polls r7;polls r7 m0;"
-                                         "polls w7;fdstat 7;shut 7 2;close 7;close 8");
+                                         "polls w7;fdstat 7;shut 7 2;close 7;close 8;"
+                                         "polls r9 w9;read 9 9;recv 9 9 1;write 9 x;nread 9 9 0;"
+                                         "flags 9 0;read 9 9;close 9");
         plugsubmit(r->p, PJ_SEARCHENC, "{\"query\":\"stat 5\"}", 0, "s1", 1);
         ptfilesrun(r);
         PlugSlot *s = &r->p->slots[0];
         NetReq    q = {};
         q.host = "mail.test";
-        for (i32 i = 0; i < 2; i++) {  // as an opening leaves them, one after a write
+        for (i32 i = 0; i < 3; i++) {  // as an opening leaves them, one after a write
             PlugConn *n = &s->conns[i];
             *n         = {};
             n->id      = 1 + i;
             n->up      = 1;
-            n->sending = i;
+            n->sending = i == 1;
             n->os      = os_net(r->os, &q, r->x);
             plugfdconn(s, n);
         }
+        s->conns[2].buf        = (u8 *)"hi";  // and one that has something to read
+        s->conns[2].len        = 2;
+        s->conns[2].file.flags = WASI_NONBLOCK;
         plugunload(r->p, r->x, ptdone, &r->seen);
         expect(t, "fini", ptlinewith(r->p, "fini: "),
                "fini: read 58 recv 58 write 58 polls 58 polls 0 m0=0/0/0 polls 0 w7=0/65536/0 "
-               "fdstat 0 6 0 404750410 0 shut 0 close 0 close 0");
+               "fdstat 0 6 0 404750410 0 shut 0 close 0 close 0 "
+               "polls 0 r9=0/2/0 w9=0/65536/0 read 58 recv 58 write 58 nread -11 "
+               "flags 0 read 58 close 0");
         expect(t, "fini.closed", istr(&a, r->os->net->closes), "1");
         plugfree(r->p);
     }

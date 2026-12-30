@@ -163,6 +163,8 @@ enum : i64 {
     PLUG_NETBUF    = 64 << 10,  // what one holds unread, past which its server waits
     PLUG_NETNAME   = 512,       // its room for its host and port, as logged
     PLUG_NETOWED   = 4 << 10,   // bytes read before it is told that they are
+    PLUG_NETDROP   = 4 << 20,   // bytes dropped of one shut down for reading, past
+                                // which its server waits too
     PLUG_NETWRITE  = 16 << 20,  // bytes a write may have
     PLUG_NETLINGER = 5 * 1000000,   // os_ticks one that closes waits for a write
     PLUG_SECRETS   = 32,        // secret settings, at most
@@ -468,6 +470,7 @@ struct PlugConn {
     iz      off;
     iz      len;
     i64     owed;    // bytes read whose room it hasn't been given back
+    i64     dropped; // bytes that came once it was deaf
 };
 
 // What a connection may be ready for.
@@ -2927,8 +2930,11 @@ static b32 plugnetrecord(Plugin *list, Arena scratch, u32 type, u64 id, Str data
                 plugwaitdone(s, slip ? PLUG_EIO : no);
             }
         } else if (n->deaf) {
-            n->owed += data.len;
-            plugnetroom(p, n);
+            n->dropped += data.len;
+            if (n->dropped <= PLUG_NETDROP) {
+                n->owed += data.len;
+                plugnetroom(p, n);
+            }
         } else {
             if (data.len > PLUG_NETBUF-n->len) {
                 __builtin_memmove(n->buf, n->buf + n->off, (uz)held);
@@ -3242,11 +3248,12 @@ static int plugnetread(swashm_Call *c, b32 line)
         plugnettake(s->p, n, got);
         c->slots[0] = (u32)got;
         return SWASHM_OK;
-    } else if (n->ended || n->deaf || !ms) {
+    }
+    plugnetroom(s->p, n);  // all of it, as what it is after may need it
+    if (n->ended || n->deaf || !ms) {
         c->slots[0] = (u32)(n->deaf ? 0 : n->ended ? n->err : (i32)PLUG_ETIMEOUT);
         return SWASHM_OK;
     }
-    plugnetroom(s->p, n);  // all of it, as what it waits for may need it
     i64 until = ms<0 ? 0 : os_ticks(s->p->os) + (i64)ms*(PLUG_TICKS/1000);
     return plugnetwait(s, line ? PN_LINE : PN_READ, PLUGARG(c, 0), until, line ? (i32)most : 1);
 }
@@ -5703,8 +5710,12 @@ static int wasirecv(swashm_Call *c, PlugConn *n, WasiBufs b, u8 *got, i32 flags)
         err = wasierrno(n->err);  // its end, or how it broke
     }
     if (!err) {
-        wasicopy(c, b, n->buf + n->off, len, 0);
-        if (!(flags & WASI_PEEK)) {
+        i32 t = wasicopy(c, b, n->buf + n->off, len, 0);
+        if (t) {
+            return t;
+        } else if (flags & WASI_PEEK) {
+            plugnetroom(s->p, n);  // all of it, as it may be after more than is held
+        } else {
             plugnettake(s->p, n, len);
         }
         plugput32(got, (u32)len);
@@ -5744,7 +5755,10 @@ static int wasisend(swashm_Call *c, PlugConn *n, WasiBufs b, u8 *put)
         err = WASI_ENOMEM;
     } else if (!err && len) {
         Str out = {allocbytes(&a, len), len};
-        wasicopy(c, b, out.data, len, 1);
+        i32 t   = wasicopy(c, b, out.data, len, 1);
+        if (t) {
+            return t;
+        }
         plugnetsend(s->p, n, out);
         if (waits) {
             return plugnetwait(s, PN_WRITE, n->fd);
@@ -5890,6 +5904,7 @@ static void wasievent(PlugSlot *s, u8 *ev, u8 *sub, i32 err)
     b32       read = sub[8] == WASI_FDREAD;
     if (n) {
         plugput64(ev+16, read ? n->len-n->off : n->sending ? 0 : (i64)PLUG_NETBUF);
+        plugnetroom(s->p, n);  // all of it, as it may be after more than is held
     }
     ev[24] = (u8)((n ? n->ended : !f && read) ? WASI_HANGUP : 0);
 }
@@ -5948,6 +5963,7 @@ static int wasi_poll(swashm_Call *c)
         }
         w->kind  = conns ? PW_NET : PW_SLEEP;
         w->op    = conns ? PN_POLL : PN_NONE;
+        w->job   = -1;  // no one connection's, but any whose polls are set
         w->until = soon==WASI_NEVER ? 0 : soon;
         w->since = now;
         return SWASHM_YIELDED;
