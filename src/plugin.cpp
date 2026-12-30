@@ -348,6 +348,7 @@ struct PlugFs {
     i64       writes;   // jobs over that changed a file, and the agent's writes
     PlugFile *closing;  // no one's any more, to be closed by a job (plugfilesclose),
     b32       closer;   // of which one is out
+    b32       reclose;  // another job ended meanwhile: those it leaves are due again
 };
 
 // A file or folder that an instance has open, by a number of WASI's
@@ -1756,6 +1757,7 @@ static void plugfsfree(PlugFs *fs, Region *r)
             f->busy = 0;
             plugfilefree(fs, f);
         }
+        fs->reclose = fs->closer;
         plugfilesclose(fs);
     }
     os_release(fs->os, r);
@@ -1795,8 +1797,9 @@ static void plugfsdone(void *owner, FsJob *job, Arena)
         plugfollowed(fs, job, back);
         return;
     } else if (j->op == PF_CLOSE) {
-        b32 more = fs->closing != 0;  // let go meanwhile
-        fs->closer = 0;
+        b32 more = fs->closing || fs->reclose;  // let go meanwhile, or due again
+        fs->closer  = 0;
+        fs->reclose = 0;
         if (back) {
             plugfsfree(fs, (Region *)job->put.own);
         }
@@ -4295,7 +4298,7 @@ static i32 wasidoopen(FsCall *c, PlugFsJob *j, Real at, Arena a)
     } else if (st.type == STAT_LINK) {
         return j->follow ? WASI_ENOENT : WASI_ELOOP;  // one to nothing
     } else if (st.type == STAT_OTHER) {
-        return WASI_ENOTSUP;
+        return j->folder ? WASI_ENOTDIR : WASI_ENOTSUP;
     } else if (st.type == STAT_DIR) {
         f->dir = 1;
         return j->how & (OF_WRITE|OF_CREATE) ? WASI_EISDIR : 0;

@@ -3762,6 +3762,33 @@ static void testplugfiles(Test *t)
         expect(t, "marked.ends", istr(&a, ptopens(r->os)), "0");
     }
 
+    // Closed as the file system has responded, but before that is known: a
+    // close job that passed it over ends last, and asks for it again
+    {
+        Arena    a = perm;
+        PtFiles *r = ptfiles(&a);
+        ptfilesdo(r, "open 5 a.txt 0 0 r 0");
+        FsPool *q = r->fs->pool;
+        q->manual = 1;
+        ptfilesdo(r, "pstat 5 a.txt 0");
+        i32 at = fsbegin(q);
+        q->workers[at].given = ptpath(&a, "/w/a.txt");
+        r->os->now += FS_STUCK;
+        fstick(q, r->x, r->os->now);
+        ptfilesrun(r);
+        ptfilesdo(r, "close 7");
+        i32 closer = fsbegin(q);
+        fsrun(q, closer);
+        ptfilesend(r, at);
+        expect(t, "marked.late.open", istr(&a, ptopens(r->os)), "1");
+        Record done = {};
+        done.id = (u64)closer;
+        fsdone(q, done, r->x);
+        ptfilespool(r);
+        expect(t, "marked.late", istr(&a, ptopens(r->os)), "0");
+        plugfree(r->p);
+    }
+
     // The names of paths, for each system
     {
         Arena a = perm;
