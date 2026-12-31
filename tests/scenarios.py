@@ -3209,12 +3209,83 @@ def resume_qualified(t):
 
 @scenario(bound=10)
 def todo_cap(t):
-    """Never finishing the list: three nudges, then the turn ends."""
+    """Never finishing the list, though it calls a tool after each nudge:
+    three of them, then the turn ends."""
     r = t.run()
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
-    kinds = [n["kind"] for n in r.all("nudge")]
-    t.check(kinds == ["todo"] * 3, f"nudges {kinds}")
+    nudges = [(n["kind"], n["n"]) for n in r.all("nudge")]
+    t.check(nudges == [("todo", 1), ("todo", 2), ("todo", 3)], f"nudges {nudges}")
     t.check(r.last("turn.end").get("why") == "done", "the turn ends anyway")
+
+
+@scenario(bound=15)
+def todo_wait(t):
+    """An agent that stops for the user with an item left is nudged once a
+    turn, and may answer that it waits: the turn ends, the list as it was
+    (#177). In a run, where nobody can answer, the nudge offers no such
+    way out, and an answer in words ends the turn there too."""
+    h = t.headless()
+    try:
+        sid = msgnew(t, h, attended=1)
+        for turn, text in ((1, "go"), (2, "not yet")):
+            h.send("prompt", sid=sid, text=text)
+            t.check(turnend(h, sid, turn)["why"] == "done", "the turn ends")
+            nudges = h.all("nudge", sid)
+            t.check([(n["kind"], n["n"]) for n in nudges] == [("todo", 1)] * turn,
+                    f"once a turn: {nudges}")
+            t.check("; in progress: ship it once approved. If you stopped for the user, "
+                    in nudges[-1]["text"] and "Otherwise, continue" in nudges[-1]["text"],
+                    f"it may wait: {nudges[-1]}")
+            t.check(lastsaid(h, sid) == "Waiting for your approval.", lastsaid(h, sid))
+        t.check(len(t.requests()) == 5, f"requests {len(t.requests())}")
+        todos = h.all("todo", sid)
+        t.check(len(todos) == 1 and todos[0]["items"][1]["status"] == "in_progress",
+                f"the list stays: {todos}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    texts = [n["text"] for n in r.all("nudge")]
+    t.check(len(texts) == 1 and ". Continue with them now." in texts[0] and
+            "for the user" not in texts[0], f"nobody to wait for: {texts}")
+
+
+@scenario(bound=20)
+def todo_plan(t):
+    """In plan mode a turn may end in talk with todo items left (#149): no
+    nudge, until the mode is off. A subagent of one in plan mode is nudged
+    still, as its last response is its report, and told to go on, as
+    nobody answers it."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", plan=1,
+                     attended=1)["sid"]
+        for turn, text in ((1, "list"), (2, "how so?"), (3, "delegate")):
+            h.send("prompt", sid=sid, text=text)
+            t.check(turnend(h, sid, turn)["why"] == "done", "the turn ends")
+        items = [i["status"] for i in h.all("todo", sid)[-1]["items"]]
+        t.check(items == ["done", "in_progress"], f"an item is left: {items}")
+        t.check(not h.all("nudge", sid), f"no nudges: {h.all('nudge', sid)}")
+
+        kid = [e["sid"] for e in h.all("session") if e.get("parent") == sid][0]
+        t.check(modes(h, kid) == ["plan/parent"], f"its mode: {modes(h, kid)}")
+        nudges = h.all("nudge", kid)
+        t.check([n["kind"] for n in nudges] == ["todo"] and
+                ". Continue with them now." in nudges[0]["text"] and
+                "for the user" not in nudges[0]["text"], f"the subagent's: {nudges}")
+        t.check(h.all("tool.end", sid)[-1]["text"].startswith("Looked around."),
+                f"its report: {h.all('tool.end', sid)[-1]}")
+
+        t.check(h.call("mode", sid=sid, mode="default").get("ok") == 1, "Build")
+        h.send("prompt", sid=sid, text="and now?")
+        turnend(h, sid, 4)
+        t.check([n["kind"] for n in h.all("nudge", sid)] == ["todo"],
+                f"nudged in Build: {h.all('nudge', sid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 @scenario(bound=30)

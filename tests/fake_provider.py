@@ -1069,12 +1069,54 @@ def sc_todo_job(model, n, req):
 
 
 def sc_todo_cap(model, n, req):
-    # Never finishing the list: three nudges, then the turn ends anyway
+    # Never finishing the list, though it calls a tool each time it is
+    # told to go on: three nudges, then the turn ends anyway
     if n == 0:
         yield from tool(model, n, "todo_write",
                         {"todos": [{"content": "never", "status": "pending"}]})
+    elif n % 2:
+        yield from answer(model, f"Stopping, attempt {n//2 + 1}.")
     else:
-        yield from answer(model, f"Stopping, attempt {n}.")
+        yield from tool(model, n, "glob", {"pattern": f"*{n}"})
+
+
+def sc_todo_wait(model, n, req):
+    # Stops for the user with an item left, and says so when nudged
+    if step(req) == 0:
+        yield from tool(model, n, "todo_write", {"todos": [
+            {"content": "get it ready", "status": "done"},
+            {"content": "ship it once approved", "status": "pending"}]})
+    elif last_user_text(req).startswith("Your todo list still has"):
+        yield from answer(model, "Waiting for your approval.")
+    else:
+        yield from answer(model, "It is ready to ship.")
+
+
+def sc_todo_plan(model, n, req):
+    # An item left, whatever it is asked; "delegate" goes to a subagent.
+    # The notice of plan mode comes after the prompt.
+    said, k = prompted(req, ("list", "how so?", "delegate", "and now?"))
+    if said == "list" and k == 0:
+        yield from tool(model, n, "todo_write", {"todos": [
+            {"content": "read the parser", "status": "done"},
+            {"content": "write the plan", "status": "pending"}]})
+    elif said == "delegate" and k == 0:
+        yield from tool(model, n, "task", {"description": "Look around",
+                                           "prompt": "Look around.",
+                                           "model": second(model)})
+    else:
+        yield from answer(model, "It is recursive descent.")
+
+
+def sc_todo_plan_b(model, n, req):
+    # The subagent, which reports with an item left until it is nudged
+    if n == 0:
+        yield from tool(model, n, "todo_write", {"todos": [
+            {"content": "look around", "status": "pending"}]})
+    elif n == 2:
+        yield from tool(model, n, "todo_write", {"done": ["look around"]})
+    else:
+        yield from answer(model, "Early." if n == 1 else "Looked around.")
 
 
 def sc_todo_remind(model, n, req):
@@ -7132,10 +7174,13 @@ sc_compact_shell = sc_compact_manual
 
 def sc_todo_compact(model, n, req):
     # "read them": a list, the first item done with the first read, eight
-    # big reads, an answer; any nudge or other prompt, an answer at once
+    # big reads, an answer; any nudge, a small call, so that it may be
+    # nudged again, and an answer; any other prompt, an answer at once
     last = last_user_text(req)
     k = since_user(req)
-    if last != "read them":
+    if last.startswith("Your todo list still has") and k == 0:
+        yield from real_tool(model, req, n, "glob", {"pattern": f"*{n}"})
+    elif last != "read them":
         yield from real_answer(model, req, "Not yet.")
     elif k == 0:
         yield from real_tool(model, req, n, "todo_write",
@@ -9737,9 +9782,12 @@ def sc_plugin_summary_cancel(model, n, req):
 
 
 def sc_plugin_summary_todo(model, n, req):
-    # A list, eight big reads, a checkpoint, and answers with it undone
+    # A list, eight big reads, a checkpoint, and answers with it undone,
+    # after a small call when nudged, so that it may be nudged again
     said, k = prompted(req, ("read them",))
-    if "TODO-SUMMARY" in json.dumps(req["messages"]):
+    if last_user_text(req).startswith("Your todo list still has") and not since_user(req):
+        yield from real_tool(model, req, n, "glob", {"pattern": f"*{n}"})
+    elif "TODO-SUMMARY" in json.dumps(req["messages"]):
         yield from real_answer(model, req, "Not yet.")
     elif k == 0:
         yield from real_tool(model, req, n, "todo_write",

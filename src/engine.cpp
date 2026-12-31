@@ -25,7 +25,8 @@
 //   that succeeded): continue, empty, length, loop, and the tool-call
 //   loop guard (the same set of calls 5 steps in a row is not run).
 //   The todo nudges (todo items left at the end of a turn, many changes
-//   without the list changing) reset only as the list moves along.
+//   without the list changing) reset only as the list moves along, and
+//   the first is not repeated to an agent that answers it with words.
 // - Tools: denials and invalid calls are tool results, never the end
 //   of a turn. A command still running at its timeout moves to the
 //   background as a job, which has a limit of its own; whatever a
@@ -1102,6 +1103,8 @@ struct Session {
     i64          attempts;
     i32          retries;    // for the current step
     i32          nudges[N_COUNT];
+    b32          todotold;   // nudged about its todo list, and no tool has
+                             // succeeded since: not again (todonudge)
     u64          lastset;    // hash of the last step's calls
     i32          setrepeat;
     u64          seen;       // what the last step's desktop looks saw
@@ -2683,12 +2686,13 @@ static b32 nudge(Session *s, Arena scratch, i32 kind, Str text)
 
 // Reset the nudge counters on progress: all of them for new input, but
 // for tool progress not those about the todo list, which only its own
-// progress resets.
+// progress resets. Either lets the agent be told of the list again.
 static void resetnudges(Session *s, b32 all = 0)
 {
     for (i32 i = 0; i < (all ? N_COUNT : N_TODO); i++) {
         s->nudges[i] = 0;
     }
+    s->todotold = 0;
 }
 
 // The skills key of a record: name and description of each, and with
@@ -12752,16 +12756,26 @@ static b32 todoforgot(Session *s)
 // 1 if the agent was nudged, and the next step began. An agent waiting
 // for a background job, a subagent or a plugin is not: the job's end, the
 // report or the notice brings it back. Nor is one in a turn that began by
-// itself after the user's Stop, which stopped the list's work too. The
-// nudge is one line, as todo_write's result: the agent has the items from
-// its own calls, and listing them cost every nudge input tokens (#47).
-// Only after a compaction took the list out of its history are they
-// listed.
+// itself after the user's Stop, which stopped the list's work too, nor
+// one in plan mode, where a turn may end in talk (#149). An agent that
+// answers with words, no tool called, is taken at its word: the turn ends.
+//
+// Where someone can answer, it may have stopped for them, and says so
+// rather than drop, or falsely mark, what waits for them (#177). A
+// subagent never does: its last response is its report, and nobody tells
+// it to go on, so it is nudged in plan mode too.
+//
+// The nudge is one line, as todo_write's result: the agent has the items
+// from its own calls, and listing them cost every nudge input tokens
+// (#47). Only after a compaction took the list out of its history are
+// they listed.
 static b32 todonudge(Session *s, Arena scratch)
 {
+    b32 sub  = s->pcall.len || s->rparent.len;
     Str left = todoleft(&scratch, s->todos);
     if (!left.data || (jobsrunning(s) && canresume(s)) || termwaiting(s) ||
-            kidwaiting(s) || plugwaiting(s) || s->stopped) {
+            kidwaiting(s) || plugwaiting(s) || s->stopped || s->todotold ||
+            (planning(s) && !sub)) {
         return 0;
     }
     iz  open   = 0;
@@ -12773,7 +12787,7 @@ static b32 todonudge(Session *s, Arena scratch)
         }
     }
     b32 forgot = todoforgot(s);
-    Buf b(&scratch, 512 + active.len + (forgot ? left.len : 0));
+    Buf b(&scratch, 1024 + active.len + (forgot ? left.len : 0));
     print(&b, "Your todo list still has ");
     print(&b, (i64)open);
     print(&b, open==1 ? Str(" item") : Str(" items"));
@@ -12789,14 +12803,24 @@ static b32 todonudge(Session *s, Arena scratch)
         b32 stop = active.len && active[active.len-1]=='.';
         print(&b, stop ? Str(" ") : Str(". "));
     }
-    print(&b, "Continue with them now. If some are finished already, mark "
-              "them with todo_write (done). If some will not be done, send "
-              "todos, the list without them. Then end your turn.");
+    if (!sub && attending(s)) {
+        print(&b, "If you stopped for the user, who is to answer, decide or "
+                  "look at something first, or who told you to stop here, "
+                  "leave the list as it is and end your turn with one line "
+                  "that says what you wait for. Otherwise, continue with "
+                  "them now. ");
+    } else {
+        print(&b, "Continue with them now. ");
+    }
+    print(&b, "If some are finished already, mark them with todo_write "
+              "(done). If some will not be done, send todos, the list "
+              "without them. Then end your turn.");
     Str text = finish(&b);
     if (!nudge(s, scratch, N_TODO, text)) {
         return 0;
     }
-    s->todoseq = forgot ? s->log.seq : s->todoseq;
+    s->todotold = 1;
+    s->todoseq  = forgot ? s->log.seq : s->todoseq;
     prepare(s, scratch);
     return 1;
 }

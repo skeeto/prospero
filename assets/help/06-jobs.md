@@ -4,7 +4,9 @@
 
 For a longer task the agent keeps a todo list, which the Todo pane
 shows, with how many items are done. If a turn ends with items left
-undone, the agent is reminded of them.
+undone, the agent is reminded of them: it goes on, or answers that it
+waits for you, and the turn ends. In Plan mode, where a turn may end
+with a question or an answer, it is not reminded.
 
 ## Background jobs
 
