@@ -36923,15 +36923,21 @@ def plugin_net(t):
     addr = netaddr(t)
     base = t.host.read(t.config)
 
-    def begin(srv, *service, wait=None, **kw):
+    def begin(srv, *service, **kw):
         netforward(t, srv.port)
         t.host.write(t.config, base)
         plugin(t, "x", "testnet", service="|".join(service).replace("PEER", f"{addr} {srv.port}"),
                **kw)
-        h = t.headless()
-        if wait:
-            plugwait(h, "x", lambda p: p.get("service", {}).get("waiting") == wait)
-        return h
+        return t.headless()
+
+    def waits(h, calls):
+        """Its service waits for the connection, in the call after so many.
+        That doesn't say for what: to open, for a line or to write. So what
+        a test cuts off has a call to itself."""
+        def there(p):
+            v = p.get("service") or {}  # none while it loads
+            return v.get("calls") == calls and v.get("waiting") == "connection"
+        plugwait(h, "x", there)
 
     def logged(want, timeout=10):
         end = time.monotonic() + timeout
@@ -36955,10 +36961,10 @@ def plugin_net(t):
     # A write cut off
     with NetPeer(addr) as srv:
         srv.hold.set()
-        h = begin(srv, "open PEER 2;line 3 99 5000;big 3 16000000 0;close 3;return 0",
+        h = begin(srv, "open PEER 2;line 3 99 5000;return 0", "big 3 16000000 0;close 3;return 0",
                   _tool_timeout=1)
         try:
-            logged("service 1: open 3 line 4: hi\\r\\n big -10 close 0", 5)
+            logged("service 2: big -10 close 0", 6)
             srv.go.set()
             srv.ended(t, 0)
             t.check(0 < srv.rows[0]["got"] < 16000000, f"a part: {srv.rows}")
@@ -36967,23 +36973,24 @@ def plugin_net(t):
 
     # A reload, and quitting, while one waits
     with NetPeer(addr) as srv:
-        h = begin(srv, "open PEER 2;line 3 99 5000;read 3 99 -1", wait="connection")
+        h = begin(srv, "open PEER 2;line 3 99 5000;return 0", "read 3 99 -1")
         try:
+            waits(h, 1)
             t.check(h.call("plugins", reload="x").get("ok") == 1, "reloaded")
             srv.ended(t, 0)
-            logged("service 1: open 3 line 4: hi\\r\\n read -10")
-            end = time.monotonic() + 5
-            while len(srv.rows) < 2:
-                t.check(time.monotonic() < end, "it connects again")
-                time.sleep(0.02)
-            plugwait(h, "x", lambda p: p.get("service", {}).get("waiting") == "connection")
+            logged("service 2: read -10")
+            waits(h, 2)  # it connected again
         finally:
             netquit(t, h)
         srv.ended(t, 1)
     with NetPeer(addr) as srv:
         srv.hold.set()
-        h = begin(srv, "open PEER 2;line 3 99 5000;big 3 16000000 0", wait="connection")
-        netquit(t, h)
+        h = begin(srv, "open PEER 2;line 3 99 5000;return 0", "big 3 16000000 0")
+        try:
+            waits(h, 1)
+        finally:
+            netquit(t, h)
+        logged("service 2: big -10")
         srv.go.set()
         srv.ended(t, 0)
     with NetPeer(addr, mute=True) as srv:
