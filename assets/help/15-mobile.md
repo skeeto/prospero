@@ -160,6 +160,10 @@ Code wider than the screen scrolls sideways under a finger, and fades out
 where there is more. **Wrap code**, in the same menu, wraps it instead,
 in all sessions on that device.
 
+**The theme** is the device's own, light or dark, and changes with it.
+**Light** and **Dark**, below the list of sessions (☰), keep to one on that
+device, and **System** follows it again. The text's size is there too.
+
 A mobile device can't start sessions or share them, switch modes or
 models, change settings, use a terminal, or open your files. The one
 exception is a picture that a message of the session links, as in

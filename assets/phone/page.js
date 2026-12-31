@@ -9,7 +9,7 @@
 //
 // The browser keeps, for this address: the key that pairing gave, which
 // session is open and where the user was in it, what was typed and not
-// sent, and the text's size. Never a transcript. More than one tab may
+// sent, the theme and the text's size. Never a transcript. More than one tab may
 // have the page, so what is kept is read anew each time.
 'use strict';
 
@@ -428,6 +428,7 @@ addEventListener('pagehide', keep);
 addEventListener('storage', e => {
   if (e.key === 'prospero.key' && e.newValue) wake();
   if (e.key && e.key.startsWith('prospero.out.')) showoutbox();
+  if (e.key === 'prospero.theme') settheme();
 });
 
 // The stream's lines: the server's own are for here, and the session's
@@ -670,7 +671,20 @@ function showabout() {
     save('text', sizes[Math.max(0, Math.min(sizes.length-1, (i < 0 ? 2 : i) + by))]);
     look();
   };
+  const theme = (name, text) => {
+    const b = el('button', {textContent: text, onclick() {
+      save('theme', name);
+      settheme();
+      for (const o of b.parentNode.querySelectorAll('button')) o.setAttribute('aria-pressed', o === b);
+    }});
+    b.setAttribute('aria-pressed', theming() === name);
+    return b;
+  };
+  const themes = el('div', {className: 'themes', says: 'Theme'}, el('span', {textContent: 'Theme'}),
+                    theme('system', 'System'), theme('light', 'Light'), theme('dark', 'Dark'));
+  themes.setAttribute('role', 'group');
   $('about').replaceChildren(
+    themes,
     el('div', {}, el('span', {textContent: 'Text size'}),
        el('button', {textContent: 'A−', says: 'Smaller text', onclick: step(-1)}),
        el('button', {textContent: 'A+', says: 'Larger text', onclick: step(1)})),
@@ -1165,12 +1179,37 @@ function worker() {
   return w;
 }
 
+// The theme is the system's, as it changes, or the one picked on this
+// device: page.css goes by the attribute, and what is around the page by
+// the colors in index.html, whose conditions then hold always, or never.
 const dark = matchMedia('(prefers-color-scheme: dark)');
-const looks = () => ({dark: dark.matches ? 1 : 0, text: load('text', 1), wrap: load('wrap', 0)});
+const theming = () => ['light', 'dark'].find(t => t === load('theme', '')) || 'system';
+const isdark = () => theming() === 'system' ? dark.matches : theming() === 'dark';
+const ios = CSS.supports('-webkit-touch-callout', 'none');
+function settheme() {
+  const now = theming();
+  document.documentElement.dataset.theme = now;
+  for (const [i, m] of document.querySelectorAll('meta[name=theme-color]').entries()) {
+    const own = ['light', 'dark'][i];
+    m.media = now === 'system' ? `(prefers-color-scheme: ${own})` : now === own ? 'all' : 'not all';
+  }
+  look();
+  // Safari there takes its own bars' colors from the page, but looks again
+  // only as what is at the edges goes and comes. (Not from under a finger
+  // that writes: the keyboard would go.)
+  if (ios && text !== document.activeElement) {
+    const app = $('app');
+    app.style.visibility = 'hidden';
+    requestAnimationFrame(() => requestAnimationFrame(() => { app.style.visibility = ''; }));
+  }
+}
+
+const looks = () => ({dark: isdark() ? 1 : 0, text: load('text', 1), wrap: load('wrap', 0)});
 function look() {
   if (cur.core) cur.core.post({tell: {look: looks()}});
 }
-dark.addEventListener('change', look);
+dark.addEventListener('change', settheme);
+settheme();
 
 function newcore(bytes) {
   if (cur.core) cur.core.end();

@@ -1302,6 +1302,59 @@ def back(r):
 
 
 @case
+def theme(r):
+    """The theme follows the system, or is the one picked on this device,
+    in the page and in the transcript, and stays with the page."""
+    p = r.p
+    sid = r.session("Say hello")
+    r.pair()
+    r.rests(sid)
+
+    def system(name):
+        p.call("Emulation.setEmulatedMedia",
+               features=[{"name": "prefers-color-scheme", "value": name}])
+
+    def shows(name, why):
+        # The bar's color, what a browser paints its own parts with, and
+        # the transcript, whose ground is the page's
+        bar, ground = {"dark": ("36, 36, 36", (15, 15, 16)),
+                       "light": ("219, 219, 219", (240, 240, 240))}[name]
+        p.until(f"getComputedStyle(document.body).backgroundColor === 'rgb({bar})'", why)
+        r.check(p.js("[...document.querySelectorAll('meta[name=theme-color]')]"
+                     ".find(m => matchMedia(m.media).matches).content") ==
+                {"dark": "#242424", "light": "#dbdbdb"}[name], f"{why}: around the page")
+        if not p.js("$('drawer').hidden"):
+            p.js("closedrawer(); 1")
+            p.until("$('drawer').hidden", "the drawer is gone")
+        r.until(lambda: covers(p.look(ground)["box"]), f"{why}: the transcript")
+
+    def covers(b):
+        return b and b["w"] > WIDE*0.9 and b["h"] > HIGH*0.5
+
+    def pick(name):
+        p.tap("#sessions")
+        p.tap(name)
+        p.until("[...document.querySelectorAll('#about [aria-pressed=true]')]"
+                f".map(b => b.textContent).join() === '{name}'", f"{name} is marked")
+
+    shows("dark", "the system's")
+    pick("Light")
+    shows("light", "picked")
+    p.go(r.url)
+    r.rests(sid)
+    shows("light", "kept with the page")
+    pick("Dark")
+    shows("dark", "the other")
+    system("light")
+    time.sleep(0.3)
+    shows("dark", "whatever the system has")
+    pick("System")
+    shows("light", "the system's again")
+    system("dark")
+    shows("dark", "as it changes")
+
+
+@case
 def zoom(r):
     """A page that two fingers made larger is made small again from
     anywhere, the messages too."""

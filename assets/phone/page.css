@@ -22,8 +22,9 @@
   --below: 0px;
   color-scheme: light dark;
 }
+/* The same twice: as the system has it, and picked here (settheme) */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme=light]) {
     --panel: #0f0f10;
     --bar: #242424;
     --text: #fff;
@@ -42,6 +43,26 @@
     --askbg: #302a1e;
   }
 }
+:root[data-theme=dark] {
+  --panel: #0f0f10;
+  --bar: #242424;
+  --text: #fff;
+  --dim: #999;
+  --frame: #1e2f4a;
+  --border: #3e3e48;
+  --line: #2c2c33;
+  --press: #1c2e46;
+  --on: #203a59;
+  --accent: #4296fa;
+  --main: #316fb9;
+  --ok: #6ec878;
+  --bad: #fa8484;
+  --amber: #ebb450;
+  --active: #6eaaf0;
+  --askbg: #302a1e;
+  color-scheme: dark;
+}
+:root[data-theme=light] { color-scheme: light; }
 
 * {
   box-sizing: border-box;
@@ -428,6 +449,8 @@ svg .dots { fill: currentColor; stroke: none; }
 #about div { display: flex; align-items: center; gap: 6px; min-height: 44px; }
 #about div span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #about button { min-width: 44px; min-height: 40px; color: var(--text); }
+#about button[aria-pressed=true] { background: var(--main); border-color: transparent; color: #fff; }
+#about .themes button { padding-left: 9px; padding-right: 9px; }
 
 #sheet {
   position: fixed;
