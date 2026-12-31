@@ -3297,6 +3297,7 @@ struct Gui {
     b32                fallbackshown;  // a retry on a fallback model
     b32                kidaskshown;  // the sidebar: a subagent needs an answer
     i32                todoshown;    // items the todo list drew
+    b32                todoquiet;    // it said that nudges are off
     i32                planshown;    // bytes of the plan the Plan window drew
     i32                jobsshown;    // jobs the jobs panel drew
     i32                infoshown;    // instruction files the info listed
@@ -6315,6 +6316,20 @@ static void guieffort(Gui *g, GuiSession *s, Str effort)
     cmdsend(g, &w, a);
 }
 
+// Whether the session's agent is told to go on when it stops with work
+// left, from here on (/nudge).
+static void guinudges(Gui *g, GuiSession *s, b32 on)
+{
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 128);
+    EvOut w = cmdopen(g, &b, CMD_NUDGES, s);
+    putintkey(&w.json, "on", on);
+    s->cmdid   = g->nextid;
+    s->cmdtext = {};
+    s->note    = {};
+    cmdsend(g, &w, a);
+}
+
 // The session's mode, "plan", "bypass" or "default" (Build): the agent
 // hears of it at its next request.
 static void guimode(Gui *g, GuiSession *s, Str mode)
@@ -8137,6 +8152,7 @@ static void onsesscmd(Gui *g, GuiHost *h, Arena scratch, Request *q, EvRec *r)
     } break;
     case CMD_SHELL:
     case CMD_EFFORT:
+    case CMD_NUDGES:
         s->note = {};  // the transcript's mark says so
         break;
     case CMD_FORK: {
@@ -9123,6 +9139,7 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
     case CMD_MODE:
     case CMD_SHELL:
     case CMD_EFFORT:
+    case CMD_NUDGES:
     case CMD_FORK:
     case CMD_BACKGROUND:
     case CMD_CALLSTOP:
@@ -17843,6 +17860,7 @@ enum : i32 {
     CHK_KIDALLOWED,
     CHK_TODOACTIVE,
     CHK_TODODONE,
+    CHK_TODOQUIET,    // whether it says that nudges are off: dx
     CHK_JOBS,
     CHK_JOBKILLED,
     CHK_REWINDASK,
@@ -18385,6 +18403,7 @@ static Str chknames[] = {
     "the subagent's ask, answered from its card, let it write",
     "the todo list showed an item in progress, the rest pending",
     "the todo list showed every item done",
+    "the todo list says whether nudges are off",
     "the jobs panel: one exited, one running with its output",
     "killed from the panel, the job's end brought the agent back",
     "the rewind confirmation listed the file",
@@ -20419,6 +20438,27 @@ static DriveOp m3ops[] = {
     {OP_SHOT, 0, 0, 0, 300, "9-todo"},
     {OP_WAIT, W_SAID, 0, 0, 10000, "Planned and done."},
     {OP_CHECK, CHK_TODODONE, 0, 0, 0, ""},
+    // /nudge off and /nudge: the transcript and the list say so
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_TEXT, 0, 0, 0, 300, "/nudge off"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_MARK, 0, 0, 5000, "Nudges: off"},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_MARK, 0, 0, 0, "Nudges: off, the agent may stop with work left"},
+    {OP_CHECK, CHK_TODOQUIET, 1, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "9-todo-quiet"},
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_TEXT, 0, 0, 0, 300, "/nudge"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_MARK, 0, 0, 5000, "Nudges: on"},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_TODOQUIET, 0, 0, 0, ""},
     // Background jobs: one done, one printing, its output drawn only
     // while the Jobs tab shows it, and a few times a second at most,
     // then killed from the panel, whose end brings the agent back by
@@ -35204,6 +35244,8 @@ static b32 drivecheck(Gui *g, i32 chk)
         }
         return done && g->todoshown==3;
     }
+    case CHK_TODOQUIET:
+        return g->todoshown==3 && g->todoquiet==(b32)g->ops[g->drivepc-1].dx;
     case CHK_JOBSDRAWN:
     case CHK_JOBSQUIET: {
         // Shown, a frame and its settling (three at most) for each

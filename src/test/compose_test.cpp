@@ -102,6 +102,12 @@ static void test_compose(Test *t)
     expect(t, "slash.export", slashstr(&a, "/export\n"), "/export|");
     expect(t, "slash.background", slashstr(&a, "/background"), "/background|");
     expect(t, "slash.bgargs", slashstr(&a, "/background now"), "/background|now|err");
+    expect(t, "slash.nudge", slashstr(&a, "/nudge"), "/nudge|");
+    expect(t, "slash.nudgeon", slashstr(&a, "/nudge on"), "/nudge|on");
+    expect(t, "slash.nudgeoff", slashstr(&a, "/nudge  off "), "/nudge|off");
+    expect(t, "slash.nudgebad", slashstr(&a, "/nudge never"), "/nudge|never|err");
+    expect(t, "slash.off", concat(&a, istr(&a, parseslash("/nudge off").off),
+           istr(&a, parseslash("/nudge").off)), "10");
     expect(t, "slash.pause", slashstr(&a, "/pause"), "/pause|");
     expect(t, "slash.continue", slashstr(&a, " /continue "), "/continue|");
     expect(t, "slash.contargs", slashstr(&a, "/continue please"), "/continue|please|err");
@@ -318,7 +324,7 @@ static void test_compose(Test *t)
         }
         expect(t, "skill.picks", finish(&b),
                "/compact /model /rename /fork /export /plan /side /worktree /background /shell "
-               "/effort /pause /continue /pdf /review ");
+               "/effort /nudge /pause /continue /pdf /review ");
         p = slashpicks(&a, "/pd", sk);  // not /plan
         expect(t, "skill.pick", istr(&a, p.len), "1");
         expect(t, "skill.pickdesc", slashpickinfo(&a, p[0], sk).desc, "Read PDFs");

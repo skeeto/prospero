@@ -27,6 +27,8 @@
 //   The todo nudges (todo items left at the end of a turn, many changes
 //   without the list changing) reset only as the list moves along, and
 //   the first is not repeated to an agent that answers it with words.
+//   The user may turn off the first, and the one for work announced
+//   and not done (below), with /nudge off or [tools] nudge (nudging).
 // - Tools: denials and invalid calls are tool results, never the end
 //   of a turn. A command still running at its timeout moves to the
 //   background as a job, which has a limit of its own; whatever a
@@ -1105,6 +1107,8 @@ struct Session {
     i32          nudges[N_COUNT];
     b32          todotold;   // nudged about its todo list, and no tool has
                              // succeeded since: not again (todonudge)
+    i32          nudgepick;  // the user's pick (nudges): 1 on, -1 off, or 0,
+                             // none: as [tools] nudge says (nudging)
     u64          lastset;    // hash of the last step's calls
     i32          setrepeat;
     u64          seen;       // what the last step's desktop looks saw
@@ -12752,6 +12756,20 @@ static b32 todoforgot(Session *s)
     return s->summary.len && s->cutseq>s->todoseq;
 }
 
+// Whether the agent is told to go on when it ends a turn with todo items
+// open (todonudge), or having announced work and not done it (N_STOP):
+// the user's pick for the session, else [tools] nudge (#177). The key is
+// for an agent someone talks to, who can tell it to go on: a subagent, or
+// one that nobody has open, as in a run, would only give up early.
+static b32 nudging(Session *s)
+{
+    if (s->nudgepick) {
+        return s->nudgepick > 0;
+    }
+    return s->pcall.len || s->rparent.len || !attending(s) ||
+           cfgbool(trim(cfgget(s->e->cfg, "tools", "", "nudge", 0))) != 0;
+}
+
 // At the end of a turn: items left undone are a reason to go on. Returns
 // 1 if the agent was nudged, and the next step began. An agent waiting
 // for a background job, a subagent or a plugin is not: the job's end, the
@@ -12775,7 +12793,7 @@ static b32 todonudge(Session *s, Arena scratch)
     Str left = todoleft(&scratch, s->todos);
     if (!left.data || (jobsrunning(s) && canresume(s)) || termwaiting(s) ||
             kidwaiting(s) || plugwaiting(s) || s->stopped || s->todotold ||
-            (planning(s) && !sub)) {
+            (planning(s) && !sub) || !nudging(s)) {
         return 0;
     }
     iz  open   = 0;
@@ -26393,7 +26411,7 @@ static void finalstep(Session *s, Arena scratch)
         } else if (s->chat) {
             // A person's "hang on, let me look" is just talk
             endturn(s, scratch, "done", {});
-        } else if (announces(finish(&p->text)) && !jobwaiting(s)) {
+        } else if (nudging(s) && announces(finish(&p->text)) && !jobwaiting(s)) {
             // It said it would go on, but stopped: remind it, a few
             // times, and past that let the turn end as it chose. Not
             // while a job of this turn runs, whose end brings it back:
@@ -33072,6 +33090,9 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             s->paused  = jsonint(jsonget(j, "on"), 0) != 0;
             s->stopped = s->paused ? s->stopped : 0;  // as setpause
             break;
+        case EV_NUDGES:
+            s->nudgepick = jsonint(jsonget(j, "on"), 1) ? 1 : -1;
+            break;
         case EV_TURN:
             s->turn = jsonint(jsonget(j, "n"), s->turn);
             turnvia(s, jsonstr(jsonget(j, "via")));
@@ -35595,6 +35616,34 @@ static void cmdeffort(Engine *e, Arena scratch, i64 id, Json *j)
         forget(e, s);
     }
     emit(e, line);
+}
+
+// nudges {sid, on}: whether the session's agent is told to go on with
+// work left (nudging), from here on, whatever [tools] nudge says. At any
+// time: a turn under way goes by it as it ends. The agent isn't told.
+static void cmdnudges(Engine *e, Arena scratch, i64 id, Json *j)
+{
+    Str sid = jsonstr(jsonget(j, "sid"));
+    if (!validsid(sid)) {
+        reply(e, scratch, id, 0, "invalid session id", {});
+        return;
+    }
+    b32      transient = 0;
+    Session *s         = borrow(e, scratch, sid, &transient);
+    Str      err       = !s          ? Str("no such session") :
+                         s->readonly ? Str("open in another process") : Str{};
+    i32      pick      = jsonflag(jsonget(j, "on"), 1) ? 1 : -1;
+    if (!err.len && s->nudgepick!=pick) {
+        s->nudgepick = pick;
+        Buf   b(&scratch, 128);
+        EvOut w = sbegin(s, &b, EV_NUDGES);
+        putintkey(&w.json, "on", pick>0);
+        ssend(s, &w);
+    }
+    if (transient) {
+        forget(e, s);
+    }
+    reply(e, scratch, id, !err.len, err, sid);
 }
 
 // The user switched the session to a shell: what its section says of the
@@ -39121,6 +39170,7 @@ static void command(Engine *e, Arena scratch, Str line)
         case CMD_EPAUTH:
         case CMD_SHELL:
         case CMD_EFFORT:
+        case CMD_NUDGES:
         case CMD_GIT:
         case CMD_TERMOPEN:
         case CMD_SHARE:
@@ -39311,6 +39361,9 @@ static void command(Engine *e, Arena scratch, Str line)
         return;
     case CMD_EFFORT:
         cmdeffort(e, scratch, id, j);
+        return;
+    case CMD_NUDGES:
+        cmdnudges(e, scratch, id, j);
         return;
     case CMD_SHELLS:
         cmdshells(e, scratch, id);

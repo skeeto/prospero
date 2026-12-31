@@ -3288,6 +3288,131 @@ def todo_plan(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+def reminded(t, h, sid, text, running=None):
+    """The reminders, by kind, that a prompt's turn drew. running is called
+    once a tool of it runs."""
+    tools, ends, was = (len(h.all(ev, sid)) for ev in ("tool.start", "turn.end", "nudge"))
+    h.send("prompt", sid=sid, text=text)
+    if running:
+        h.wait(lambda e: len(h.all("tool.start", sid)) > tools)
+        running()
+    h.wait(lambda e: len(h.all("turn.end", sid)) > ends)
+    t.check(h.all("turn.end", sid)[-1]["why"] == "done", "the turn ends")
+    return [n["kind"] for n in h.all("nudge", sid)[was:]]
+
+
+@scenario(bound=30)
+def nudge_off(t):
+    """nudges {on: 0}, /nudge off, lets the session's agent stop with todo
+    items open, or work it announced not done (#177): from the turn that
+    runs on, after a restart, and in a fork. Its subagent is reminded all
+    the same, as its last response is its report. on: 1 brings the
+    reminders back."""
+    def pick(h, sid, on):
+        r = h.call("nudges", sid=sid, on=on)
+        t.check(r.get("ok") == 1, f"nudges {on}: {r}")
+
+    def picks(h, sid):
+        return [e["on"] for e in h.all("nudges", sid)]
+
+    def midturn():
+        pick(h, sid, 0)
+        t.put("go.flag", "")
+
+    h = t.headless()
+    try:
+        sid = msgnew(t, h, attended=1)
+        t.check(reminded(t, h, sid, "list") == ["todo"], "of the item left")
+        t.check(reminded(t, h, sid, "announce") == ["stop", "todo"], "of both")
+        got = reminded(t, h, sid, "slowly", midturn)
+        t.check(got == [], f"off while the turn ran: {got}")
+        got = reminded(t, h, sid, "announce")
+        t.check(got == [], f"nor of work announced: {got}")
+        pick(h, sid, 0)
+        t.check(picks(h, sid) == [0], f"one record: {picks(h, sid)}")
+
+        got = reminded(t, h, sid, "delegate")
+        kid = [e["sid"] for e in h.all("session") if e.get("parent") == sid][0]
+        kids = [n["kind"] for n in h.all("nudge", kid)]
+        t.check((got, kids) == ([], ["todo"]), f"the subagent is: {got}, {kids}")
+
+        other = t.headless()
+        r = other.call("nudges", sid=sid, on=1)
+        t.check(r.get("ok") == 0 and r.get("err") == "open in another process", f"{r}")
+        r = other.call("nudges", sid="20200101-000000-0000", on=1)
+        t.check(r.get("ok") == 0 and r.get("err") == "no such session", f"{r}")
+        t.check(other.close() == 0, "the other exits")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=sid, attended=1).get("ok") == 1, "opened")
+        got = reminded(t, h, sid, "announce")
+        t.check(got == [], f"off after a restart: {got}")
+        fork = h.call("fork", sid=sid)["sid"]
+        t.check(h.call("open", sid=fork, attended=1).get("ok") == 1, "the fork opened")
+        got = reminded(t, h, fork, "announce")
+        t.check(got == [], f"off in a fork: {got}")
+        pick(h, sid, 1)
+        got = reminded(t, h, sid, "announce")
+        t.check(got == ["stop", "todo"], f"on again: {got}")
+        t.check(picks(h, sid) == [0, 1], f"the records: {picks(h, sid)}")
+        got = reminded(t, h, fork, "announce")
+        t.check(got == [], f"the fork's stays: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_tools": {"nudge": "false"}}, bound=30)
+def nudge_conf(t):
+    """[tools] nudge = false does the same for the sessions somebody has
+    open, one opened before the key changed too, unless the session's own
+    pick says otherwise. A subagent, a run, and a session nobody has open
+    are reminded all the same."""
+    r = t.run("list")
+    kinds = [n["kind"] for n in r.all("nudge")]
+    t.check(r.rc == 0 and kinds == ["todo"], f"a run: {kinds}, exit {r.rc}")
+
+    h = t.headless()
+    try:
+        sid = msgnew(t, h, attended=1)
+        got = reminded(t, h, sid, "list"), reminded(t, h, sid, "announce")
+        t.check(got == ([], []), f"off: {got}")
+        got = reminded(t, h, sid, "delegate")
+        kid = [e["sid"] for e in h.all("session") if e.get("parent") == sid][0]
+        kids = [n["kind"] for n in h.all("nudge", kid)]
+        t.check((got, kids) == ([], ["todo"]), f"the subagent is: {got}, {kids}")
+        alone = msgnew(t, h)
+        got = reminded(t, h, alone, "list")
+        t.check(got == ["todo"], f"with nobody there: {got}")
+        t.check(h.call("nudges", sid=alone, on=0).get("ok") == 1, "picked off")
+        got = reminded(t, h, alone, "announce")
+        t.check(got == [], f"a pick counts there: {got}")
+
+        on = msgnew(t, h, attended=1)
+        t.check(h.call("nudges", sid=on, on=1).get("ok") == 1, "picked on")
+        got = reminded(t, h, on, "list")
+        t.check(got == ["todo"], f"the pick wins: {got}")
+        off = msgnew(t, h, attended=1)
+        t.check(h.call("nudges", sid=off, on=0).get("ok") == 1, "picked off")
+
+        conf = t.host.read(t.config)
+        t.check("nudge = false" in conf, "the key")
+        t.host.write(t.config, conf.replace("nudge = false", "nudge = true"))
+        h.call("config.get")  # reads it again
+        got = reminded(t, h, sid, "announce")
+        t.check(got == ["stop", "todo"], f"the key changed: {got}")
+        got = reminded(t, h, off, "list")
+        t.check(got == [], f"the other pick wins too: {got}")
+        t.check(not h.all("nudges", sid), "no record without a pick")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=30)
 def todo_remind(t):
     """Twelve changes without the list changing: a reminder, which asks
@@ -10246,7 +10371,8 @@ def hello_caps(t):
                                                    "grants", "grant", "effort",
                                                    "plugins", "debug", "task.network",
                                                    "share", "phones", "phone.pair",
-                                                   "phone.rename", "phone.revoke"]
+                                                   "phone.rename", "phone.revoke",
+                                                   "nudges"]
         t.check(cmds == want, f"cmds: {cmds}")
         caps = hello.get("caps", [])
         t.check(isinstance(caps, list) and all(isinstance(c, str) for c in caps) and
@@ -10260,7 +10386,7 @@ def hello_caps(t):
                  "endpoint.copilot", "term", "ask.hold", "fs", "pause", "skill.fetch",
                  "term.edit", "term.run", "grants", "effort", "new.group",
                  "grants.sandbox", "debug", "task.network", "close.keep", "share",
-                 "phones"} <= set(caps)
+                 "phones", "nudges"} <= set(caps)
                 and "host" not in caps,
                 f"caps: {caps}")
         want = 0 if isinstance(t.host, XpHost) else 1  # ConPTY, from 10 1809

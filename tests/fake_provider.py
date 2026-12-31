@@ -1119,6 +1119,34 @@ def sc_todo_plan_b(model, n, req):
         yield from answer(model, "Early." if n == 1 else "Looked around.")
 
 
+def sc_nudge_off(model, n, req):
+    # Stops with work left: an item on its list, or work it announces.
+    # Reminded, it says that it waits. "slowly" runs a command first, until
+    # the test lets it end, and "delegate" has a subagent stop early.
+    said, k = prompted(req, ("list", "slowly", "announce", "delegate"))
+    if last_user_text(req).startswith(("Your todo list still has",
+                                       "Your response says you will continue")):
+        yield from answer(model, "Waiting for you.")
+    elif said == "slowly" and k == 0:
+        yield from tool(model, n, "shell", {
+            "command": "while [ ! -e go.flag ]; do sleep 0.05; done"})
+    elif said == "delegate" and k == 0:
+        yield from tool(model, n, "task", {"description": "Look around",
+                                           "prompt": "Look around.",
+                                           "model": second(model)})
+    elif said == "list" and k == 0:
+        yield from tool(model, n, "todo_write", {"todos": [
+            {"content": "look at it", "status": "done"},
+            {"content": "change it", "status": "pending"}]})
+    else:
+        yield from answer(model, "Let me change it now." if said == "announce"
+                          else "Looked at it.")
+
+
+sc_nudge_conf = sc_nudge_off
+sc_nudge_off_b = sc_nudge_conf_b = sc_todo_plan_b  # reports early, until reminded
+
+
 def sc_todo_remind(model, n, req):
     # Twelve changes without touching the list: a reminder; then twelve
     # more with every item done: the other reminder

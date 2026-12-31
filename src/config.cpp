@@ -628,6 +628,11 @@ static CfgKey cfgschema[] = {
      "without it"},
     {"tools", "turn_budget", CFG_INT, "0", {}, {}, "tools",
      "Model requests a turn may make before it ends; 0 for no limit"},
+    {"tools", "nudge", CFG_BOOL, "true", {}, {}, "tools",
+     "Whether an agent that ends its turn with todo items open, or work it "
+     "announced not done, is told to go on; /nudge and /nudge off say so for "
+     "one session. Subagents, and sessions nobody has open, are told whatever "
+     "this says"},
     {"tools", "task_budget", CFG_INT, "200", {}, {}, "tools",
      "Model requests a subagent may make before it is told to wrap up and "
      "report; it is stopped at half as many again"},

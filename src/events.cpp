@@ -61,6 +61,7 @@ enum : i32 {
     EV_TOOLS,       // tools that joined mid-conversation, after the prefix's
     EV_SHELLNET,    // what the sections that hold its shell's network say now
     EV_SANDBOX,     // its sandbox and network, picked in the Permissions pane
+    EV_NUDGES,      // whether its agent is told to go on with work left, by the user
     // Transient: sent, never logged
     EV_DELTA,
     EV_PROGRESS,
@@ -144,6 +145,7 @@ static EvInfo evinfo[] = {
     {"tools",      1, 0},
     {"shell.net",  1, 1},  // lost, it would leave the network open
     {"sandbox",    1, 1},  // likewise
+    {"nudges",     1, 0},
     {"delta",      0, 0},
     {"progress",   0, 0},
     {"tool.out",   0, 0},
@@ -255,6 +257,7 @@ enum : i32 {
     CMD_PHONEPAIR,   // a code to pair one more, late, or none any longer
     CMD_PHONERENAME, // another name for one
     CMD_PHONEREVOKE, // one unpaired: its key opens nothing any more
+    CMD_NUDGES,      // whether the session's agent is told to go on with work left
     CMD_COUNT,
 };
 
@@ -272,7 +275,7 @@ static Str cmdnames[] = {
     "term.input", "term.resize", "term.ack", "term.close", "fs.read", "fs.stat",
     "pause", "continue",
     "skill.fetch", "grants", "grant", "effort", "plugins", "debug", "task.network",
-    "share", "phones", "phone.pair", "phone.rename", "phone.revoke",
+    "share", "phones", "phone.pair", "phone.rename", "phone.revoke", "nudges",
 };
 static_assert(countof(cmdnames) == CMD_COUNT);
 
@@ -530,6 +533,11 @@ static Str capnames[] = {
                        // phone.rename {which, name}, phone.revoke {which}.
                        // The record phones says there is news, with paired,
                        // the name of one that just was
+    "nudges",          // nudges {sid, on}: whether the agent is told to go
+                       // on when it ends a turn with todo items open, or
+                       // work announced and not done, from here on,
+                       // whatever [tools] nudge says; the record nudges
+                       // {on} says it
 };
 
 static Str evname(i32 ev)

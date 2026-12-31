@@ -8,6 +8,16 @@ undone, the agent is reminded of them: it goes on, or answers that it
 waits for you, and the turn ends. In Plan mode, where a turn may end
 with a question or an answer, it is not reminded.
 
+To let the agent stop when it chooses, send `/nudge off`: for the rest
+of the session it is reminded neither of items left nor of work it
+announced ("Let me run the tests") but did not do. The pane then says
+"nudges off" beside the count, and `/nudge` turns the reminders back
+on. `[tools] nudge = false` turns them off in every session, but for
+those where you sent `/nudge`. Subagents are reminded either way, as
+their parent waits for a report, and so, whatever the setting says, is a
+session nobody has open, such as a `prospero run`: nobody is there to
+tell its agent to go on.
+
 ## Background jobs
 
 A shell command still running at its timeout (two minutes, unless the

@@ -1672,7 +1672,11 @@ static void test_viewpanels(Test *t)
         apply(v, a, R"({"sid":"s","seq":21,"ts":0,"ev":"model","endpoint":"http://d/","model":"p"})");
         apply(v, a, R"({"sid":"s","seq":22,"ts":0,"ev":"mode","mode":"plan","by":"user"})");
         apply(v, a, R"({"sid":"s","seq":23,"ts":0,"ev":"mode","mode":"bypass","by":"user"})");
-        expect(t, "panels.lastseq", istr(&a, v->msgs[v->msgs.len-1].seq), "23");
+        apply(v, a, R"({"sid":"s","seq":24,"ts":0,"ev":"nudges","on":1})");
+        expect(t, "panels.nudges", istr(&a, v->nudges), "1");
+        apply(v, a, R"({"sid":"s","seq":25,"ts":0,"ev":"nudges","on":0})");
+        expect(t, "panels.nudgesoff", istr(&a, v->nudges), "-1");
+        expect(t, "panels.lastseq", istr(&a, v->msgs[v->msgs.len-1].seq), "25");
         Buf marks(&a, 256);
         for (iz i = 0; i < v->msgs.len; i++) {
             ViewMsg *m = &v->msgs[i];
@@ -1690,7 +1694,8 @@ static void test_viewpanels(Test *t)
                "Plan mode=the agent changes nothing but its plan1|"
                "Build mode=plan mode and Bypass are off1|"
                "Shell=b@/b1|Model=p@http://d/1|"
-               "Bypass mode=the agent asks nothing, inside or outside its directory1|");
+               "Bypass mode=the agent asks nothing, inside or outside its directory1|"
+               "Nudges=off, the agent may stop with work left1|");
     }
 
     // A steer too late for its turn stays queued through the turn's end,

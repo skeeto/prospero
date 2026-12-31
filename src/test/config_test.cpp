@@ -2070,6 +2070,7 @@ static void testcfgjson(Test *t)
         "tools//use_rg=true*\n"
         "tools//git=*\n"
         "tools//turn_budget=0*\n"
+        "tools//nudge=true*\n"
         "tools//task_budget=200*\n"
         "tools//mcp_lazy=false*\n"
         "tools//assisted_by=true*\n"

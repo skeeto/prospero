@@ -808,6 +808,8 @@ struct View {
     i64             turnts;     // epoch ms the running turn began
     i32             asks;       // pending asks
     b32             plan;       // plan mode
+    i32             nudges;     // the user's pick (nudges records): 1 on,
+                                //   -1 off, 0 none
     b32             bypass;     // Bypass mode: nothing asked but plans
     Str             planpath;   // the plan file, once in plan mode
     i32             planver;    // bumped as the plan file may change
@@ -4119,6 +4121,14 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
     case EV_PAUSE:
         v->paused  = jsonint(jsonget(j, "on"), 0) != 0;
         v->stopped = v->paused ? v->stopped : 0;  // but a Stop's turn.end follows
+        return 1;
+
+    case EV_NUDGES:
+        // Whether the agent is told to go on with work left (/nudge)
+        v->nudges = jsonint(jsonget(j, "on"), 1) ? 1 : -1;
+        switchmark(v, r->seq, "Nudges",
+                   v->nudges>0 ? Str("on, the agent is told to go on when it stops with work left")
+                               : Str("off, the agent may stop with work left"));
         return 1;
 
     case EV_NUDGE: {

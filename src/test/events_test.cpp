@@ -814,7 +814,7 @@ static void test_events(Test *t)
                "tool.end ask answer retry nudge turn.end note compact job.start "
                "job.end todo snap rewind instructions notice prefix model grant mode "
                "task.host task.report memory shell ask.deadline cut uncut pause revoke deny effort "
-               "usage tools shell.net sandbox ");
+               "usage tools shell.net sandbox nudges ");
         expect(t, "synced events", finish(&sync),
                "tool.start ask answer turn.end rewind task.report cut uncut pause revoke deny "
                "shell.net sandbox ");
@@ -849,7 +849,7 @@ static void test_events(Test *t)
                "\"term.open\",\"term.input\",\"term.resize\",\"term.ack\",\"term.close\","
                "\"fs.read\",\"fs.stat\",\"pause\",\"continue\",\"skill.fetch\","
                "\"grants\",\"grant\",\"effort\",\"plugins\",\"debug\",\"task.network\","
-               "\"share\",\"phones\",\"phone.pair\",\"phone.rename\",\"phone.revoke\"],"
+               "\"share\",\"phones\",\"phone.pair\",\"phone.rename\",\"phone.revoke\",\"nudges\"],"
                "\"caps\":[\"close.forget\",\"config.refresh\",\"file.base64\",\"desktop\","
                "\"subagents\",\"rename\",\"title.by\",\"archive\",\"group\",\"draft\","
                "\"compact\",\"model\",\"gauge\",\"answer.always\",\"scratch\","
@@ -861,7 +861,7 @@ static void test_events(Test *t)
                "\"term\",\"term.host\",\"pdf\",\"fs\",\"pause\",\"skill.fetch\",\"term.edit\",\"term.run\",\"term.marks\","
                "\"grants\",\"effort\",\"plan.clear\",\"command\",\"new.group\",\"plugins\","
                "\"plugin.notify\",\"plugin.compact\",\"grants.sandbox\",\"debug\","
-               "\"task.network\",\"close.keep\",\"share\",\"phones\"]}");
+               "\"task.network\",\"close.keep\",\"share\",\"phones\",\"nudges\"]}");
         b.len = 0;
         w = {&b};
         putobject(&w);
@@ -1471,7 +1471,8 @@ static void test_events(Test *t)
                "turn.end=1 note=0 compact=0 job.start=0 job.end=0 todo=0 snap=0 "
                "rewind=1 instructions=0 notice=0 prefix=0 model=0 grant=0 mode=0 "
                "task.host=0 task.report=1 memory=0 shell=0 ask.deadline=0 cut=1 uncut=1 pause=1 "
-               "revoke=1 deny=1 effort=0 usage=0 tools=0 shell.net=1 sandbox=1 ");
+               "revoke=1 deny=1 effort=0 usage=0 tools=0 shell.net=1 sandbox=1 "
+               "nudges=0 ");
         logclose(&log);
 
         Str start = "{\"sid\":\"s13\",\"seq\":1,\"ts\":0,\"ev\":\"tool.start\",\"call\":\"a\"}\n";

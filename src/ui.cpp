@@ -8986,6 +8986,16 @@ static void runslash(Gui *g, Arena scratch, GuiSession *s, Slash sl, Str text)
         guimode(g, s, sl.off ? Str("default") : Str("plan"));
         sent = 1;
     } break;
+    case SLASH_NUDGE: {
+        i32 pick = s->view ? s->view->nudges : 0;
+        if (pick && sl.off==(pick<0)) {
+            setnote(g, s, sl.off ? Str("/nudge: nudges are off already")
+                                 : Str("/nudge: nudges are on already"), 1);
+            return;
+        } else if ((sent = hostcap(h, "nudges"))) {
+            guinudges(g, s, !sl.off);
+        }
+    } break;
     case SLASH_PAUSE:
     case SLASH_CONTINUE: {
         b32 cont = sl.cmd == SLASH_CONTINUE;
@@ -14009,6 +14019,7 @@ static void drawtodo(Gui *g)
 {
     View *v = g->view;
     g->todoshown = 0;
+    g->todoquiet = 0;
     if (!g->sess || !v->todos.len) {
         ImGui::PushTextWrapPos(0);
         ImGui::TextDisabled("No todo list. The agent keeps one for longer tasks.");
@@ -14024,7 +14035,9 @@ static void drawtodo(Gui *g)
     for (iz i = 0; i < v->todos.len; i++) {
         done += v->todos[i].status == VTODO_DONE;
     }
-    ImGui::TextDisabled("%d of %d done", done, (i32)v->todos.len);
+    g->todoquiet = v->nudges < 0;  // nobody tells the agent of those left
+    ImGui::TextDisabled("%d of %d done%s", done, (i32)v->todos.len,
+                        g->todoquiet ? ", nudges off" : "");
     ImVec2 top = ImGui::GetCursorScreenPos();
     ImGui::PushTextWrapPos(0);
     for (iz i = 0; i < v->todos.len; i++) {

@@ -34,6 +34,7 @@ enum : i32 {
     SLASH_BACKGROUND,
     SLASH_SHELL,
     SLASH_EFFORT,
+    SLASH_NUDGE,
     SLASH_PAUSE,
     SLASH_CONTINUE,
     SLASH_COUNT,
@@ -61,6 +62,8 @@ static SlashInfo slashinfo[] = {
     {"/shell",   "[NAME]",  "Switch this session's shell, or pick one from a list"},
     {"/effort",  "[LEVEL]", "Set how much this session's model thinks, or pick from a list "
                             "(default: the model's own)"},
+    {"/nudge",   "[off]",   "Tell the agent to go on when it stops with work left, "
+                            "or with off, let it stop"},
     {"/pause",   "",        "Let the agent finish its reply, then hold it until /continue"},
     {"/continue", "",       "Resume a paused agent, or go on after Stop, without a message"},
 };
@@ -73,7 +76,7 @@ struct Slash {
     Str err;    // why the command cannot run as typed, else null
     i64 turn;   // /fork's turn, else -1: the whole session
     b32 raw;    // /export's raw log, not Markdown
-    b32 off;    // /plan off: leave plan mode
+    b32 off;    // /plan off: leave plan mode, or /nudge off
 };
 
 // The command a message is, if its first word is exactly one.
@@ -120,6 +123,12 @@ static Slash parseslash(Str text)
         r.off = r.arg=="off";
         if (r.arg.len && !r.off && !(r.arg=="on")) {
             r.err = "/plan takes off, or nothing (plan mode on)";
+        }
+        break;
+    case SLASH_NUDGE:
+        r.off = r.arg=="off";
+        if (r.arg.len && !r.off && !(r.arg=="on")) {
+            r.err = "/nudge takes off, or nothing (nudges on)";
         }
         break;
     case SLASH_SIDE:

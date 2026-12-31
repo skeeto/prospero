@@ -267,6 +267,9 @@ agent (<kbd>Tab</kbd> completes the name):
   else through its dialog;
 - `/export [raw]` saves the transcript as Markdown, or its raw log;
 - `/plan` and `/plan off` turn Plan mode on and off;
+- `/nudge off` lets the agent stop with work left, with no reminder to
+  go on, and `/nudge` turns those back on (see
+  [The todo list](help:jobs#the-todo-list));
 - `/background` moves the running command or subagents to the
   background, as <kbd>Ctrl+B</kbd> does;
 - `/pause` pauses the agent, as Pause does, and `/continue` resumes it,
