@@ -313,6 +313,47 @@ def idchunk(cid, model, delta, finish=None):
 COMPACT_MARK = "You summarize a coding session"
 
 
+# A request of a session has its own folders before its first user
+# message's text (engine.cpp's sessionplace), as its system prompt says.
+
+PLACE = re.compile(r"\A(<environment>\n.*?\n</environment>)\n\n", re.S)
+PLACED = "The first message begins with an <environment> block"
+
+
+def unplace(req):
+    """Take the session's folders off a request as it comes in, so that
+    scripts and checks see what was said, and keep them as its "place".
+    Returns why the request is wrong, if it is: the system prompt tells of
+    folders that are not there, or they are there untold."""
+    msgs = req.get("messages", req.get("input"))
+    msgs = msgs if isinstance(msgs, list) else []
+    lead = msgs[0] if msgs and msgs[0].get("role") == "system" else {}
+    told = PLACED in json.dumps([req.get("system"), req.get("instructions"), lead])
+    m = next((m for m in msgs if m.get("role") == "user"), {})
+    said, key = m.get("content") or "", "text"
+    if isinstance(said, str):
+        where, key = m, "content"
+    else:
+        where = next((x for x in said if key in x), {})  # images may go first
+    k = PLACE.match(str(where.get(key, "")))
+    if k:
+        req["place"] = k[1]
+        where[key] = where[key][k.end():]
+        if key == "text" and not where[key]:
+            m["content"] = [x for x in said if x is not where]  # images alone were sent
+    if told and not k and not req.get("warm"):
+        return "the system prompt tells of an <environment> block, and there is none"
+    return None if told or not k else "an <environment> block the system prompt does not tell of"
+
+
+def folder_of(req, name):
+    """A folder of the session a request is for, by the name the system
+    prompt has for it, or None."""
+    m = re.search(rf"^{name}(?: \(.+?\))?: (.+?)(?: \(a private folder [^\n]*)?$",
+                  req.get("place", ""), re.M)
+    return m.group(1) if m else None
+
+
 def is_compaction(req):
     msgs = req.get("messages", [])
     system = req.get("system")
@@ -1332,8 +1373,9 @@ def sc_memory_plan(model, n, req):
 
 
 def memdir_of(req):
-    m = re.search(r"notes you saved for later sessions in it, kept in (.+?)\. Every new",
-                  req["messages"][0]["content"])
+    """The memory's directory, as the result of a save names it."""
+    said = [str(m.get("content")) for m in req["messages"] if m.get("role") == "tool"]
+    m = re.search(r"(?:Saved|Updated) [\w-]+ in (.+?)[/\\][\w-]+\.md, ", "\n".join(said))
     return m.group(1) if m else "nowhere"
 
 
@@ -4800,8 +4842,7 @@ def sc_gui(model, n, req):
         if step < len(steps):
             yield from tool(model, n, *steps[step])
         else:
-            m = re.search(r"Working directory: ([^\n]+?)(?: \(|\n|$)", system_of(req))
-            cwd = (m.group(1) if m else "").replace("\\", "/")
+            cwd = (folder_of(req, "Working directory") or "").replace("\\", "/")
             url = "file://" + ("/" if re.match(r"[A-Za-z]:", cwd) else "") + cwd
             yield from answer(model, "Cited:\n\n"
                               "- [hello.c:12](cite/hello.c:12), and [:40](cite/hello.c:40-45)\n"
@@ -7185,6 +7226,7 @@ def sc_compact_soon(model, n, req):
 
 
 sc_compact_cancel = sc_compact_manual
+sc_place_old = sc_compact_manual
 sc_compact_manual_cut = sc_compact_manual
 sc_compact_manual_park = sc_compact_manual
 
@@ -7351,9 +7393,8 @@ sc_an_model_switch_b = sc_an_model_switch
 # M8, session operations, part 2
 
 def scratch_of(req):
-    """The scratch directory the system prompt names, or None."""
-    m = re.search(r"Put scratch files \([^)]*\) in (.+?), which", system_of(req))
-    return m.group(1) if m else None
+    """The scratch directory the request names, or None."""
+    return folder_of(req, "Temporary files")
 
 
 def sc_plan_scratch(model, n, req):
@@ -7462,11 +7503,12 @@ sc_temp_ask = sc_temp
 
 
 def work_of(req):
-    """The work folder the system prompt names, or None."""
-    m = re.search(r"belong in the working directory in (.+?)"
-                  r"(?:, this session's work folder|, which your parent agent shares):",
-                  system_of(req))
-    return m.group(1) if m else None
+    """The work folder the request names, or None."""
+    return folder_of(req, "Files to keep")
+
+
+def sc_place_shared(model, n, req):
+    yield from answer(model, f"Answer {n}.")
 
 
 def sc_workfolder(model, n, req):
@@ -8738,6 +8780,10 @@ def rs_handle(handler, prefix, raw, rotate=False):
         req = json.loads(raw)
     except ValueError:
         fail(400, "invalid JSON body")
+        return
+    wrong = unplace(req)
+    if wrong:
+        fail(400, wrong)
         return
     model = req.get("model", "")
     parts = model.split(":")
@@ -10557,6 +10603,10 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_json(400, {"error": {"message": "invalid JSON body"}})
             return
+        wrong = unplace(req)
+        if wrong:
+            self.send_json(400, {"error": {"message": wrong}})
+            return
         model = req.get("model", "")
         parts = model.split(":")
         name = parts[1] if len(parts) > 1 and parts[0] == "fake" else ""
@@ -10595,6 +10645,10 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(raw)
         except ValueError:
             fail(400, "invalid_request_error", "invalid JSON body")
+            return
+        wrong = unplace(req)
+        if wrong:
+            fail(400, "invalid_request_error", wrong)
             return
         if any(str(x.get("type", "")).startswith("web_search_") for x in req.get("tools", [])):
             self.an_web(req)  # a web search, not streamed

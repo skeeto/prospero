@@ -1941,6 +1941,100 @@ static void testdeskkeepset(Test *t)
     expect(t, "attachtokens tool", istr(&a, attachtokens(s)), "0");
 }
 
+// The session's own folders, which a request has before what its first
+// user message says, and the history never (sessionplace, placed).
+static void testplace(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = {};
+    v.os      = newos(&a, 1<<20);
+    v.scratch = carve(&a, 1<<20);
+    Engine *e = alloc<Engine>(&a);
+    e->os = v.os;
+    Session *s = alloc<Session>(&a);
+    s->e   = e;
+    s->cwd = "/w";
+    expect(t, "place, no folders", sessionplace(s, &a, v.scratch),
+           "<environment>\nWorking directory: /w\n</environment>\n\n");
+
+    // Its other folders, then the roots the agent may be told of: the
+    // working directory is the first
+    GuardRoot roots[4] = {};
+    roots[0].lex    = "/w";
+    roots[1].lex    = "/tmp";
+    roots[1].hidden = 1;
+    roots[2].lex    = "/lib";
+    roots[3].lex    = "/usr/include";
+    roots[3].read   = 1;
+    s->guard.roots  = {roots, 4, 4};
+    s->scratch      = "/tmp/p/1";
+    s->work         = "/st/work/1";
+    expect(t, "place, all folders", sessionplace(s, &a, v.scratch),
+           "<environment>\nWorking directory: /w\n"
+           "Temporary files (scratch files and test builds, never in /tmp): /tmp/p/1\n"
+           "Files to keep: /st/work/1\n"
+           "Besides the working directory, the file tools may also use these "
+           "directories:\n- /lib\n</environment>\n\n");
+
+    // Windows has no /tmp
+    s->te.windows = 1;
+    expect(t, "place, windows", istr(&a, find(sessionplace(s, &a, v.scratch),
+           " never in the system's temporary directory): ")>0), "1");
+    s->te.windows = 0;
+
+    // No folder: its work folder is its working directory
+    s->guard.roots = {};
+    s->nofolder    = 1;
+    s->cwd         = "/st/1/work";
+    s->work        = s->cwd;
+    expect(t, "place, no folder", sessionplace(s, &a, v.scratch),
+           "<environment>\nWorking directory: /st/1/work (a private folder for this "
+           "session; there is no project)\n"
+           "Temporary files (scratch files and test builds, never in /tmp): /tmp/p/1\n"
+           "</environment>\n\n");
+
+    // A worktree's line, below its working directory
+    s->nofolder  = 0;
+    s->scratch   = {};
+    s->cwd       = "/r/.prospero/worktrees/one";
+    s->work      = {};
+    s->wt.name   = "one";
+    s->wt.main   = "/r";
+    s->wt.branch = "prospero/one";
+    s->wt.base   = "main";
+    s->wt.oid    = "0123456789abcdef";
+    expect(t, "place, a worktree", sessionplace(s, &a, v.scratch),
+           "<environment>\nWorking directory: /r/.prospero/worktrees/one\n"
+           "The working directory is in a git worktree made for this session, on "
+           "its own branch, prospero/one, cut from main at 0123456789. The "
+           "repository's main checkout is /r: work and commit here, on this "
+           "branch, and leave the main checkout and other worktrees alone.\n"
+           "</environment>\n\n");
+
+    // Before the first user message alone, in a copy
+    Msg m = {};
+    m.role = ROLE_ASSISTANT;
+    s->history = push(&a, s->history, m);
+    expect(t, "placed, nobody spoke", istr(&a, placed(s, &a).data==s->history.data), "1");
+    m.role = ROLE_USER;
+    m.text = "Hi.";
+    s->history = push(&a, s->history, m);
+    m.text = "Plan mode is on.";
+    s->history = push(&a, s->history, m);
+    expect(t, "placed, none to name", istr(&a, placed(s, &a).data==s->history.data), "1");
+    s->place = "<environment>\nX\n</environment>\n\n";
+    Slice<Msg> h = placed(s, &a);
+    expect(t, "placed", h[1].text, "<environment>\nX\n</environment>\n\nHi.");
+    expect(t, "placed, the others", istr(&a, h.len==3 && h[0].role==ROLE_ASSISTANT &&
+           h[2].text=="Plan mode is on."), "1");
+    expect(t, "placed, the history", s->history[1].text, "Hi.");
+    s->history[1].text = {};  // an image alone
+    expect(t, "placed, no text", placed(s, &a)[1].text, s->place);
+    s->system = "12345";
+    s->tools  = "123";
+    expect(t, "place, counted", istr(&a, prefixbytes(s)), istr(&a, 8+s->place.len));
+}
+
 // A session for tests of the images in requests, its files under /s,
 // with [desktop] images = keep and no slack.
 static Session *desksession(Arena *a, i32 keep)
@@ -2495,6 +2589,7 @@ static void test_engine(Test *t)
     testcallimages(t);
     testdeskkeepset(t);
     testdeskkeep2(t);
+    testplace(t);
     testtoolendimages(t);
     testprefill(t);
     testremotetask(t);

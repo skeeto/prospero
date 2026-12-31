@@ -1670,12 +1670,13 @@ static void wtload(Session *s, Json *rec)
     s->wt.from = s->wt.name.len ? clone(&s->perm, jsonstr(jsonget(rec, "side_of"))) : Str{};
 }
 
-// The system prompt's line for a new worktree session.
+// What a new worktree session is told of it, with its folders
+// (sessionplace).
 static Str wtpromptline(Session *s, Arena *a)
 {
     WtSess *wt = &s->wt;
     Buf     b(a, 512 + 2*wt->main.len + wt->branch.len);
-    print(&b, "\n\nThe working directory is in a git worktree made for this "
+    print(&b, "The working directory is in a git worktree made for this "
               "session, on its own branch, ");
     print(&b, wt->branch);
     print(&b, ", cut from ");

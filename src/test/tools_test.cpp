@@ -1223,26 +1223,27 @@ static void test_tools(Test *t)
         te.shells    = {};
         te.shellenum = {};
         te.deny      = tooldeny("read glob task");
-        Str sys = systemprompt(a, "/w", &te);
+        Str sys = systemprompt(a, &te);
         expect(t, "system prompt for a role", istr(a, find(sys, "grep and glob")<0 &&
                find(sys, "another session")<0), "1");
         expect(t, "system prompt without credit", istr(a, find(sys, "Assisted-by")), "-1");
-        Str chat = chatprompt(a, "/w", &te, 0, 1, "Miranda");
+        Str chat = chatprompt(a, &te, 1, "Miranda");
         expect(t, "chat prompt", istr(a, find(chat, "in a messaging app, as Miranda. ")>=0 &&
                find(chat, "coding agent")<0 && find(chat, "- Work inside the working directory")>=0 &&
-               find(chat, "![alt](path)")>=0 && find(chat, "\nWorking directory: /w\n")>=0), "1");
-        chat = chatprompt(a, "/w", &te);
+               find(chat, "![alt](path)")>=0 && find(chat, "\nThe first message begins "
+               "with an <environment> block, ")>=0 && find(chat, "Working directory:")<0), "1");
+        chat = chatprompt(a, &te);
         expect(t, "chat prompt with no name or images",
                istr(a, find(chat, "in a messaging app. ")>=0 && find(chat, "![alt]")<0), "1");
         u32 deny   = te.deny;
         te.deny    = 0;
         te.credit  = 1;
         te.windows = 1;
-        sys = systemprompt(a, "/w", &te);
+        sys = systemprompt(a, &te);
         expect(t, "system prompt credits", istr(a, find(sys, "Prospero:$PROSPERO_MODEL\" "
                "($env:PROSPERO_MODEL in PowerShell, %PROSPERO_MODEL% in cmd)")>0), "1");
         te.deny |= 1u<<TOOL_SHELL;
-        sys = systemprompt(a, "/w", &te);
+        sys = systemprompt(a, &te);
         expect(t, "no credit without the shell", istr(a, find(sys, "Assisted-by")), "-1");
         te.deny    = deny;
         te.credit  = 0;
@@ -1335,9 +1336,9 @@ static void test_tools(Test *t)
                (tooldeny("read ask_user") & TOOL_ASKMASK) == 0), "1");
         ToolEnv qe = {};
         qe.deny = TOOL_OFFMASK;
-        Str with = systemprompt(a, "/w", &qe);
+        Str with = systemprompt(a, &qe);
         qe.deny |= TOOL_ASKMASK;
-        Str without = systemprompt(a, "/w", &qe);
+        Str without = systemprompt(a, &qe);
         expect(t, "ask in the system prompt", istr(a, find(with, "ask with ask_user")>=0 &&
                find(without, "cannot answer questions")>=0 && find(without, "ask_user")<0), "1");
 
@@ -1345,24 +1346,24 @@ static void test_tools(Test *t)
         // the Run button's, which needs read_terminal too
         ToolEnv re   = qe;
         re.deny     |= TOOL_TERMMASK;
-        Str links  = systemprompt(a, "/w", &re, 0, 1);
+        Str links  = systemprompt(a, &re, 1);
         Str bullet = "- When you mention files in replies, link them in Markdown";
         iz  at     = find(links, bullet);
         expect(t, "file links in the system prompt", istr(a, at>=0 &&
                find(links, "linked as ![alt](path), shows inline, a ```vega-lite block of JSON "
                            "shows as a chart, and a ```mermaid block as a diagram.\n\n"
-                           "Working directory: /w\n")>at &&
+                           "The first message begins with an <environment> block, ")>at &&
                find(with, bullet)<0 && find(without, bullet)<0), "1");
         re.deny &= ~(u32)TOOL_TERMMASK;
         Str run    = "- When the user must run a command themselves";
-        Str runs   = systemprompt(a, "/w", &re, 0, 1);
+        Str runs   = systemprompt(a, &re, 1);
         expect(t, "run blocks in the system prompt",
                istr(a, find(runs, run)>find(runs, bullet) &&
                        find(runs, "(sh, bash, or zsh)")>=0 &&
-                       find(systemprompt(a, "/w", &re, 0, 0), run)<0 && find(links, run)<0), "1");
+                       find(systemprompt(a, &re), run)<0 && find(links, run)<0), "1");
         re.windows = 1;
         expect(t, "run blocks on Windows",
-               istr(a, find(systemprompt(a, "/w", &re, 0, 1), "(powershell, cmd, or sh)")>=0), "1");
+               istr(a, find(systemprompt(a, &re, 1), "(powershell, cmd, or sh)")>=0), "1");
         expect(t, "ask alias", istr(a, find(unknowntool(a, "AskUserQuestion", TOOL_ASKMASK),
                                             "cannot ask the user")>=0), "1");
         expect(t, "ask in tooljson", istr(a, find(tooljson(a, &qe), "\"ask_user\"")<0), "1");

@@ -136,10 +136,12 @@ static void test_memory(Test *t)
     {
         Str before = "- [a](a.md) \xe2\x80\x94 A\n- [b](b.md) \xe2\x80\x94 B\n";
         Str after  = "- [b](b.md) \xe2\x80\x94 B\r\n\n- [c](c.md) \xe2\x80\x94 C\n";
-        Str text   = memchanges(a, before, after);
+        Str text   = memchanges(a, "/m", before, after);
         expect(t, "changes", istr(a, endswith(text,
-               "\n\nAdded:\n- [c](c.md) \xe2\x80\x94 C\n\nRemoved:\n- [a](a.md) \xe2\x80\x94 A")), "1");
-        expect(t, "changes none", istr(a, !memchanges(a, before, concat(a, before, "\n")).data), "1");
+               " files are in /m. Take it as it is now:\n\nAdded:\n"
+               "- [c](c.md) \xe2\x80\x94 C\n\nRemoved:\n- [a](a.md) \xe2\x80\x94 A")), "1");
+        expect(t, "changes none", istr(a, !memchanges(a, "/m", before,
+               concat(a, before, "\n")).data), "1");
     }
 
     // A memory's file, its description quoted

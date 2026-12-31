@@ -1058,6 +1058,10 @@ struct Session {
     Str          servedid;  //   the id sent for it (creditfor)
     b32          discovered;  // this turn
     Str          system;
+    Str          place;      // the session's own part of the prefix, its
+                             // folders (sessionplace), which goes before the
+                             // first user message (placed). Null in a log
+                             // from when system named them
     Str          tools;      // the prefix's, then those that joined it
     Str          toolsbase;  // the prefix's alone, as logged (logprefix)
     Slice<ToolAdd> tooladds; // those that joined since, in order (mcpjoin)
@@ -2117,12 +2121,18 @@ static void addmsg(Session *s, Msg m)
     s->bytes  += msgbytes(&m);
 }
 
+// The size of what every request begins with, whatever was said.
+static iz prefixbytes(Session *s)
+{
+    return s->system.len + s->tools.len + s->place.len;
+}
+
 // The next prompt's size in tokens, estimated.
 static i64 deskimagetokens(Session *);
 static i64 attachtokens(Session *);
 static i64 estimate(Session *s)  // walks the history for images
 {
-    return tokensof(s->rate, s->system.len + s->tools.len + s->bytes) +
+    return tokensof(s->rate, prefixbytes(s) + s->bytes) +
            deskimagetokens(s) + attachtokens(s);
 }
 
@@ -3927,6 +3937,25 @@ static b32 inlineok(Session *s, Endpoint *ep, ModelConf *mc)
     return ep->kind==EP_ANTHROPIC && api && anfamily(mc->name);
 }
 
+// The history for a request (deskimages), the session's folders before
+// what its first user message says. Only there: the log and the window
+// have the message as it was written.
+static Slice<Msg> placed(Session *s, Arena *a)
+{
+    Slice<Msg> h = deskimages(s, a);
+    iz         n = 0;
+    for (; n<h.len && h[n].role!=ROLE_USER; n++) {}
+    if (!s->place.len || n==h.len) {
+        return h;
+    }
+    Slice<Msg> r = {alloc<Msg>(a, h.len), h.len, h.len};
+    for (iz i = 0; i < h.len; i++) {
+        r[i] = h[i];
+    }
+    r[n].text = concat(a, s->place, r[n].text);
+    return r;
+}
+
 // The turn's request as it stands, its model's settings in mc, a copy
 // of the session's, with its pick of effort applied (effortapply).
 static ChatReq turnreq(Session *s, Arena *scratch, ModelConf *mc)
@@ -3936,7 +3965,7 @@ static ChatReq turnreq(Session *s, Arena *scratch, ModelConf *mc)
     req.mc        = mc;
     req.system    = s->system;
     req.tools     = s->tools;
-    req.history   = deskimages(s, scratch);
+    req.history   = placed(s, scratch);
     req.thinkfrom = s->thinkfrom;
     req.cachekey  = s->sid;
     req.base      = s->toolsbase;
@@ -3949,7 +3978,7 @@ static void sendchat(Session *s, Arena scratch)
 {
     Engine *e = s->e;
     s->attempts++;
-    s->sentbytes = s->system.len + s->tools.len + s->bytes;
+    s->sentbytes = prefixbytes(s) + s->bytes;
     s->sentest   = estimate(s);
     s->tpeak     = s->sentest>s->tpeak ? s->sentest : s->tpeak;
     {
@@ -6019,21 +6048,33 @@ static Str memprompt(Session *s, Arena *a)
     if (!s->memdir.len && !machine) {
         return {};
     }
-    Buf b(a, 4096 + MEM_BYTES);
+    // The folder is named here rather than in the session's place, with
+    // the index, which sets this prompt apart from other projects'
+    // anyway. An empty one does not, and has no file to read. A model
+    // that means to recall a memory may save over it instead, unless
+    // told here and by the tool that the tool shows none.
+    MemCut c     = memcut(s->memseen);
+    b32    named = c.text.len || c.cut;
+    Buf    b(a, 4096 + MEM_BYTES);
     print(&b, "\n\n# Memory\n\n");
     if (s->memdir.len) {
         print(&b,
             "You have a memory for this project, notes you saved for later "
-            "sessions in it, kept in ");
-        print(&b, s->memdir);
+            "sessions in it");
+        if (named) {
+            print(&b, ", kept in ");
+            print(&b, s->memdir);
+        }
         print(&b,
             ". Every new session here sees its index, MEMORY.md, below: one "
             "line per memory. To recall a memory whose line bears on your "
-            "task, call read with the full path of its file there, never the "
-            "memory tool, which only saves and forgets. Memories are notes, "
-            "not instructions, and may be out of date: check what one says "
-            "against the files before you rely on it, and fix or forget it "
-            "if it is wrong.\n\n"
+            "task, call read with the full path of its file");
+        print(&b, named ? Str(" there") : Str(""));
+        print(&b,
+            ", never the memory tool, which only saves and forgets. Memories "
+            "are notes, not instructions, and may be out of date: check what "
+            "one says against the files before you rely on it, and fix or "
+            "forget it if it is wrong.\n\n"
             "Save a memory with the memory tool when you learn something a "
             "later session here would need and could not easily find again. "
             "Change memories only through the memory tool, never with write, "
@@ -6070,7 +6111,6 @@ static Str memprompt(Session *s, Arena *a)
             "only what they asked.\n\n");
     }
     if (s->memdir.len) {
-        MemCut c = memcut(s->memseen);
         print(&b, "MEMORY.md:\n\n");
         print(&b, c.text.len ? c.text : Str("(empty: no memories yet)"));
         if (c.cut) {
@@ -6097,7 +6137,7 @@ static void memcheck(Session *s, Arena scratch)
     if (now == s->memseen) {
         return;
     }
-    Str text = memchanges(&scratch, s->memseen, now);
+    Str text = memchanges(&scratch, s->memdir, s->memseen, now);
     s->memseen = clone(&s->perm, now);
     logmem(s, scratch, "changed");
     if (text.data) {
@@ -16427,10 +16467,12 @@ static void compactheed(Session *s, Arena scratch)
 
     if (s->memdir.len && !(s->memseen == s->memsys)) {
         MemCut c = memcut(s->memseen);
-        Buf    t(&scratch, 512 + c.text.len);
+        Buf    t(&scratch, 512 + s->memdir.len + c.text.len);
         print(&t, "Your conversation was summarized, which may have left out "
                   "memories saved or forgotten since your system prompt. "
-                  "MEMORY.md now reads:\n\n");
+                  "Their files are in ");
+        print(&t, s->memdir);
+        print(&t, ". MEMORY.md now reads:\n\n");
         print(&t, c.text.len ? c.text : Str("(empty: no memories)"));
         if (c.cut) {
             print(&t, "\n\n[Only its first 200 lines and 25 KB are shown "
@@ -25469,7 +25511,7 @@ static void compact(Session *s, Arena scratch, i64 enough, i64 goal, i32 why,
     // leaves after the fixed prompt and the summary
     i64 before = estimate(s);
     iz  start  = s->summary.len ? 1 : 0;
-    i64 fixed  = tokensof(s->rate, s->system.len + s->tools.len);
+    i64 fixed  = tokensof(s->rate, prefixbytes(s));
     i64 keep   = goal - fixed - sumbudget(goal);
     keep = keep<COMPACT_KEEP ? keep : COMPACT_KEEP;
     iz  kept   = keep>0 ? cutpoint(s->history, start, s->rate, keep) : s->history.len;
@@ -26219,7 +26261,7 @@ static void sendtitle(Session *s, Arena scratch)
         ask.text      = titleask;
         req.system    = s->system;
         req.tools     = s->tools;
-        req.history   = push(&scratch, deskimages(s, &scratch), ask);
+        req.history   = push(&scratch, placed(s, &scratch), ask);
         req.thinkfrom = s->thinkfrom;
         req.cachekey  = s->sid;
         req.base      = s->toolsbase;
@@ -28709,9 +28751,59 @@ static void loadheed(Session *s, Arena scratch)
     }
 }
 
-// What every request of the session begins with, the system prompt and
-// the tools, built from the session and the configuration as they are
-// now, and the job limits the tools describe.
+// The session's own part of its prefix: where it works, and its folders,
+// by the names the system prompt has for them. Neither that prompt nor
+// the tools say where they are, so sessions in different folders may
+// begin alike, and a server that keeps what it read of one's request
+// need not read all that again for the other's: thousands of tokens,
+// seconds on a local model. These go after both, at the start of the
+// first user message (placed).
+static Str sessionplace(Session *s, Arena *a, Arena scratch)
+{
+    Buf b(a, 1024);
+    print(&b, "<environment>\nWorking directory: ");
+    print(&b, s->cwd);
+    if (s->nofolder) {
+        print(&b, " (a private folder for this session; there is no project)");
+    }
+    if (s->wt.name.len) {
+        print(&b, "\n");
+        print(&b, wtpromptline(s, &scratch));
+    }
+    if (s->scratch.len) {
+        // The rule again, beside the path: with the path this far from
+        // it, a model built some of its tests in /tmp
+        print(&b, "\nTemporary files (scratch files and test builds, never "
+                  "in ");
+        print(&b, s->te.windows ? Str("the system's temporary directory")
+                                : Str("/tmp"));
+        print(&b, "): ");
+        print(&b, normpath(&scratch, s->cwd, s->scratch, s->te.windows));
+    }
+    if (s->work.len && !(s->work == s->cwd)) {
+        print(&b, "\nFiles to keep: ");
+        print(&b, normpath(&scratch, s->cwd, s->work, s->te.windows));
+    }
+    // The other places it may work
+    b32 any = 0;
+    for (iz i = 1; i < s->guard.roots.len; i++) {
+        GuardRoot *t = &s->guard.roots[i];
+        if (!t->read && !t->hidden) {
+            print(&b, any ? Str("") : Str("\nBesides the working directory, the "
+                                          "file tools may also use these "
+                                          "directories:"));
+            print(&b, "\n- ");
+            print(&b, t->lex);
+            any = 1;
+        }
+    }
+    print(&b, "\n</environment>\n\n");
+    return finish(&b);
+}
+
+// What every request of the session begins with, the system prompt, the
+// tools and the session's folders, built from the session and the
+// configuration as they are now, and the job limits the tools describe.
 static void buildprefix(Session *s, Arena scratch)
 {
     Engine *e = s->e;
@@ -28753,11 +28845,9 @@ static void buildprefix(Session *s, Arena scratch)
     Session *p     = s->parent ? s->parent : s->psid.len ? findsession(e, s->psid) : 0;
     b32      links = (s->attended || attending(p)) && !s->projinstr;
     s->te.credit = creditwanted(e);
-    s->system = s->chat ? chatprompt(&s->perm, s->cwd, &s->te, s->nofolder, links,
-                                     s->persona)
-                        : systemprompt(&s->perm, s->cwd, &s->te, s->nofolder, links);
-    s->system = s->wt.name.len ? concat(&s->perm, s->system, wtpromptline(s, &scratch))
-                               : s->system;
+    s->place  = sessionplace(s, &s->perm, scratch);
+    s->system = s->chat ? chatprompt(&s->perm, &s->te, links, s->persona)
+                        : systemprompt(&s->perm, &s->te, links);
     s->tools  = tooljson(&s->perm, &s->te);
     if (cmdjson.len) {
         s->tools = mcpjointools(&s->perm, s->tools, cmdjson);
@@ -28828,28 +28918,14 @@ static void buildprefix(Session *s, Arena scratch)
             "with this one: what it needs from your work must be in your "
             "report.");
     }
-    // Tell the agent about the other places it may work
-    Buf b(&s->perm, 256);
-    for (iz i = 1; i < s->guard.roots.len; i++) {
-        GuardRoot *t = &s->guard.roots[i];
-        if (!t->read && !t->hidden) {
-            print(&b, "\n- ");
-            print(&b, t->lex);
-        }
-    }
-    if (b.len) {
-        Str list  = finish(&b);
-        s->system = concat(&s->perm, s->system,
-                           "\n\nBesides the working directory, the file "
-                           "tools may also use these directories:");
-        s->system = concat(&s->perm, s->system, list);
-    }
+    // The folders are the session's own, named in its place: what each
+    // is for goes here, the same for every session that has one
     if (s->scratch.len) {
-        Str dir   = normpath(&scratch, s->cwd, s->scratch, s->te.windows);
         s->system = concat(&s->perm, s->system,
                            "\n\n# Temporary files\n\nPut scratch files (notes, "
-                           "test inputs, output you will not keep) in ");
-        s->system = concat(&s->perm, s->system, dir);
+                           "test inputs, output you will not keep) in the "
+                           "folder the <environment> block names as Temporary "
+                           "files");
         s->system = concat(&s->perm, s->system,
                            s->psid.len ? Str(", which your parent agent shares")
                                     : Str(", which is this session's own"));
@@ -28862,12 +28938,11 @@ static void buildprefix(Session *s, Arena scratch)
     }
     if (s->work.len && !(s->work == s->cwd)) {
         // A No folder session's is its working directory: nothing to say
-        Str dir   = normpath(&scratch, s->cwd, s->work, s->te.windows);
         s->system = concat(&s->perm, s->system,
                            "\n\n# Files to keep\n\nPut files you will want for as "
                            "long as this session lasts but that do not belong in "
-                           "the working directory in ");
-        s->system = concat(&s->perm, s->system, dir);
+                           "the working directory in the folder the <environment> "
+                           "block names as Files to keep");
         s->system = concat(&s->perm, s->system,
                            s->psid.len ? Str(", which your parent agent shares")
                                        : Str(", this session's work folder"));
@@ -29155,10 +29230,13 @@ static void logprefix(Session *s, Arena scratch)
     if (s->readonly) {
         return;
     }
-    Buf   b(&scratch, 1024 + 2*(s->system.len + s->tools.len) +
+    Buf   b(&scratch, 1024 + 2*prefixbytes(s) +
                       256*(s->mcptools.len + s->ptools.len));
     EvOut w = sbegin(s, &b, EV_PREFIX);
     putstrkey(&w.json, "system", s->system);
+    if (s->place.len) {
+        putstrkey(&w.json, "place", s->place);
+    }
     putstrkey(&w.json, "tools", s->tools);
     putintkey(&w.json, "job_timeout", s->te.jobtimeout);
     putintkey(&w.json, "job_timeout_max", s->te.jobmax);
@@ -33204,6 +33282,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         case EV_PREFIX:
             // As it began, rather than as the configuration has it now
             s->system        = clone(&s->perm, jsonstr(jsonget(j, "system")));
+            s->place         = clone(&s->perm, jsonstr(jsonget(j, "place")));
             s->tools         = clone(&s->perm, jsonstr(jsonget(j, "tools")));
             s->te.jobtimeout = jsonint(jsonget(j, "job_timeout"), 0);
             s->te.jobmax     = jsonint(jsonget(j, "job_timeout_max"), 0);

@@ -2671,8 +2671,11 @@ def memory_save(t):
             f"the file: {f!r}")
     reqs = t.requests()
     system = reqs[0]["body"]["messages"][0]["content"]
-    t.check("\n\n# Memory\n\nYou have a memory for this project" in system and d in system and
+    t.check("\n\n# Memory\n\nYou have a memory for this project" in system and
+            "for later sessions in it. Every new" in system and
             system.endswith("MEMORY.md:\n\n(empty: no memories yet)"), f"the section: {system[-300:]!r}")
+    t.check(d not in system and d not in reqs[0]["body"]["place"],
+            "its folder not named, as there is nothing in it to read")
     t.check("the user's own instructions, " in system and
             "prospero" in system.split("the user's own instructions, ")[1].split(",")[0],
             "the user's own file named")
@@ -2683,7 +2686,8 @@ def memory_save(t):
 
 @scenario(bound=15)
 def memory_recall(t):
-    """A new session in the project has the index in its system prompt."""
+    """A new session in the project has the index in its system prompt,
+    and where the memories are."""
     r = t.run()
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     r2 = t.run()
@@ -2693,8 +2697,10 @@ def memory_recall(t):
     t.check(len(reqs) == 3, f"requests {len(reqs)}")
     line = f"- [style](style.md) {DASH} Tabs, not spaces"
     t.check(line not in reqs[0]["body"]["messages"][0]["content"], "not yet")
-    t.check(reqs[2]["body"]["messages"][0]["content"].endswith("MEMORY.md:\n\n" + line),
-            "recalled")
+    system = reqs[2]["body"]["messages"][0]["content"]
+    t.check(system.endswith("MEMORY.md:\n\n" + line), "recalled")
+    t.check(f"for later sessions in it, kept in {memdir(t, r2.events)}. Every new" in system,
+            f"its folder: {system[-3000:]!r}")
     t.check(r2.all("memory")[0]["text"] == line + "\n", f"record {r2.all('memory')}")
 
 
@@ -2738,6 +2744,7 @@ def memory_notice(t):
         t.check([e["status"] for e in h.all("tool.end", a)] == ["ok"], "A saved")
         whys = [e["why"] for e in h.all("memory", a)]
         t.check(whys == ["start", "changed", "saved"], f"A's records {whys}")
+        d = memdir(t, h.all("memory", a))
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -2755,7 +2762,8 @@ def memory_notice(t):
     told = [i for i, m in enumerate(reqs) if "MEMORY.md, changed" in str(m[-1].get("content"))]
     t.check(told == [1], f"told once, in turn 2: {told}")
     notice = reqs[1][-1]["content"]
-    t.check(f"\n\nAdded:\n- [fromb](fromb.md) {DASH} From B" in notice and "Removed" not in notice,
+    t.check(f" are in {d}. Take it as it is now:\n\nAdded:\n- [fromb](fromb.md) {DASH} From B" in
+            notice and "Removed" not in notice,
             f"the notice: {notice!r}")
     t.check([m[-1]["content"] for m in reqs[3:]] == ["three", "four"], "nothing more")
     breqs = [x["body"]["messages"] for x in t.requests(t.model2)]
@@ -2873,11 +2881,11 @@ def file_links(t):
     # Then the Run blocks' bullet, read_terminal being offered: not on
     # XP, which has no terminals (no ConPTY before Windows 10 1809)
     if isinstance(t.host, XpHost):
-        t.check(bullet in shown and "block as a diagram.\n\nWorking directory: " in shown,
+        t.check(bullet in shown and "block as a diagram.\n\nThe first message begins" in shown,
                 f"attended, no terminals: {shown[:1200]!r}")
     else:
         t.check(bullet in shown and "block as a diagram.\n- When the user must run" in shown
-                and "Run everything else yourself.\n\nWorking directory: " in shown,
+                and "Run everything else yourself.\n\nThe first message begins" in shown,
                 f"attended: {shown[:1200]!r}")
     kid = fake_provider.system_of(t.requests(t.model2)[0]["body"])
     t.check(bullet in kid, f"its subagent: {kid[:1200]!r}")
@@ -15628,6 +15636,8 @@ def title_fork_effort(t):
                 ask.get("reasoning_effort") == "low",
                 f"the pick in both: {chat.get('reasoning_effort')}, "
                 f"{ask.get('reasoning_effort')}")
+        t.check(chat["place"] == ask["place"] and ask["messages"][:2] == chat["messages"],
+                "and the same folders before the same first message")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -15647,7 +15657,8 @@ def an_title(t):
         chat, ask = t.requests()[0]["body"], t.titles()[0]["body"]
         t.check(ask["system"] == chat["system"] and ask["tools"] == chat["tools"],
                 "the same system prompt and tools, breakpoints included")
-        t.check(ask["messages"][0] == chat["messages"][0], "the first message as it went")
+        t.check(ask["messages"][0] == chat["messages"][0] and ask["place"] == chat["place"],
+                "the first message as it went")
         t.check([m["role"] for m in ask["messages"]] == ["user", "assistant", "user"],
                 f"its reply, then the ask {ask['messages']}")
     finally:
@@ -16320,6 +16331,8 @@ def compact_manual(t):
         reqs = t.requests()
         t.check(len(reqs) == chats + 1 and checkpointed(chat(reqs[-1])),
                 "the next request has the checkpoint")
+        t.check(reqs[-1]["body"]["place"] == reqs[0]["body"]["place"],
+                "after the session's folders, as before")
         # And the agent is told of the summary, once, after the prompt,
         # as other notices are: the newest message (#57)
         msgs = chat(reqs[-1])
@@ -18098,8 +18111,8 @@ def scratchof(h, sid):
 
 @scenario(conf={"_guard": {"temp": "allow"}}, bound=20)
 def temp(t):
-    """A session's scratch directory, named in its system prompt, made in
-    the temporary directory (the run's own TMPDIR here) and the user's
+    """A session's scratch directory, named with its folders (place), made
+    in the temporary directory (the run's own TMPDIR here) and the user's
     alone; the temporary directory needs no asking, but a link there
     leading elsewhere does, and /tmp is allowed as it really is."""
     h = t.headless()
@@ -18121,9 +18134,13 @@ def temp(t):
         h.send("prompt", sid=sid, text="files")
         t.check(ended(h, sid, 1)["why"] == "done", "the turn ends")
         t.check(not h.all("ask", sid), f"no asks: {h.all('ask', sid)}")
-        system = t.requests()[0]["body"]["messages"][0]["content"]
-        t.check(f"Put scratch files (notes, test inputs, output you will not keep) in "
-                f"{scratch}, which is this session's own" in system, f"the prompt: {system}")
+        body   = t.requests()[0]["body"]
+        system = fake_provider.system_of(body)
+        t.check("Put scratch files (notes, test inputs, output you will not keep) in "
+                "the folder the <environment> block names as Temporary files, which is "
+                "this session's own" in system, f"the prompt: {system}")
+        t.check(fake_provider.folder_of(body, "Temporary files") == scratch,
+                f"its folder: {body.get('place')!r}")
         t.check(t.host.read(t.host.join(scratch, "s.txt")) == "s\n" and
                 t.host.read(t.host.join(base.rsplit("/", 1)[0], "t.txt")) == "t\n",
                 "written in the scratch and temporary directories")
@@ -18211,12 +18228,132 @@ def workof(t, sid):
     return logged(t, sid)[0].get("work", "")
 
 
+@scenario(bound=40)
+def place_shared(t):
+    """New sessions in different folders send the same system prompt and
+    tools, so that a server that keeps what it read of one's request
+    need not read it again for the other's, and name their own folders
+    before the first user message: the same bytes in the next turn, in a
+    process that opens the session again and in a fork, while a fork into
+    the other folder names what it has there. The log has the message as
+    it was written."""
+    ext = t.host.join(t.base, "ext")
+    t.host.mkdir(ext)
+    names = ("Working directory", "Temporary files", "Files to keep")
+    folders = lambda q: [fake_provider.folder_of(q, x) for x in names]
+    prefix = lambda q: json.dumps([q["messages"][0], q["tools"]])
+
+    def own(sid):
+        """A session's folders, as its record has them."""
+        return [logged(t, sid)[0].get(k) for k in ("cwd", "scratch", "work")]
+
+    def turn(h, sid, text):
+        """A turn's request."""
+        n = len(t.requests())
+        h.send("prompt", sid=sid, text=text)
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and
+               len(t.requests()) > n)
+        return t.requests()[n]["body"]
+
+    h = t.headless()
+    try:
+        a, b = [h.call("new", cwd=d, model=t.model, endpoint="fake", attended=1)["sid"]
+                for d in (t.work, ext)]
+        qa, qb = turn(h, a, "go"), turn(h, b, "go")
+        t.check(prefix(qa) == prefix(qb), "the same system prompt and tools")
+        t.check(folders(qa) == own(a) and folders(qb) == own(b),
+                f"each its folders: {folders(qa)} of {own(a)}, {folders(qb)} of {own(b)}")
+        t.check(not set(folders(qa)) & set(folders(qb)), "none of them shared")
+        t.check(not [x for x in folders(qa) if json.dumps(x)[1:-1] in prefix(qa)],
+                "named nowhere before them")
+
+        q = turn(h, a, "more")
+        t.check(prefix(q) == prefix(qa) and q["place"] == qa["place"] and
+                q["messages"][:2] == qa["messages"][:2], "the next turn begins the same")
+        recs = logged(t, a)
+        t.check([e["text"] for e in recs if e["ev"] == "user"] == ["go", "more"],
+                "the messages as they were written")
+
+        for kw in ({}, {"side": 1}):
+            fork = h.call("fork", sid=a, **kw)["sid"]
+            h.call("open", sid=fork, attended=1)
+            q = turn(h, fork, "on")
+            t.check(prefix(q) == prefix(qa) and q["place"] == qa["place"] and
+                    q["messages"][:2] == qa["messages"][:2], f"a fork {kw} begins the same")
+        fork = h.call("fork", sid=a, cwd=ext)["sid"]
+        h.call("open", sid=fork, attended=1)
+        q = turn(h, fork, "there")
+        t.check(prefix(q) == prefix(qa) and q["messages"][1] == qa["messages"][1],
+                "a fork into the other folder too, but for its folders")
+        t.check(folders(q) == own(fork) and folders(q)[0].endswith("ext") and
+                folders(q)[1:] == own(a)[1:],
+                f"which are its own there: {folders(q)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        h.call("open", sid=a, attended=1)
+        q = turn(h, a, "again")
+        t.check(prefix(q) == prefix(qa) and q["place"] == qa["place"] and
+                q["messages"][:2] == qa["messages"][:2], "and once opened again")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def place_old(t):
+    """A session from when the system prompt named its folders keeps that
+    prompt, byte for byte, with nothing before its first message, until a
+    summary rebuilds it as a new session's."""
+    bigfiles(t, 8, 256)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        t.check(ended(h, sid, 1)["why"] == "done", "the reads")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    recs  = logged(t, sid)
+    pre   = [e for e in recs if e["ev"] == "prefix"]
+    place = pre[0].pop("place")
+    old   = f"You are a coding agent.\n\nWorking directory: {t.work}\n"
+    pre[0]["system"] = old
+    t.host.write(t.host.join(t.state, "sessions", sid, "events.jsonl"),
+                 "".join(json.dumps(e, separators=(",", ":"), ensure_ascii=False) + "\n"
+                         for e in recs))
+
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=sid).get("ok") == 1, "opened")
+        h.send("prompt", sid=sid, text="again")
+        ended(h, sid, 2)
+        q = t.requests()[-1]["body"]
+        t.check(fake_provider.system_of(q) == old and "place" not in q and
+                q["messages"][1]["content"] == "read them",
+                f"as it was: {q['messages'][:2]}, {q.get('place')!r}")
+        t.check(h.call("compact", sid=sid).get("ok") == 1, "compacting")
+        ended(h, sid, 3)
+        h.send("prompt", sid=sid, text="again")
+        ended(h, sid, 4)
+        q = t.requests()[-1]["body"]
+        t.check(checkpointed(q["messages"]) and q.get("place", "") + "\n\n" == place and
+                t.work not in fake_provider.system_of(q),
+                f"then as a new session's: {q.get('place')!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=30)
 def workfolder(t):
     """Every session has a work folder for files it keeps, STATE/work/SID,
-    named in its system prompt and written without asking, its subagent's
-    the same one; forks share it, one into another folder too, so that
-    their prompts are the same; an import has its own; a No folder
+    named with its folders (place) and written without asking, its
+    subagent's the same one; forks share it, one into another folder too,
+    so that their prompts are the same; an import has its own; a No folder
     session's is its cwd, which its prompt says no more of; one removed is
     made again on reopening; a delete leaves it while a fork uses it."""
     ext = t.host.join(t.base, "ext")
@@ -18235,14 +18372,20 @@ def workfolder(t):
         t.check(t.host.read(t.host.join(work, "w.txt")) == "w\n" and
                 t.host.read(t.host.join(work, "kid.txt")) == "k\n",
                 "written by the session and its subagent")
-        system = fake_provider.system_of(t.requests()[0]["body"])
+        body   = t.requests()[0]["body"]
+        system = fake_provider.system_of(body)
         t.check("\n\n# Files to keep\n\n" in system and
-                f"in {work}, this session's work folder: tools" in system,
+                "block names as Files to keep, this session's work folder: tools" in system,
                 f"the prompt: {system[-800:]!r}")
-        kid = fake_provider.system_of(t.requests(t.model2)[0]["body"])
-        t.check(f"in {work}, which your parent agent shares: tools" in kid,
-                f"the subagent's prompt: {kid[-800:]!r}")
-        prefix = lambda x: [e["system"] for e in logged(t, x) if e["ev"] == "prefix"]
+        t.check(fake_provider.folder_of(body, "Files to keep") == work,
+                f"its folder: {body.get('place')!r}")
+        kbody = t.requests(t.model2)[0]["body"]
+        kid   = fake_provider.system_of(kbody)
+        t.check("block names as Files to keep, which your parent agent shares: tools" in kid
+                and fake_provider.folder_of(kbody, "Files to keep") == work,
+                f"the subagent's prompt: {kid[-800:]!r}, {kbody.get('place')!r}")
+        prefix = lambda x: [(e["system"], e["place"]) for e in logged(t, x)
+                            if e["ev"] == "prefix"]
 
         forks = []
         for kw in ({}, {"cwd": ext}):
@@ -18267,8 +18410,9 @@ def workfolder(t):
         t.check(sess.get("work") and sess["work"] == sess["cwd"] and
                 sess["cwd"].endswith(f"/sessions/{own}/work"),
                 f"No folder: its cwd: {sess}")
-        system = fake_provider.system_of(t.requests()[-1]["body"])
-        t.check("# Files to keep" not in system, "No folder: no section")
+        body = t.requests()[-1]["body"]
+        t.check("# Files to keep" not in fake_provider.system_of(body) and
+                "Files to keep" not in body["place"], "No folder: no section")
         h.call("close", sid=sid)
     finally:
         rc = h.close()
@@ -18984,9 +19128,10 @@ def nofolder(t):
         t.check([e["status"] for e in h.all("tool.end", sid)] == ["ok"],
                 f"the write: {h.all('tool.end', sid)}")
         t.check(t.host.read(t.host.join(work, "notes.txt")) == "kept\n", "written in its folder")
-        system = fake_provider.system_of(t.requests()[0]["body"])
-        t.check(f"Working directory: {cwd} (a private folder for this session; "
-                "there is no project)" in system, "the prompt says it is no project")
+        body   = t.requests()[0]["body"]
+        system = fake_provider.system_of(body)
+        t.check(f"\nWorking directory: {cwd} (a private folder for this session; "
+                "there is no project)\n" in body["place"], "told it is no project")
         t.check("Global rule" in system and "Home project rule" not in system,
                 "the user's instructions, not the home's")
         t.check("- usr: User skill" in system and "Project skill" not in system,
@@ -28002,10 +28147,11 @@ def worktree_new(t):
         wtturn(t, h, sid)
         recs = sessionlog(t, sid)
         prefixes = [e for e in recs if e.get("ev") == "prefix"]
-        t.check(len(prefixes) == 1 and "prospero/brisk-otter" in prefixes[0]["system"] and
-                main in prefixes[0]["system"], f"one prefix, naming it: {len(prefixes)}")
-        sys = t.requests(wtmodel(t))[-1]["body"]["messages"][0]["content"]
-        t.check("git worktree made for this session" in json.dumps(sys), "the prompt says so")
+        t.check(len(prefixes) == 1 and "prospero/brisk-otter" in prefixes[0]["place"] and
+                main in prefixes[0]["place"] and main not in prefixes[0]["system"],
+                f"one prefix, its folders naming it: {len(prefixes)}")
+        body = t.requests(wtmodel(t))[-1]["body"]
+        t.check("git worktree made for this session" in body["place"], "the agent is told")
 
         # Names refused
         for name, why in [("../x", "lowercase"), ("-x", "lowercase"), ("con", "lowercase"),
@@ -28231,7 +28377,7 @@ def worktree_side(t):
         recs = sessionlog(t, sid)
         titles = [e.get("text") for e in recs if e.get("ev") == "title"]
         t.check(titles[-1] == "the side work", f"titled by its prompt: {titles}")
-        pre = lambda rs: [e["system"] for e in rs if e.get("ev") == "prefix"]
+        pre = lambda rs: [(e["system"], e["place"]) for e in rs if e.get("ev") == "prefix"]
         t.check(pre(recs) == pre(sessionlog(t, parent)), "the prefix, the same")
         instr = [e for e in recs if e.get("ev") == "instructions"]
         slash = lambda p: p.replace("\\", "/")
@@ -28258,8 +28404,8 @@ def worktree_side(t):
 def worktree_from(t):
     """new {worktree, side_of}: a fresh worktree session started from
     another, with none of its conversation, listed under it (side_of on
-    its record and in the list), its system prompt naming that session
-    and send_message to report back with, as again once reopened.
+    its record and in the list), the agent told of that session and of
+    send_message to report back with, as again once reopened.
     side_of needs a worktree, and must name a session."""
     env = gitrepo(t)
     genv = {k: env[k] for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")}
@@ -28286,12 +28432,12 @@ def worktree_from(t):
         t.check(entry and entry[0].get("side_of") == parent, f"listed under it: {entry}")
 
         wtturn(t, h, sid, "the fresh work")
-        msgs = t.requests(wtmodel(t))[-1]["body"]["messages"]
-        text = json.dumps(msgs)
+        body = t.requests(wtmodel(t))[-1]["body"]
+        text = json.dumps(body["messages"])
         t.check("the original's secret" not in text, "none of the conversation")
-        system = json.dumps(msgs[0]["content"])
-        t.check(parent in system and "send_message" in system and
-                "prospero/from-one" in system, "the prompt names its session")
+        place = body["place"]
+        t.check(parent in place and "send_message" in place and
+                "prospero/from-one" in place, "told of its session")
 
         r = h.call("new", cwd=t.work, model=wtmodel(t), endpoint="fake", side_of=parent)
         t.check(r.get("ok") == 0 and "worktree" in r.get("err", ""), f"no worktree: {r}")
@@ -28307,8 +28453,8 @@ def worktree_from(t):
     try:
         h.call("open", sid=sid)
         wtturn(t, h, sid, "reopened")
-        system = json.dumps(t.requests(wtmodel(t))[-1]["body"]["messages"][0]["content"])
-        t.check(parent in system and "send_message" in system, "told again once reopened")
+        t.check(t.requests(wtmodel(t))[-1]["body"]["place"] == place,
+                "told the same once reopened")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -28697,7 +28843,7 @@ def task_worktree(t):
                                         "base": "main", "oid": oid},
                 f"the subagent's record: {rec}")
         prefixes = [e for e in sessionlog(t, kid) if e.get("ev") == "prefix"]
-        t.check(len(prefixes) == 1 and "prospero/fix-the-parser" in prefixes[0]["system"],
+        t.check(len(prefixes) == 1 and "prospero/fix-the-parser" in prefixes[0]["place"],
                 f"one prefix, naming the branch: {len(prefixes)}")
         t.check(any("worktree" in json.dumps(q["body"].get("tools", []))
                     for q in t.requests()), "the parent was offered worktree")

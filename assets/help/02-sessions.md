@@ -170,7 +170,10 @@ shows how far it has got, with about how long the rest will take once
 the first batch gives its pace. Tokens cost more the further into the
 context they are, and the estimate allows for that as more batches
 come. After one long prompt, the next on the same model, in any
-session, has an estimate from the start.
+session, has an estimate from the start. New sessions on a model begin
+with the same text whatever their folders, unless their instructions,
+memory, skills or tools differ, so a server that still has one's prompt
+in its cache reads little of the next one's.
 
 Once a turn ends, the agent's last message of it says how long the turn
 worked: the time in requests the model answered, in tool calls and

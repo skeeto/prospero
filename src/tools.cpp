@@ -1524,29 +1524,25 @@ static void promptrules(Buf *b, ToolEnv *te)
               "shell. A denied path stays denied, by any route.\n"));
 }
 
-// Its end: where the session works, and on what.
-static void promptplace(Buf *b, Str cwd, ToolEnv *te, b32 nofolder)
+// Its end: where the session's folders are named, not here, so that
+// sessions in other folders have the same prompt (sessionplace), and
+// what it works on.
+static void promptplace(Buf *b, ToolEnv *te)
 {
-    print(b, "\nWorking directory: ");
-    print(b, cwd);
-    if (nofolder) {
-        print(b, " (a private folder for this session; there is no project)");
-    }
-    print(b, "\nPlatform: ");
+    print(b, "\nThe first message begins with an <environment> block, which the "
+             "user neither wrote nor sees: it names your working directory "
+             "and this session's other folders.\nPlatform: ");
     print(b, te->windows ? Str("Windows") : Str("POSIX (macOS or Linux)"));
     print(b, "\n");
 }
 
-// The system prompt's start. A session in a folder of its own (nofolder)
-// is told that its working directory is no project. One whose replies a
-// frontend shows (filelinks) is asked to link the files it mentions,
-// which the GUI opens in its Files pane (fileref), told that an image so
-// linked shows inline (the GUI's inline.cpp), as does a vega-lite
-// fence's chart (chart.cpp), and, offered
-// read_terminal, to put commands the user must run in blocks its Run
-// button runs (term.run).
-static Str systemprompt(Arena *a, Str cwd, ToolEnv *te, b32 nofolder = 0,
-                        b32 filelinks = 0)
+// The system prompt's start. A session whose replies a frontend shows
+// (filelinks) is asked to link the files it mentions, which the GUI
+// opens in its Files pane (fileref), told that an image so linked shows
+// inline (the GUI's inline.cpp), as does a vega-lite fence's chart
+// (chart.cpp), and, offered read_terminal, to put commands the user must
+// run in blocks its Run button runs (term.run).
+static Str systemprompt(Arena *a, ToolEnv *te, b32 filelinks = 0)
 {
     Buf b(a, 2048);
     print(&b,
@@ -1614,7 +1610,7 @@ static Str systemprompt(Arena *a, Str cwd, ToolEnv *te, b32 nofolder = 0,
                   "if their shell reports it, and read_terminal shows its "
                   "output. Run everything else yourself.\n");
     }
-    promptplace(&b, cwd, te, nofolder);
+    promptplace(&b, te);
     return finish(&b);
 }
 
@@ -1622,8 +1618,7 @@ static Str systemprompt(Arena *a, Str cwd, ToolEnv *te, b32 nofolder = 0,
 // systemprompt's place: the same rules of the tools, for an agent whose
 // replies the user reads as messages, under a name if it has one, and
 // which its role says how to be.
-static Str chatprompt(Arena *a, Str cwd, ToolEnv *te, b32 nofolder = 0,
-                      b32 filelinks = 0, Str name = {})
+static Str chatprompt(Arena *a, ToolEnv *te, b32 filelinks = 0, Str name = {})
 {
     Buf b(a, 2048);
     print(&b, "You are chatting with the user in a messaging app");
@@ -1653,7 +1648,7 @@ static Str chatprompt(Arena *a, Str cwd, ToolEnv *te, b32 nofolder = 0,
                   "to the working directory, / between folders, and <...> "
                   "around a path with spaces. It shows inline.\n");
     }
-    promptplace(&b, cwd, te, nofolder);
+    promptplace(&b, te);
     return finish(&b);
 }
 

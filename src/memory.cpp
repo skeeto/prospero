@@ -237,7 +237,7 @@ static void memlist(Buf *b, Str heading, Str from, Str other)
 
 // A notice of what changed in the index since the agent knew it as
 // before, or null if no line did.
-static Str memchanges(Arena *a, Str before, Str after)
+static Str memchanges(Arena *a, Str dir, Str before, Str after)
 {
     Buf b(a, 1024);
     memlist(&b, "\n\nAdded:", after, before);
@@ -246,9 +246,14 @@ static Str memchanges(Arena *a, Str before, Str after)
         return {};
     }
     Str list = finish(&b);
-    return concat(a, "Your memory's index, MEMORY.md, changed since you "
-                     "last saw it: another session, or the user, changed "
-                     "it. Take it as it is now:", list);
+    Buf r(a, 256 + dir.len + list.len);
+    print(&r, "Your memory's index, MEMORY.md, changed since you last saw it: "
+              "another session, or the user, changed it. The memories' files "
+              "are in ");
+    print(&r, dir);
+    print(&r, ". Take it as it is now:");
+    print(&r, list);
+    return finish(&r);
 }
 
 // A memory's file: its frontmatter, then its text.
