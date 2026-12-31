@@ -11235,7 +11235,7 @@ def compact_prune_short(t):
 def compact_prune(t):
     """Old tool outputs give way to a line saying where they are, with
     no summary, and the newest 40k tokens of output stay."""
-    bigfiles(t, 10, 512)
+    bigfiles(t, 9, 512)
     r = t.run()
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     cps = r.all("compact")

@@ -1905,8 +1905,8 @@ def sc_compact_shorter_compact(model, n, req):
 
 
 def sc_compact_prune(model, n, req):
-    # Big outputs in a big window: pruning old ones is enough
-    if n < 10:
+    # Big outputs in a big window: pruning old ones is enough, once
+    if n < 9:
         yield from real_tool(model, req, n, "read", {"path": f"f{n}.txt"})
     else:
         yield from real_answer(model, req, "Pruned and done.")

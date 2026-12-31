@@ -1237,8 +1237,9 @@ static Str tooljson(Arena *a, ToolEnv *te)
             "Save or forget a memory, a note for later sessions in this "
             "project, as # Memory says. save writes NAME.md and its line in "
             "MEMORY.md, replacing the memory of that name if there is one, "
-            "which is how to update a memory; forget removes both. The only "
-            "way to change memories: never write or edit their files.",
+            "which is how to update a memory; forget removes both. Neither "
+            "shows a memory: call read with its file's path for that. The "
+            "only way to change memories: never write or edit their files.",
             {
                 {"action", "string", "", 1, "\"enum\":[\"save\",\"forget\"]"},
                 {"name", "string", "Its file's name without .md: lowercase "
