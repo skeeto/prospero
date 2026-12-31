@@ -3797,6 +3797,19 @@ static void testplugfiles(Test *t)
         expect(t, "name.back", wasiname(&a, "C:\\Users", 1), "/C:/Users");
         expect(t, "name.share", wasiname(&a, "//h/s/x", 1), "/h/s/x");
         expect(t, "name.relative", wasiname(&a, "..\\x", 1), "../x");
+        struct { Str name; Str path; b32 win; Str want; } drives[] = {
+            {"drive.root",     "C:/Users", 1, "yes"},
+            {"drive.back",     "c:\\x",    1, "yes"},
+            {"drive.alone",    "c:",       1, "yes"},
+            {"drive.relative", "c:x",      1, "no"},
+            {"drive.within",   "x/c:/y",   1, "no"},
+            {"drive.empty",    "",         1, "no"},
+            {"drive.posix",    "C:/Users", 0, "no"},
+        };
+        for (iz i = 0; i < countof(drives); i++) {
+            b32 is = wasidrive(drives[i].path, drives[i].win);
+            expect(t, drives[i].name, is ? Str("yes") : Str("no"), drives[i].want);
+        }
     }
 }
 

@@ -4659,8 +4659,21 @@ static void plugfilesend(PlugSlot *s)
     plugfilesclose(s->p->fs);
 }
 
+// Whether a path begins with a drive's root, "C:/x", or is a drive, "C:".
+static b32 wasidrive(Str p, b32 win)
+{
+    return win && isdrive(p) && (p.len==2 || issep(p[2], win));
+}
+
 // A path that a function names by a folder's number and one within it, as
 // plugpath takes it, else err.
+//
+// A C library knows no drives, and compares names byte by byte, so on
+// Windows a full path but for a folder's own name, exactly, comes as one in
+// "/": "C:/x", "c:\x", or "/c:/x" less its '/'. No name there has a colon,
+// so it is taken for the full path it is. What isn't granted is then not
+// found, as it is elsewhere, "/" being the plugin's own folder: a library
+// may look for each folder on the way (SQLite does, by lstat).
 struct WasiAt {
     Str path;
     Str root;
@@ -4673,11 +4686,13 @@ static WasiAt wasiat(PlugSlot *s, Arena *a, i32 fd, Str rel, b32 write)
     b32       win = HOST_WINDOWS;
     WasiAt    r   = {};
     PlugFile *f   = plugfd(s, fd);
+    b32 drive = f && f->name=="/" && wasidrive(rel, win);
     r.err = !f && !wasistdio(fd)                             ? WASI_EBADF :
             !f || !f->dir                                    ? WASI_ENOTDIR :
             !rel.len                                         ? WASI_ENOENT :
             rel.len+f->path.len>=FS_PATHMAX                  ? WASI_ENAMETOOLONG :
-            issep(rel[0], win) || (win && isdrive(rel))      ? WASI_ENOTCAPABLE :
+            issep(rel[0], win)                               ? WASI_ENOTCAPABLE :
+            win && isdrive(rel) && !drive                    ? WASI_ENOTCAPABLE :
             cut(rel, 0).ok                                   ? WASI_EINVAL :
             plugpathbytes(rel)                               ? WASI_EILSEQ :
             !fits(a, 8*(rel.len+f->path.len) + 4096)         ? WASI_ENOMEM : 0;
@@ -4689,12 +4704,13 @@ static WasiAt wasiat(PlugSlot *s, Arena *a, i32 fd, Str rel, b32 write)
     Str name = cuthead(rel, last);
     r.folder = !name.len || name=="." || name=="..";
 
-    Str      full = join(a, f->path, rel);
+    Str      full = !drive     ? join(a, f->path, rel) :
+                    rel.len==2 ? concat(a, rel, "/") : rel;
     PlugPath pp   = plugpath(s->p, a, full, write, win);
     if (pp.err==PLUG_EDENIED && write && !plugpath(s->p, a, full, 0, win).err) {
         r.err = WASI_EACCES;  // it may be read
     } else if (pp.err) {
-        r.err = pp.err==PLUG_EDENIED ? WASI_ENOTCAPABLE :
+        r.err = pp.err==PLUG_EDENIED ? (drive ? WASI_ENOENT : WASI_ENOTCAPABLE) :
                 pp.err==PLUG_ELIMIT  ? WASI_ENAMETOOLONG : WASI_EINVAL;
     }
     r.path = pp.path;

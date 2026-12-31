@@ -335,6 +335,10 @@
 // removed, but not opened. A folder of more than 16384 entries can't be
 // listed (EOVERFLOW), so nor can it be cleared. What is only granted to read
 // opens only to read, and the folders themselves can't be renamed or removed.
+// On Windows, case doesn't matter in a full path, and it may also begin with
+// its drive, "C:/...", where it reaches WASI as it is. "/C:/..." is the safe
+// form: a library takes the other for a relative path, which it may join to
+// a folder. A share's is "/host/share/...".
 //
 // An open file is read 64 KiB ahead, so small reads are cheap, never past
 // what the plugin wrote since, nor from one call to the next; a write goes

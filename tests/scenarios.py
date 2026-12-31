@@ -34505,11 +34505,10 @@ def plugin_wasi_files(t):
             "write ok, read relative ok, append ok ok, absolute ok by its path ok, "
             "mkdirall ok rename ok, walk x x/y x/y/go.txt:18 x/y/z, removeall ok "
             "No such file or directory, createtemp ok ok, "
-            "outside No such file or directory, No such file or directory, " +
             # ".." taken out by Go, it is a path in the plugin's own folder,
-            # or a drive's
-            ("Capabilities insufficient" if getattr(t.host, "windows", False) else
-             "No such file or directory")][:len(names)]
+            # or a drive's that isn't granted
+            "outside No such file or directory, No such file or directory, "
+            "No such file or directory"][:len(names)]
     for got, w in zip(texts, want):
         t.check(got == w, f"got  {got!r}, want {w!r}")
     t.check(len(texts) == len(want), f"results {texts}")
@@ -34519,6 +34518,45 @@ def plugin_wasi_files(t):
         t.check(got == data, f"{name}: {got!r}")
     got = t.host.read(t.host.join(t.base, "elsewhere.txt"))
     t.check(got == "elsewhere", f"the file outside: {got!r}")
+
+
+@scenario(bound=40)
+def plugin_wasi_drives(t):
+    """On Windows, a full path that isn't spelled as its folder's name is,
+    which a language's library takes for one in the plugin's own folder,
+    is the full path all the same: in another case, without the first
+    slash, or with backslashes. What isn't granted, such as the drive
+    itself, isn't found."""
+    if not t.host.windows:
+        return
+    granted = t.host.join(t.base, "granted").replace("\\", "/")
+    t.host.mkdir(granted)
+    t.host.write(t.host.join(t.base, "elsewhere.txt"), "elsewhere")
+    names = {"c": "libc", "r": "rust", **gomodule()}
+    for name, module in names.items():
+        plugin(t, name, module, _write=granted)
+    other = granted.swapcase()
+    calls = [(m, {"mode": "files", "dir": d}) for m in names.values()
+             for d in (other, "/" + other, other.replace("/", "\\"))]
+    r = t.run(plugcalls(*calls))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    texts = [e["text"] for e in r.all("tool.end")]
+    t.check(len(texts) == len(calls), f"results {texts}")
+    for (module, args), got in zip(calls, texts):
+        want = {"libc": 'absolute "by its path"', "rust": "absolute its pa",
+                "golang": "absolute ok by its path ok"}[module]
+        t.check(want in got, f"{module} {args['dir']}: {got!r}")
+        if module == "libc":
+            t.check(got.endswith("outside 44 76 44 44"), f"outside: {got!r}")
+    got = t.host.read(t.host.join(t.base, "elsewhere.txt"))
+    t.check(got == "elsewhere", f"the file outside: {got!r}")
+    drive = granted[:2]
+    got = filesdone(
+        t, f"pstat 3 {drive} 0;pstat 3 {drive.lower()}/ 0;pstat 3 {drive}/Windows 0;"
+           f"pstat 3 {drive}x 0;pstat 3 {other} 0;open 3 {drive}/no.txt 0 1 rw 0;"
+           f"rmdir 3 {other}", _write=granted)
+    t.check(re.fullmatch("pstat 44; pstat 44; pstat 44; pstat 76; pstat 0 3 [^;]*; open 44; rmdir 2",
+                         got[0]), f"looked up: {got}")
 
 
 @scenario(bound=40)
