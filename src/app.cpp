@@ -17979,6 +17979,7 @@ enum : i32 {
     CHK_RUNOPEN,
     CHK_RUNCLOSED,
     CHK_BRIEFOFF,
+    CHK_BRIEFREPORT,
     CHK_FINDOPEN,
     CHK_FINDFOLDED,
     CHK_FOUND,
@@ -18496,6 +18497,7 @@ static Str chknames[] = {
     "a run's line opened its work, nested inside its rail",
     "the run's rail closed the work again, its line in view",
     "messages only off: everything again",
+    "messages only: the report before a nudge shows, what came of that one line below it",
     "the find bar opened with its field focused",
     "folded reasoning is not searched",
     "found in reasoning opened by its toggle, and scrolled to",
@@ -20441,6 +20443,21 @@ static DriveOp m3ops[] = {
     {OP_SHOT, 0, 0, 0, 300, "9-todo"},
     {OP_WAIT, W_SAID, 0, 0, 10000, "Planned and done."},
     {OP_CHECK, CHK_TODODONE, 0, 0, 0, ""},
+    // A report with the list left behind, which the nudge has the agent
+    // bring up to date, and no more: with messages only, the report shows
+    // (#177)
+    {OP_PROMPT, 0, 0, 0, 0, "Report with the list behind."},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "The report, complete."},
+    {OP_CHECK, CHK_TODODONE, 0, 0, 0, ""},
+    {OP_MOVE, T_BRIEFBTN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 600, ""},
+    {OP_CHECK, CHK_BRIEFREPORT, 0, 0, 0, "The report, complete."},
+    {OP_SHOT, 0, 0, 0, 300, "9-todo-report"},
+    {OP_MOVE, T_BRIEFBTN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 400, ""},
+    {OP_CHECK, CHK_BRIEFOFF, 0, 0, 0, ""},
     // /nudge off and /nudge: the transcript and the list say so
     {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
@@ -34112,6 +34129,34 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_CHAT:       return chatrows(g, g->frame, v, g->ops[g->drivepc-1].text, 1);
     case CHK_BRIEFOFF:   return !v->brief && g->rects[RECT_RUNLINE].y1==g->rects[RECT_RUNLINE].y0;
+    case CHK_BRIEFREPORT: {
+        // The agent's last message, the run of all that came after it, and
+        // that run's line right below the message, the last one drawn
+        i32 i = (i32)v->msgs.len - 1;
+        for (; i>=0 && v->msgs[i].role!=VIEW_ASSISTANT; i--) {}
+        b32  head  = i>=0 && i+1<v->msgs.len && runhead(v, i+1);
+        b32  shown = i>=0 && !msghidden(v, &v->msgs[i]) && v->msgs[i].h>0;
+        Rect line  = g->rects[RECT_RUNLINE];
+        Rect log   = g->rects[RECT_TRANSCRIPT];
+        b32  drawn = line.y1>line.y0 && line.y0>log.y0 && line.y1<=log.y1;
+        {
+            Arena a = g->frame;
+            Buf   b(&a, 256);
+            print(&b, "drive: messages only ");
+            print(&b, (i64)v->brief);
+            print(&b, ", last said \"");
+            print(&b, i>=0 ? v->msgs[i].text : Str{});
+            print(&b, "\", shown ");
+            print(&b, (i64)shown);
+            print(&b, ", then \"");
+            print(&b, head ? runsummary(&a, v, i+1) : Str{});
+            print(&b, "\", drawn ");
+            print(&b, (i64)drawn);
+            guilog(g, finish(&b));
+        }
+        return v->brief && shown && head && drawn &&
+               v->msgs[i].text==g->ops[g->drivepc-1].text;
+    }
     case CHK_FINDOPEN:   return g->findopen && g->findactive;
     case CHK_FINDFOLDED:
         return g->findopen && !g->search->hits.len && !v->showthink &&

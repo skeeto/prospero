@@ -27,6 +27,8 @@
 //   The todo nudges (todo items left at the end of a turn, many changes
 //   without the list changing) reset only as the list moves along, and
 //   the first is not repeated to an agent that answers it with words.
+//   One that answers it by marking every item done ends its turn there:
+//   what it wrote before, often its report, stands.
 //   The user may turn off the first, and the one for work announced
 //   and not done (below), with /nudge off or [tools] nudge (nudging).
 // - Tools: denials and invalid calls are tool results, never the end
@@ -290,6 +292,7 @@ enum : i32 {
 
 enum : i64 {
     TODO_REMIND = 12,  // mutating calls without a todo update
+    TODO_NAMED  = 600, // bytes of open items that a nudge names, if they fit
 };
 
 // A session's mode (Plan mode, Bypass mode), by its record's name.
@@ -1114,6 +1117,10 @@ struct Session {
     i32          nudges[N_COUNT];
     b32          todotold;   // nudged about its todo list, and no tool has
                              // succeeded since: not again (todonudge)
+    i32          todotick;   // nudged about a todo list of so many items,
+                             // and since then it only read files and changed
+                             // the list, else 0: once all are marked done,
+                             // the turn ends (todoticked)
     i32          nudgepick;  // the user's pick (nudges): 1 on, -1 off, or 0,
                              // none: as [tools] nudge says (nudging)
     u64          lastset;    // hash of the last step's calls
@@ -1348,7 +1355,9 @@ struct Session {
                              // the parent up (upfresh)
     b32          intask;     // the parent waits for this one's report
     Str          heldreport; // its report as it was when held by its jobs,
-                             // to go as it is if it stops them (heldnudge)
+                             // to go as it is if it stops them (heldnudge),
+                             // or by its todo list, if it marks the rest
+                             // done (todonudge)
     b32          wtcheck;    // and git checks its worktree first (wtchecked)
     b32          bgtask;     // or no longer: the user moved it to the
                              // background, and the report goes to psid
@@ -12793,9 +12802,10 @@ static void tooltodo(Session *s, Arena scratch, Args *args)
     // A response with nothing but the list is a round trip of its own,
     // said here, where the agent reads it, since the description alone
     // didn't stop some models. Not for a list now finished, as there's
-    // nothing left to send with it.
+    // nothing left to send with it, nor in answer to a nudge, which asked
+    // for just that.
     Str text = todoshow(&scratch, items);
-    if (s->calls.len==1 && todoleft(&scratch, items).data) {
+    if (s->calls.len==1 && !s->todotick && todoleft(&scratch, items).data) {
         text = concat(&scratch, text, "Next time, send todo_write in the "
                       "same response as your other tool calls, such as the "
                       "first call of the next step, not in a response of its "
@@ -12826,6 +12836,8 @@ static b32 nudging(Session *s)
            cfgbool(trim(cfgget(s->e->cfg, "tools", "", "nudge", 0))) != 0;
 }
 
+static Str lastreport(Session *, Arena *);
+
 // At the end of a turn: items left undone are a reason to go on. Returns
 // 1 if the agent was nudged, and the next step began. An agent waiting
 // for a background job, a subagent or a plugin is not: the job's end, the
@@ -12839,10 +12851,14 @@ static b32 nudging(Session *s)
 // subagent never does: its last response is its report, and nobody tells
 // it to go on, so it is nudged in plan mode too.
 //
-// The nudge is one line, as todo_write's result: the agent has the items
-// from its own calls, and listing them cost every nudge input tokens
-// (#47). Only after a compaction took the list out of its history are
-// they listed.
+// Often the work is done, and only the list is behind: what the agent just
+// wrote is its report, which stands if it marks the rest done (todoticked).
+// The nudge says so, lest it check all of it again, or report again.
+//
+// A few open items are named, as a small model otherwise marks the one
+// that is, and does the others over. Many are not, as the agent has them
+// from its own calls, and a long list cost every nudge input tokens (#47),
+// unless a compaction took the list out of its history.
 static b32 todonudge(Session *s, Arena scratch)
 {
     b32 sub  = s->pcall.len || s->rparent.len;
@@ -12860,13 +12876,15 @@ static b32 todonudge(Session *s, Arena scratch)
             active = s->todos[i].content;
         }
     }
-    b32 forgot = todoforgot(s);
-    Buf b(&scratch, 1024 + active.len + (forgot ? left.len : 0));
+    b32 named  = left.len<=TODO_NAMED || todoforgot(s);
+    Str report = sub ? lastreport(s, &scratch) : Str{};
+    Str them   = open==1 ? Str("it") : Str("them");
+    Buf b(&scratch, 1280 + active.len + (named ? left.len : 0));
     print(&b, "Your todo list still has ");
     print(&b, (i64)open);
     print(&b, open==1 ? Str(" item") : Str(" items"));
     print(&b, " not done");
-    if (forgot) {
+    if (named) {
         print(&b, ":\n");
         print(&b, left);
     } else {
@@ -12877,26 +12895,56 @@ static b32 todonudge(Session *s, Arena scratch)
         b32 stop = active.len && active[active.len-1]=='.';
         print(&b, stop ? Str(" ") : Str(". "));
     }
+    print(&b, "If the work was finished before this reminder, mark ");
+    print(&b, them);
+    print(&b, open==1 ? Str("") : Str(" all"));
+    print(&b, " with todo_write (done): your turn ends there, and your reply "
+              "above stands as your report. ");
     if (!sub && attending(s)) {
         print(&b, "If you stopped for the user, who is to answer, decide or "
                   "look at something first, or who told you to stop here, "
                   "leave the list as it is and end your turn with one line "
-                  "that says what you wait for. Otherwise, continue with "
-                  "them now. ");
-    } else {
-        print(&b, "Continue with them now. ");
+                  "that says what you wait for. ");
     }
-    print(&b, "If some are finished already, mark them with todo_write "
-              "(done). If some will not be done, send todos, the list "
-              "without them. Then end your turn.");
+    print(&b, "Otherwise, continue with ");
+    print(&b, them);
+    print(&b, " now, and end with a report of what you did. If ");
+    print(&b, open==1 ? Str("it") : Str("some"));
+    print(&b, " will not be done, send todos, the list without ");
+    print(&b, them);
+    print(&b, ", and say why.");
     Str text = finish(&b);
     if (!nudge(s, scratch, N_TODO, text)) {
         return 0;
     }
-    s->todotold = 1;
-    s->todoseq  = forgot ? s->log.seq : s->todoseq;
+    s->todotold   = 1;
+    s->todotick   = (i32)s->todos.len;
+    s->todoseq    = named ? s->log.seq : s->todoseq;
+    s->heldreport = report.len ? clone(&s->perm, report) : Str{};
     prepare(s, scratch);
     return 1;
+}
+
+// After a step of an agent nudged about its todo list: whether that was
+// all there was to it. Every item is marked done, and since the nudge it
+// has only read files and changed the list, so what it wrote before still
+// holds, and ends the turn, as a subagent's report: another request could
+// but have it said again, and that would be the report. Not if it dropped
+// an item, which it is to explain, nor if it read something with the last
+// of them, which it has yet to see, nor if its response was cut off.
+static b32 todoticked(Session *s, Arena scratch)
+{
+    b32 only = s->calls.len > 0;
+    for (iz i = 0; s->todotick && i<s->calls.len; i++) {
+        i32 tool = toolfind(s->calls[i].name);
+        only &= tool == TOOL_TODO;
+        if (!tooltidies(tool)) {
+            s->todotick   = 0;   // at work again, to report anew
+            s->heldreport = {};
+        }
+    }
+    return s->todotick && only && !s->contnext && s->todos.len>=s->todotick &&
+           !todoleft(&scratch, s->todos).data;
 }
 
 
@@ -12909,8 +12957,6 @@ static i32 jobsleft(Session *s)
     }
     return n;
 }
-
-static Str lastreport(Session *, Arena *);
 
 // At the end of a subagent's turn: its report waits for its background
 // jobs (taskcheck), which may be strays it forgot, a server or a command
@@ -25257,11 +25303,14 @@ static void clearforplan(Session *, Arena);
 static void toolsdone(Session *s, Arena scratch)
 {
     // A subagent told its jobs hold its report stopped them, and nothing
-    // else: the report it wrote goes now, as it is (heldnudge)
-    b32 kills = s->heldreport.data && s->calls.len;
+    // else: the report it wrote goes now, as it is (heldnudge). So does
+    // what an agent wrote before it marked the last of its todo list done,
+    // as a nudge asked (todonudge)
+    b32 kills = s->heldreport.data && !s->todotick && s->calls.len;
     for (iz i = 0; kills && i<s->calls.len; i++) {
         kills = toolfind(s->calls[i].name) == TOOL_JOBKILL;
     }
+    b32 ticked = todoticked(s, scratch);
     s->calls = {};
     setstate(s, S_IDLE);
     if (s->planclear) {
@@ -25271,7 +25320,7 @@ static void toolsdone(Session *s, Arena scratch)
         endturn(s, scratch, "cancel", {});
         return;
     }
-    if (kills && !jobsleft(s)) {
+    if (ticked || (kills && !jobsleft(s))) {
         endturn(s, scratch, "done", {});
         return;
     }
@@ -26430,6 +26479,7 @@ static void finalstep(Session *s, Arena scratch)
     if (!f.ncalls) {
         if (visible) {
             s->heldreport = {};  // a final response is the report
+            s->todotick   = 0;
         }
         if (fr == "length") {
             Str text = visible ?
@@ -26745,7 +26795,8 @@ static void beginturn(Session *s, Arena scratch, Str via)
     s->cancelled = 0;
     s->authretried = 0;
     s->msgsent   = 0;
-    s->heldreport = {};  // a new turn reports anew (heldnudge)
+    s->heldreport = {};  // a new turn reports anew (heldnudge, todonudge)
+    s->todotick   = 0;
     turnvia(s, via);
     s->wake = 0;  // set again by what comes from here on
     // The agent says nothing in a compaction's own turn, and waits on

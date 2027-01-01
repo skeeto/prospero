@@ -3123,17 +3123,61 @@ def todo(t):
     kinds = [n["kind"] for n in r.all("nudge")]
     t.check(kinds == ["todo"], f"nudges {kinds}")
     text = r.last("nudge")["text"]
-    # One line, not the list again (#47)
-    t.check(text.startswith("Your todo list still has 2 items not done; "
-                            "in progress: write it. Continue") and "[ ]" not in text,
-            f"nudge {text!r}")
+    # So few are named
+    t.check(text.startswith("Your todo list still has 2 items not done:\n"
+                            "[>] write it\n[ ] test it\n"
+                            "If the work was finished before this reminder, mark them all with "
+                            "todo_write (done): your turn ends there, ") and
+            "Otherwise, continue with them now, " in text, f"nudge {text!r}")
     todos = r.all("todo")
     t.check(len(todos) == 2 and all(i["status"] == "done" for i in todos[1]["items"]),
             f"todo records {todos}")
     ends = r.all("tool.end")
     t.check(ends[0]["text"].startswith("Todo list: 0 done, 2 left") and
-            ends[1]["text"].startswith("Todo list: all 2 done"), "the lists shown")
-    t.check(r.last("turn.end").get("why") == "done", "the turn ends")
+            ends[2]["text"].startswith("Todo list: all 2 done"), "the lists shown")
+    t.check(r.last("turn.end").get("why") == "done" and r.text().endswith("All done."),
+            f"having worked on, it reports again: {r.text()!r}")
+
+
+@scenario(bound=20)
+def todo_ticked(t):
+    """An agent that reports with its todo list behind and, nudged, only
+    brings it up to date, after reading a file or not: its turn ends there,
+    the report its last word, with no request for another. It is asked again
+    if it dropped an item, worked on, or has yet to see what it read. A
+    subagent's report reaches its parent as it wrote it."""
+    t.put("a.txt", "a\n")
+    hint = "Next time, send todo_write in the same response"
+    h = t.headless()
+    try:
+        sid = msgnew(t, h, attended=1)
+        for turn, (text, count, last) in enumerate((
+                ("tick", 3, "Report on tick."), ("read", 4, "Report on read."),
+                ("part", 4, "Report on part."), ("drop", 4, "More on drop."),
+                ("both", 4, "More on both."), ("work", 5, "More on work.")), 1):
+            was = len(h.all("tool.end", sid))
+            h.send("prompt", sid=sid, text=text)
+            end  = turnend(h, sid, turn)
+            got  = [e for e in h.all("assistant", sid) if e.get("turn") == turn]
+            ends = h.all("tool.end", sid)[was:]
+            t.check(end["why"] == "done" and len(got) == count and lastsaid(h, sid) == last,
+                    f"{text}: {end['why']}, {len(got)} responses, last {lastsaid(h, sid)!r}")
+            t.check(len(h.all("nudge", sid)) == turn, f"{text}: nudged once")
+            t.check(all(i["status"] == "done" for i in h.all("todo", sid)[-1]["items"]),
+                    f"{text}: nothing is left open")
+            t.check(all(e["status"] == "ok" for e in ends) and hint in ends[0]["text"] and
+                    not any(hint in e["text"] for e in ends[1:]),
+                    f"{text}: no hint for what the nudge asked for: {ends}")
+
+        h.send("prompt", sid=sid, text="delegate")
+        turnend(h, sid, 7)
+        kid = [e["sid"] for e in h.all("session") if e.get("parent") == sid][0]
+        got = h.all("tool.end", sid)[-1]["text"]
+        t.check(len(h.all("assistant", kid)) == 3 and got.startswith("Report on tick.\n"),
+                f"the subagent's report: {got!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 @scenario(bound=10)
@@ -3241,8 +3285,10 @@ def todo_wait(t):
             nudges = h.all("nudge", sid)
             t.check([(n["kind"], n["n"]) for n in nudges] == [("todo", 1)] * turn,
                     f"once a turn: {nudges}")
-            t.check("; in progress: ship it once approved. If you stopped for the user, "
-                    in nudges[-1]["text"] and "Otherwise, continue" in nudges[-1]["text"],
+            t.check("not done:\n[>] ship it once approved\nIf the work was finished before this "
+                    "reminder, mark it with" in nudges[-1]["text"] and
+                    "If you stopped for the user, " in nudges[-1]["text"] and
+                    "Otherwise, continue with it now" in nudges[-1]["text"],
                     f"it may wait: {nudges[-1]}")
             t.check(lastsaid(h, sid) == "Waiting for your approval.", lastsaid(h, sid))
         t.check(len(t.requests()) == 5, f"requests {len(t.requests())}")
@@ -3256,7 +3302,7 @@ def todo_wait(t):
     r = t.run()
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     texts = [n["text"] for n in r.all("nudge")]
-    t.check(len(texts) == 1 and ". Continue with them now." in texts[0] and
+    t.check(len(texts) == 1 and "Otherwise, continue with it now" in texts[0] and
             "for the user" not in texts[0], f"nobody to wait for: {texts}")
 
 
@@ -3264,8 +3310,8 @@ def todo_wait(t):
 def todo_plan(t):
     """In plan mode a turn may end in talk with todo items left (#149): no
     nudge, until the mode is off. A subagent of one in plan mode is nudged
-    still, as its last response is its report, and told to go on, as
-    nobody answers it."""
+    still, as its last response is its report, which it is from before the
+    nudge, and told to go on otherwise, as nobody answers it."""
     h = t.headless()
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", plan=1,
@@ -3281,7 +3327,7 @@ def todo_plan(t):
         t.check(modes(h, kid) == ["plan/parent"], f"its mode: {modes(h, kid)}")
         nudges = h.all("nudge", kid)
         t.check([n["kind"] for n in nudges] == ["todo"] and
-                ". Continue with them now." in nudges[0]["text"] and
+                "Otherwise, continue with it now" in nudges[0]["text"] and
                 "for the user" not in nudges[0]["text"], f"the subagent's: {nudges}")
         t.check(h.all("tool.end", sid)[-1]["text"].startswith("Looked around."),
                 f"its report: {h.all('tool.end', sid)[-1]}")
@@ -16263,9 +16309,9 @@ BIG = {"_listing": {"meta": {"n_ctx": 262144, "n_ctx_train": 262144}}}
 
 @scenario(conf=BIG, bound=40, alone=True)
 def todo_compact(t):
-    """The end-of-turn todo nudge is one line while the agent has the list
-    in its history, and lists the open items once a compaction took
-    every message that gave it the list (#47); then one line again."""
+    """The end-of-turn todo nudge doesn't name the open items of a long
+    list while the agent has it in its history, but does once a compaction
+    took every message that gave it the list (#47); then no longer."""
     bigfiles(t, 8, 256)
     h = t.headless()
     try:
@@ -16283,7 +16329,7 @@ def todo_compact(t):
     nudges = [e for e in logged(t, sid) if e.get("ev") == "nudge"]
     texts = [e["text"] for e in nudges]
     t.check([e["kind"] for e in nudges] == ["todo"] * 6, f"nudges {texts}")
-    line = "1 item not done; in progress: sum them."
+    line = "13 items not done; in progress: sum them."
     t.check(all(line in x and "[" not in x for x in texts[:3]), f"before {texts[:3]}")
     t.check("not done:\n[>] sum them\n" in texts[3] and "read the files" not in texts[3],
             f"after the compaction {texts[3]!r}")
@@ -26014,9 +26060,10 @@ def image_refused_none(t):
 def roles_alternate(t):
     """A server that takes no user message after a tool's result, as
     Mistral's, or none after another either, as llama.cpp with the chat
-    templates of its models: once it refused one, for steering, the step
-    goes again at once, with a word of the assistant's between, and so do
-    all requests after it, as after a Stop."""
+    templates of its models: once it refused one, after a turn that ended
+    with its todo list ticked off, the step goes again at once, with a word
+    of the assistant's between, and so do all requests after it, with
+    steering and after a Stop."""
     h = t.headless()
     try:
         for model in (t.model, fake_provider.second(t.model)):
@@ -26036,16 +26083,18 @@ def roles_alternate(t):
                 t.check(end["why"] == why and lastsaid(h, sid) == last,
                         f"{model} {text}: {end}, last {lastsaid(h, sid)!r}")
                 return h.all("retry", sid)
-            retries = go(1, "wait", "Report on wait.")
+            t.check(not go(1, "tick", "Report on tick."), "nothing refused yet")
+            retries = go(2, "read", "Report on read.")
             t.check(len(retries) == 1 and retries[0]["class"] == "deterministic" and
                     retries[0]["delay_ms"] == 0 and "role" in retries[0]["msg"],
                     f"{model}: refused once, and sent again at once: {retries}")
-            go(2, "hang", "Report on wait.", why="cancel")
-            retries = go(3, "more", "Report on more.")
+            go(3, "wait", "Report on wait.")
+            go(4, "hang", "Report on wait.", why="cancel")
+            retries = go(5, "tick", "Report on tick.")
             t.check(len(retries) == 1, f"{model}: never refused again: {retries}")
             said = [m["content"] for m in t.requests(model)[-1]["body"]["messages"]
                     if m["role"] == "assistant" and not m.get("tool_calls")]
-            t.check(said.count("Ok.") == 2, f"{model}: a word where one was missing: {said}")
+            t.check(said.count("Ok.") == 4, f"{model}: a word where one was missing: {said}")
             t.check(not [e for e in h.all("assistant", sid) for b in e["blocks"]
                          if b.get("text") == "Ok."], "which only the server sees")
     finally:

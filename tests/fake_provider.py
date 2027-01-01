@@ -1043,7 +1043,7 @@ sc_search_many_builtin = sc_search_many
 
 
 def sc_todo(model, n, req):
-    # A list, an early end (nudged), then the list finished
+    # A list, an early end (nudged), then the rest, and the list finished
     items = [{"content": "write it", "status": "in_progress"},
              {"content": "test it", "status": "pending"}]
     if n == 0:
@@ -1052,9 +1052,47 @@ def sc_todo(model, n, req):
         yield from answer(model, "Wrote it.")
     elif n == 2:
         done = [dict(i, status="done") for i in items]
-        yield from tool(model, n, "todo_write", {"todos": json.dumps(done)})
+        yield from calls(model, n, [("write", {"path": "test.txt", "content": "ok\n"}),
+                                    ("todo_write", {"todos": json.dumps(done)})])
     else:
         yield from answer(model, "All done.")
+
+
+def sc_todo_ticked(model, n, req):
+    # Two items, then a report with both still open; nudged, it does what
+    # the prompt names, and says more if asked again. "delegate" has a
+    # subagent do the first of these.
+    said, k = prompted(req, ("tick", "read", "part", "drop", "both", "work", "delegate"))
+    items = [{"content": "write it", "status": "in_progress"},
+             {"content": "test it", "status": "pending"}]
+    tick  = ("todo_write", {"done": ["write it", "test it"]})
+    look  = ("read", {"path": "a.txt"})
+    steps = {
+        "tick": [[tick]],
+        "read": [[look], [tick]],
+        "part": [[("todo_write", {"done": ["write it"]})], [("todo_write", {"done": ["test it"]})]],
+        "drop": [[("todo_write", {"todos": [dict(items[0], status="done")]})]],
+        "both": [[look, tick]],
+        "work": [[("write", {"path": "b.txt", "content": "b\n"})], [tick]],
+    }.get(said, [[tick]])
+    if last_user_text(req).startswith("Your todo list still has"):
+        msgs = req["messages"]
+        at   = max(i for i, m in enumerate(msgs) if m["role"] == "user")
+        done = sum(m["role"] == "assistant" for m in msgs[at:])
+        if done < len(steps):
+            yield from calls(model, n, steps[done])
+        else:
+            yield from answer(model, f"More on {said}.")
+    elif said == "delegate" and k == 0:
+        yield from tool(model, n, "task", {"description": "Look around",
+                                           "prompt": "tick", "model": second(model)})
+    elif said != "delegate" and k == 0:
+        yield from tool(model, n, "todo_write", {"todos": items})
+    else:
+        yield from answer(model, f"Report on {said}.")
+
+
+sc_todo_ticked_b = sc_todo_ticked
 
 
 def sc_todo_ops(model, n, req):
@@ -1150,14 +1188,15 @@ def sc_todo_plan(model, n, req):
 
 
 def sc_todo_plan_b(model, n, req):
-    # The subagent, which reports with an item left until it is nudged
+    # The subagent, which reports with an item left, done but not marked
+    # until it is nudged
     if n == 0:
         yield from tool(model, n, "todo_write", {"todos": [
             {"content": "look around", "status": "pending"}]})
     elif n == 2:
         yield from tool(model, n, "todo_write", {"done": ["look around"]})
     else:
-        yield from answer(model, "Early." if n == 1 else "Looked around.")
+        yield from answer(model, "Looked around." if n == 1 else "All done.")
 
 
 def sc_nudge_off(model, n, req):
@@ -1185,7 +1224,7 @@ def sc_nudge_off(model, n, req):
 
 
 sc_nudge_conf = sc_nudge_off
-sc_nudge_off_b = sc_nudge_conf_b = sc_todo_plan_b  # reports early, until reminded
+sc_nudge_off_b = sc_nudge_conf_b = sc_todo_plan_b  # reports with an item left
 
 
 def sc_todo_remind(model, n, req):
@@ -3640,7 +3679,7 @@ def inturn(req):
 def sc_roles_alternate(model, n, req):
     # Refuses a request as llama.cpp does with such a template. Else it runs
     # a command at "wait", to be steered, and at "hang", to be stopped, and
-    # answers.
+    # is sc_todo_ticked at other prompts.
     if not inturn(req):
         yield S.error(500, {"error": {"code": 500, "type": "server_error", "message":
             "\n------------\nWhile executing CallExpression at line 48, column 32 in source:\n"
@@ -3649,11 +3688,13 @@ def sc_roles_alternate(model, n, req):
             "the optional system message, conversation roles must alternate user and assistant "
             "roles except for tool calls and results."}})
         return
-    said, k = prompted(req, ("wait", "hang", "more"))
+    said, k = prompted(req, ("wait", "hang", "tick", "read"))
     if said in ("wait", "hang") and k == 0:
         yield from tool(model, n, "shell", {"command": "sleep 1" if said == "wait" else "sleep 30"})
-    else:
+    elif said in ("wait", "hang"):
         yield from answer(model, f"Report on {said}.")
+    else:
+        yield from sc_todo_ticked(model, n, req)
 
 
 def sc_roles_alternate_b(model, n, req):
@@ -4429,7 +4470,7 @@ GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Show a plugin display", "Ac
                "Steer me", "Cancel me", "Close me", "Stream fast", "Stream at 100",
                "Say hello", "Stall for", "Fail once", "Hold me", "Show the themes",
                "Start subagents", "Start more subagents", "Report as a subagent",
-               "Plan it with a todo list", "Wake the session",
+               "Plan it with a todo list", "Report with the list behind", "Wake the session",
                "Start background jobs", "Start a subagent that asks",
                "Write outside as a subagent", "Make undoable changes",
                "Leave a subagent at work", "Ask as a subagent, and once told",
@@ -5219,6 +5260,16 @@ def sc_gui(model, n, req):
             yield from tool(model, n, "todo_write", {"todos": items})
         else:
             yield from answer(model, "Planned and done.")
+    elif "Report with the list behind" in prompt:
+        # The whole list still open at the report; nudged, only ticked off,
+        # where the turn is to end
+        if step == 0:
+            yield from tool(model, n, "todo_write", {"todos": [
+                {"content": c, "status": "pending"} for c in GUI_TODO]})
+        elif step == 2:
+            yield from tool(model, n, "todo_write", {"done": GUI_TODO})
+        else:
+            yield from answer(model, "The report, complete." if step == 1 else "Said again.")
     elif "Start background jobs" in prompt:
         # A quick job, and one that ticks, then prints until killed; the
         # kill's notice brings the agent back by itself
@@ -7280,10 +7331,16 @@ sc_mcp_compact = sc_compact_manual
 sc_compact_shell = sc_compact_manual
 
 
+# More items than a nudge names (TODO_NAMED)
+MORE_TODOS = [{"content": f"compare the sum of f{i}.txt with the one in the table",
+               "status": "pending"} for i in range(12)]
+
+
 def sc_todo_compact(model, n, req):
-    # "read them": a list, the first item done with the first read, eight
-    # big reads, an answer; any nudge, a small call, so that it may be
-    # nudged again, and an answer; any other prompt, an answer at once
+    # "read them": a list, too long for a nudge to name its items, the
+    # first item done with the first read, eight big reads, an answer; any
+    # nudge, a small call, so that it may be nudged again, and an answer;
+    # any other prompt, an answer at once
     last = last_user_text(req)
     k = since_user(req)
     if last.startswith("Your todo list still has") and k == 0:
@@ -7293,7 +7350,8 @@ def sc_todo_compact(model, n, req):
     elif k == 0:
         yield from real_tool(model, req, n, "todo_write",
                              {"todos": [{"content": "read the files", "status": "in_progress"},
-                                        {"content": "sum them", "status": "pending"}]})
+                                        {"content": "sum them", "status": "pending"}] +
+                                       MORE_TODOS})
     elif k == 1:
         yield from real_tool(model, req, n, "todo_write", {"done": "read the files"})
     elif k < 10:
@@ -9894,8 +9952,8 @@ def sc_plugin_summary_cancel(model, n, req):
 
 
 def sc_plugin_summary_todo(model, n, req):
-    # A list, eight big reads, a checkpoint, and answers with it undone,
-    # after a small call when nudged, so that it may be nudged again
+    # A long list, eight big reads, a checkpoint, and answers with it
+    # undone, after a small call when nudged, so that it may be nudged again
     said, k = prompted(req, ("read them",))
     if last_user_text(req).startswith("Your todo list still has") and not since_user(req):
         yield from real_tool(model, req, n, "glob", {"pattern": f"*{n}"})
@@ -9903,7 +9961,8 @@ def sc_plugin_summary_todo(model, n, req):
         yield from real_answer(model, req, "Not yet.")
     elif k == 0:
         yield from real_tool(model, req, n, "todo_write",
-                             {"todos": [{"content": "sum them", "status": "in_progress"}]})
+                             {"todos": [{"content": "sum them", "status": "in_progress"}] +
+                                       MORE_TODOS})
     elif k < 9:
         yield from real_tool(model, req, n, "read", {"path": f"f{k-1}.txt"})
     else:

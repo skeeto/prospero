@@ -630,6 +630,8 @@ struct ViewMsg {
     i32       run;        // messages only: the first row of the run of
                           //   work it is in, plus one, 0 if none (briefruns)
     b32       runopen;    //   and on that first row: the run shown
+    b32       reminds;    // a note: a nudge after which what the agent wrote
+                          //   before may stand as its report (briefruns)
     Str       label;      // the header, if not the role's name
     Str       from;       // a message's sender, a session's id, or the
                           // endpoint's URL of a mark of a model, or the
@@ -1159,11 +1161,21 @@ static b32 briefkeeps(ViewMsg *m)
     return 1;
 }
 
+// Whether a call only tidies up after a report, once the agent was nudged
+// about that: its todo list, files read for it, a job stopped.
+static b32 brieftidies(Str name)
+{
+    i32 tool = toolfind(name);
+    return tooltidies(tool) || tool==TOOL_JOBKILL;
+}
+
 // Find the runs anew (msg.run): an agent's message is a turn's answer,
 // shown, when no more work follows it before the user's next message (a
 // call or more reasoning after it makes it one along the way, and while
-// it streams it is the answer so far). Rows rewound away belong to none
-// and part none.
+// it streams it is the answer so far). Nor does what follows a nudge
+// about its todo list or its jobs count, if it only tidies up, though the
+// agent may add a last word: the report before the nudge is an answer
+// still. Rows rewound away belong to none and part none.
 static void briefruns(View *v)
 {
     if (v->chat) {
@@ -1173,6 +1185,7 @@ static void briefruns(View *v)
         return;
     }
     b32 after = 0;  // work follows, before the user's next message
+    b32 more  = 0;  //   and some of it does more than tidy up
     for (iz i = v->msgs.len-1; i >= 0; i--) {
         ViewMsg *m = &v->msgs[i];
         if (m->cuts > 0) {
@@ -1183,12 +1196,15 @@ static void briefruns(View *v)
         case VIEW_USER:
             m->run = -1;
             after  = 0;
+            more   = 0;
             break;
         case VIEW_ASSISTANT:
             m->run = after ? 1 : -1;
             after  = 1;
             break;
         case VIEW_TOOL:
+            more = more || !brieftidies(m->tool->name);
+            [[fallthrough]];
         case VIEW_THINK:
         case VIEW_ASK:
             m->run = briefkeeps(m) ? -1 : 1;
@@ -1196,6 +1212,7 @@ static void briefruns(View *v)
             break;
         default:
             m->run = briefkeeps(m) ? -1 : 1;
+            after  = after && !(m->reminds && !more);
         }
     }
     i32 cur = 0;
@@ -4141,6 +4158,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         m->seq       = r->seq;
         m->fold      = 1;
         m->collapsed = 1;
+        m->reminds   = kind=="todo" || kind=="held";
         m->label = kind=="continue" ||
                    kind=="resume"        ? Str("To the agent: continue") :
                    kind=="empty"         ? Str("To the agent: an empty response") :

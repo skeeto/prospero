@@ -2498,6 +2498,80 @@ static void test_viewbrief(Test *t)
     expect(t, "brief.plans", briefshow(&a, v), "U X^h Kh Xh K X^h K A C^h");
     expect(t, "brief.planwork", runsummary(&a, v, 1), "2 tool calls, 2 failed");
     expect(t, "brief.compacted", runsummary(&a, v, (i32)v->msgs.len-1), "Compacted");
+
+    // A turn in letters: a call to write (w), read (r), todo_write (t) or
+    // job_kill (k), an agent's last message (A), or one with a todo_write
+    // (a), and nudges about the todo list (!), jobs (?) or work announced
+    // (>). A report stays an answer when a nudge about the list, or about
+    // jobs, brings no more work than tidying up, whatever else the agent
+    // says then; with more work it is one along the way
+    struct {
+        Str name;
+        Str turn;
+        Str want;
+    } nudged[] = {
+        {"ticked", "wA!t",     "U X^h A N^h Xh"},
+        {"read",   "wA!rt",    "U X^h A N^h Xh Xh"},
+        {"aside",  "wA!a",     "U X^h A N^h Ah Xh"},
+        {"said",   "wA!tA",    "U X^h A N^h Xh A"},
+        {"twice",  "wA!tA!t",  "U X^h A N^h Xh A N^h Xh"},
+        {"worked", "wA!wtA",   "U X^h Ah Nh Xh Xh A"},
+        {"later",  "wA!wA!t",  "U X^h Ah Nh Xh A N^h Xh"},
+        {"jobs",   "wA?k",     "U X^h A N^h Xh"},
+        {"other",  "wA>A",     "U X^h Ah Nh A"},
+        {"before", "A!wAUA!t", "U A^h Nh Xh A U A N^h Xh"},
+    };
+    for (iz i = 0; i < countof(nudged); i++) {
+        a = perm;
+        v = testview(&a);
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"user","text":"go"})");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"turn","n":1})");
+        for (iz k = 0; k < nudged[i].turn.len; k++) {
+            u8    c = nudged[i].turn[k];
+            Arena b = a;
+            Buf   r(&b, 512);
+            print(&r, R"({"sid":"s","ts":1000,"seq":)");
+            print(&r, (i64)k + 3);
+            if (c=='!' || c=='?' || c=='>') {
+                print(&r, R"(,"ev":"nudge","n":1,"cap":3,"text":"Well?","kind":")");
+                print(&r, c=='!' ? Str("todo") : c=='?' ? Str("held") : Str("stop"));
+                print(&r, R"("})");
+            } else if (c == 'U') {
+                print(&r, R"(,"ev":"user","text":"more"})");
+            } else {
+                print(&r, R"(,"ev":"assistant","turn":1,"attempt":1,"blocks":[)");
+                if (c=='A' || c=='a') {
+                    print(&r, R"({"t":"text","text":"Done."})");
+                    print(&r, c=='a' ? Str(",") : Str(""));
+                }
+                if (c != 'A') {
+                    print(&r, R"({"t":"call","args":"{}","id":"c)");
+                    print(&r, (i64)k);
+                    print(&r, R"(","name":")");
+                    print(&r, c=='w' ? Str("write") : c=='r' ? Str("read") :
+                              c=='k' ? Str("job_kill") : Str("todo_write"));
+                    print(&r, R"("})");
+                }
+                print(&r, "]}");
+            }
+            apply(v, b, finish(&r));
+        }
+        viewbrief(v, 1);
+        expect(t, concat(&a, "brief.nudged.", nudged[i].name), briefshow(&a, v), nudged[i].want);
+    }
+
+    // And it shows all along, while the agent thinks over the nudge
+    a = perm;
+    v = testview(&a);
+    apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"user","text":"go"})");
+    apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"turn","n":1})");
+    apply(v, a, R"({"sid":"s","seq":3,"ts":1000,"ev":"assistant","turn":1,"attempt":1,)"
+                R"("blocks":[{"t":"text","text":"Done."}]})");
+    viewbrief(v, 1);
+    apply(v, a, R"({"sid":"s","seq":4,"ts":1000,"ev":"nudge","kind":"todo","n":1,"cap":3,"text":"?"})");
+    expect(t, "brief.nudged.now", briefshow(&a, v), "U A N^h");
+    apply(v, a, R"({"sid":"s","ts":2000,"ev":"delta","turn":1,"attempt":2,"kind":"think","text":"so"})");
+    expect(t, "brief.nudged.live", briefshow(&a, v), "U A N^h Th");
 }
 
 // An agent message's time: its last delta while it streams, through a

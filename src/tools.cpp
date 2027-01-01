@@ -406,6 +406,13 @@ static b32 toolreads(i32 tool)
     return tool==TOOL_READ || tool==TOOL_GREP || tool==TOOL_GLOB;
 }
 
+// Tools that change nothing but the agent's own todo list, so that what it
+// reported before still holds (todoticked, and view.cpp's briefruns).
+static b32 tooltidies(i32 tool)
+{
+    return tool==TOOL_TODO || toolreads(tool);
+}
+
 
 // Prompts and schemas, byte-stable for the life of a session
 
