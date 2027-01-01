@@ -49,6 +49,22 @@ static Str blocksshow(Arena *a, Slice<Block> blocks)
     return finish(&b);
 }
 
+// The messages of a request in letters: the user's (U), the assistant's
+// (A) or its calls (C), a tool's result (T), and what the harness has the
+// assistant say between two of the user's (k).
+static Str ordershow(Arena *a, Str body)
+{
+    Buf     b(a, 64);
+    JsonDoc d = jsonparse(a, body);
+    for (Json *m = jsonget(d.root, "messages")->child; m; m = m->next) {
+        Str role = jsonstr(jsonget(m, "role"));
+        putbyte(&b, role=="user" ? 'U' : role=="tool" ? 'T' :
+                    jsonget(m, "tool_calls")->type==JSON_ARRAY ? 'C' :
+                    jsonstr(jsonget(m, "content"))=="Ok." ? 'k' : 'A');
+    }
+    return finish(&b);
+}
+
 static void test_provider(Test *t)
 {
     Arena *a = &t->perm;
@@ -207,6 +223,68 @@ static void test_provider(Test *t)
         expect(t, "errormessage string", errormessage(a, "{\"error\":\"m2\"}"), "m2");
         expect(t, "errormessage top", errormessage(a, "{\"message\":\"m3\"}"), "m3");
         expect(t, "errormessage text", errormessage(a, "  plain text \n"), "plain text");
+    }
+
+    // A server that wants the roles to take turns, calls and results aside:
+    // told by its refusal, and then the assistant has a word before a user
+    // message that follows another, or a tool's result, and before the one
+    // that holds the images of results (I)
+    {
+        struct { Str text; Str want; } refusals[] = {
+            {"While executing CallExpression at line 48: {{- raise_exception('After the "
+             "optional system message, con...\nError: Jinja Exception: After the optional "
+             "system message, conversation roles must alternate user and assistant roles "
+             "except for tool calls and results.", "1"},
+            {"Conversation roles must alternate user/assistant/user/assistant/...", "1"},
+            {"Unexpected role 'user' after role 'tool'", "1"},
+            {"Unexpected role 'system' after role 'tool'", "0"},
+            {"Error rendering prompt with jinja template", "0"},
+        };
+        for (iz i = 0; i < countof(refusals); i++) {
+            expect(t, concat(a, "roles refused ", refusals[i].text),
+                   istr(a, rolesrefused(refusals[i].text)), refusals[i].want);
+        }
+        expect(t, "roles class", classname(classify(500, refusals[1].text)), "deterministic");
+
+        struct { Str turns; Str any; Str alternate; } orders[] = {
+            {"UCTCTAU",   "UCTCTAU",   "UCTCTAU"},
+            {"UCTU",      "UCTU",      "UCTkU"},       // a Stop, or steering
+            {"UCTAUCTU",  "UCTAUCTU",  "UCTAUCTkU"},   // a todo list ticked off
+            {"UUAU",      "UUAU",      "UkUAU"},
+            {"UCTTUUCTA", "UCTTUUCTA", "UCTTkUkUCTA"},
+            {"UCIA",      "UCTUA",     "UCTkUA"},
+            {"UCIU",      "UCTUU",     "UCTkUkU"},
+            {"UCI",       "UCTU",      "UCTkU"},
+        };
+        ModelConf mc = {};
+        mc.name = "m";
+        Block said = {}, call = {};
+        said.type = BLOCK_TEXT;
+        said.text = "Done.";
+        call.type = BLOCK_CALL;
+        call.id   = "c1";
+        call.name = "read";
+        call.args = "{}";
+        for (iz i = 0; i < countof(orders); i++) {
+            Msg h[16] = {};
+            iz  n     = orders[i].turns.len;
+            for (iz k = 0; k < n; k++) {
+                u8 c = orders[i].turns[k];
+                h[k].role   = c=='U' ? ROLE_USER : c=='A' || c=='C' ? ROLE_ASSISTANT : ROLE_TOOL;
+                h[k].text   = "x";
+                h[k].callid = "c1";
+                h[k].blocks = {c=='C' ? &call : &said, h[k].role==ROLE_ASSISTANT, 1};
+                h[k].imgb64 = c=='I' ? Str("QUJD") : Str{};
+            }
+            ChatReq r = {};
+            r.mc      = &mc;
+            r.history = {h, n, n};
+            expect(t, concat(a, "roles any ", orders[i].turns),
+                   ordershow(a, encodechat(a, t->room, &r)), orders[i].any);
+            r.alternate = 1;
+            expect(t, concat(a, "roles alternate ", orders[i].turns),
+                   ordershow(a, encodechat(a, t->room, &r)), orders[i].alternate);
+        }
     }
 
     // Retry-After and backoff

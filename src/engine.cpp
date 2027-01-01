@@ -1069,6 +1069,9 @@ struct Session {
                              // learned by this process (failstep)
     Str          inlined;    // the model of the attempt in flight, if it
                              // sent tools inline
+    b32          alternate;  // a server refused a user message after another
+                             // or after a tool's result: from then on, and
+                             // whatever the model, none goes there (failstep)
     ToolEnv      te;         // te.shell: the shell commands run in now
     Str          shellwarn;  // [tools] shell was not found (buildprefix)
     Shell        shellpre;   // the shell the prefix describes
@@ -3971,6 +3974,7 @@ static ChatReq turnreq(Session *s, Arena *scratch, ModelConf *mc)
     req.base      = s->toolsbase;
     req.adds      = s->tooladds;
     req.inlineok  = inlineok(s, &s->ep, mc);
+    req.alternate = s->alternate;
     return req;
 }
 
@@ -4701,6 +4705,7 @@ static void failstep(Session *s, Arena scratch, i32 cls, i32 status, Str msg, i6
 {
     if (s->purpose == REQ_TITLE) {
         inlinerefused(s, cls, msg);
+        s->alternate |= rolesrefused(msg);
         asideend(s, scratch);  // no retries: the prompt's title stays
         return;
     } else if (s->purpose == REQ_WARM) {
@@ -4777,6 +4782,15 @@ static void failstep(Session *s, Arena scratch, i32 cls, i32 status, Str msg, i6
         // reasoning is bound to, so that goes too, and the step goes
         // again at once
         unbind(s);
+        retryevent(s, scratch, RETRY_QUICK, cls, status, 0, msg);
+        request(s, scratch);
+        return;
+    }
+    if (!visible && !s->alternate && rolesrefused(msg)) {
+        // A user message where the server takes none, which would be in
+        // every request after, as what is before it stays: from now on
+        // the assistant has a word before it, and the step goes again
+        s->alternate = 1;
         retryevent(s, scratch, RETRY_QUICK, cls, status, 0, msg);
         request(s, scratch);
         return;
@@ -26274,6 +26288,7 @@ static void sendtitle(Session *s, Arena scratch)
         req.base      = s->toolsbase;
         req.adds      = s->tooladds;
         req.inlineok  = inlineok(s, &tt->ep, &tt->mc);
+        req.alternate = s->alternate;
     } else {
         Str first = {}, last = {};
         for (iz i = 0; i < s->history.len; i++) {

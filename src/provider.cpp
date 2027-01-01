@@ -8,6 +8,11 @@
 // them as image blocks. An image left out has a short text in its
 // place, so that the request keeps its shape.
 //
+// A user message may follow another, or a tool's result, as after a Stop,
+// with steering, or after a nudge. Some servers refuse that, Mistral's and
+// those that use the chat templates of its models: once one did, a short
+// message of the assistant's goes between (rolesrefused, putturn).
+//
 // The transcript is append-only: an assistant message keeps the blocks
 // the model produced (reasoning with any signature, text, tool calls
 // with their raw argument strings), and requests are encoded from it
@@ -726,6 +731,9 @@ struct ChatReq {
                            // says it, for the built-in model to keep no
                            // cache of it
     i64        maxtokens;  // OpenAI chat: max_tokens, over [model]'s, or 0
+    b32        alternate;  // OpenAI chat: the server wants the user's and
+                           // the assistant's messages to take turns
+                           // (rolesrefused)
     b32        warm;       // OpenAI chat: the built-in model only prefills
                            // the prompt, up to its last (empty) user
                            // message, for the next request (REQ_WARM)
@@ -917,9 +925,37 @@ static void encodemsg(JsonOut *w, ModelConf *mc, Msg *m, Arena *a, b32 old)
     putend(w);
 }
 
+// Whether an assistant's message calls any tools.
+static b32 hascalls(Msg *m)
+{
+    b32 any = 0;
+    for (iz i = 0; i < m->blocks.len; i++) {
+        any |= m->blocks[i].type == BLOCK_CALL;
+    }
+    return any;
+}
+
+// Before a message of the user's, for a server that wants the user's and
+// the assistant's to take turns, calls and their results aside: a word of
+// the assistant's, if the last of either was the user's. That is *asked,
+// null where any order will do.
+static void putturn(JsonOut *w, b32 *asked)
+{
+    if (asked && *asked) {
+        putobject(w);
+        putstrkey(w, "role", "assistant");
+        putstrkey(w, "content", "Ok.");
+        putend(w);
+    }
+    if (asked) {
+        *asked = 1;
+    }
+}
+
 // The screenshots of a run of tool results, h[beg, end), as a user
 // message after them: Chat Completions takes images only from the user.
-static void encodeimages(JsonOut *w, Arena tmp, Slice<Msg> h, iz beg, iz end)
+static void encodeimages(JsonOut *w, Arena tmp, Slice<Msg> h, iz beg, iz end,
+                         b32 *asked)
 {
     b32 any = 0;
     for (iz i = beg; i < end; i++) {
@@ -928,6 +964,7 @@ static void encodeimages(JsonOut *w, Arena tmp, Slice<Msg> h, iz beg, iz end)
     if (!any) {
         return;
     }
+    putturn(w, asked);
     putobject(w);
     putstrkey(w, "role", "user");
     putkey(w, "content");
@@ -999,20 +1036,27 @@ static Str encodechat(Arena *a, Arena tmp, ChatReq *r)
         putstr(&w, r->system);
         putend(&w);
     }
-    iz results = -1;  // where the run of tool results began
+    iz   results = -1;  // where the run of tool results began
+    b32  last    = 0;
+    b32 *asked   = r->alternate ? &last : 0;
     for (iz i = 0; i < r->history.len; i++) {
         Arena t    = tmp;
-        b32   tool = r->history[i].role == ROLE_TOOL;
+        Msg  *m    = &r->history[i];
+        b32   tool = m->role == ROLE_TOOL;
         if (!tool && results>=0) {
-            encodeimages(&w, tmp, r->history, results, i);
+            encodeimages(&w, tmp, r->history, results, i, asked);
             results = -1;
         }
         results = tool && results<0 ? i : results;
-        Msg *m = &r->history[i];
+        if (m->role == ROLE_USER) {
+            putturn(&w, asked);
+        } else if (m->role==ROLE_ASSISTANT && !hascalls(m)) {
+            last = 0;
+        }
         encodemsg(&w, r->mc, m, &t, m->seq<r->thinkfrom);
     }
     if (results >= 0) {
-        encodeimages(&w, tmp, r->history, results, r->history.len);
+        encodeimages(&w, tmp, r->history, results, r->history.len, asked);
     }
     putend(&w);
     if (r->tools.len) {
@@ -1524,6 +1568,15 @@ static Str errormessage(Arena *a, Str body)
     return trim(body);
 }
 
+// Whether an error says that the user's and the assistant's messages are to
+// take turns, as chat templates word it (Mistral's among them), or that no
+// user message may follow a tool's result, as Mistral's own servers do.
+static b32 rolesrefused(Str text)
+{
+    return contains(text, "roles must alternate") ||
+           contains(text, "Unexpected role 'user' after role");
+}
+
 // Classify an HTTP status and error text (a body or a stream error).
 // Status 0 means the error came mid-stream, already past the headers.
 // Anthropic's error types say as much as statuses do, so a stream's
@@ -1547,7 +1600,7 @@ static i32 classify(i32 status, Str text)
     };
     if (contains(text, "failed to parse tool call arguments") ||
             contains(text, "raise_exception") ||
-            contains(text, "template")) {
+            contains(text, "template") || rolesrefused(text)) {
         return CLASS_DETERMINISTIC;  // llama.cpp: rendering or parsing
     }
     if (contains(text, "Context size has been exceeded")) {

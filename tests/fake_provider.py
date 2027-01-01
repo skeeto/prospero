@@ -3628,6 +3628,44 @@ def sc_image_refused_none(model, n, req):
                                   "type": "invalid_request_error"}})
 
 
+def inturn(req):
+    """Whether a request's user and assistant messages take turns, calls
+    and their results aside, as the chat templates of Mistral's models
+    want them."""
+    roles = [m["role"] for m in req["messages"]
+             if m["role"] in ("user", "assistant") and not m.get("tool_calls")]
+    return all(r == ("assistant" if i % 2 else "user") for i, r in enumerate(roles))
+
+
+def sc_roles_alternate(model, n, req):
+    # Refuses a request as llama.cpp does with such a template. Else it runs
+    # a command at "wait", to be steered, and at "hang", to be stopped, and
+    # answers.
+    if not inturn(req):
+        yield S.error(500, {"error": {"code": 500, "type": "server_error", "message":
+            "\n------------\nWhile executing CallExpression at line 48, column 32 in source:\n"
+            "...== 0) %}\u21b5            {{- raise_exception('After the optional system message, "
+            "con...\n                                           ^\nError: Jinja Exception: After "
+            "the optional system message, conversation roles must alternate user and assistant "
+            "roles except for tool calls and results."}})
+        return
+    said, k = prompted(req, ("wait", "hang", "more"))
+    if said in ("wait", "hang") and k == 0:
+        yield from tool(model, n, "shell", {"command": "sleep 1" if said == "wait" else "sleep 30"})
+    else:
+        yield from answer(model, f"Report on {said}.")
+
+
+def sc_roles_alternate_b(model, n, req):
+    # As Mistral's own servers: no user message right after a tool's result
+    roles = [m["role"] for m in req["messages"]]
+    if ("tool", "user") in zip(roles, roles[1:]):
+        yield S.error(400, {"object": "error", "message":
+                            "Unexpected role 'user' after role 'tool'"})
+    else:
+        yield from sc_roles_alternate(model, n, req)
+
+
 def sc_read_image_blind(model, n, req):
     if step(req) == 0:
         yield from tool(model, n, "read", {"path": "red.png"})

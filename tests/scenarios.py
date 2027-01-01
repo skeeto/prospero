@@ -26010,6 +26010,49 @@ def image_refused_none(t):
     t.check(not r.all("retry") and len(t.requests()) == 1, "never retried")
 
 
+@scenario(bound=30)
+def roles_alternate(t):
+    """A server that takes no user message after a tool's result, as
+    Mistral's, or none after another either, as llama.cpp with the chat
+    templates of its models: once it refused one, for steering, the step
+    goes again at once, with a word of the assistant's between, and so do
+    all requests after it, as after a Stop."""
+    h = t.headless()
+    try:
+        for model in (t.model, fake_provider.second(t.model)):
+            sid = msgnew(t, h, model=model, attended=1)
+
+            def go(turn, text, last, why="done"):
+                seq = max([e["seq"] for e in h.all("turn.end", sid)], default=0)
+                h.send("prompt", sid=sid, text=text)
+                if text in ("wait", "hang"):
+                    h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid and
+                           e["seq"] > seq, 10)
+                    if text == "wait":
+                        h.call("steer", sid=sid, text="and mind this")
+                    else:
+                        h.send("cancel", sid=sid)
+                end = turnend(h, sid, turn)
+                t.check(end["why"] == why and lastsaid(h, sid) == last,
+                        f"{model} {text}: {end}, last {lastsaid(h, sid)!r}")
+                return h.all("retry", sid)
+            retries = go(1, "wait", "Report on wait.")
+            t.check(len(retries) == 1 and retries[0]["class"] == "deterministic" and
+                    retries[0]["delay_ms"] == 0 and "role" in retries[0]["msg"],
+                    f"{model}: refused once, and sent again at once: {retries}")
+            go(2, "hang", "Report on wait.", why="cancel")
+            retries = go(3, "more", "Report on more.")
+            t.check(len(retries) == 1, f"{model}: never refused again: {retries}")
+            said = [m["content"] for m in t.requests(model)[-1]["body"]["messages"]
+                    if m["role"] == "assistant" and not m.get("tool_calls")]
+            t.check(said.count("Ok.") == 2, f"{model}: a word where one was missing: {said}")
+            t.check(not [e for e in h.all("assistant", sid) for b in e["blocks"]
+                         if b.get("text") == "Ok."], "which only the server sees")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(conf={"_extra": "[model {model}]\nvision = false\n"}, bound=15)
 def read_image_blind(t):
     """A model with vision off is told what an image file is, not shown
