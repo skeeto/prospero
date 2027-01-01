@@ -22867,6 +22867,16 @@ static Str plugservelock(Engine *e, Arena *a, Str id)
     return join(a, run, concat(a, concat(a, "plugin-", id), ".lock"));
 }
 
+// A plugin's memory in bytes, from [plugin] memory's megabytes: this
+// build's default if unset, and its most at most.
+static i64 plugmemory(Str v)
+{
+    Int mem  = parseint(trim(v));
+    i64 most = PLUG_MEMORYMAX >> 20;
+    i64 mib  = mem.ok && mem.val>0 ? mem.val : PLUG_MEMORY>>20;
+    return (mib<most ? mib : most) << 20;
+}
+
 // A delivered plugin's settings, as its offer has them: no folders
 // granted, its secrets by name alone, set or not there, and its folder
 // and log apart from those of an own plugin of its name, and of another
@@ -22890,7 +22900,8 @@ static PlugConf plugreadgift(Engine *e, Arena *a, CfgPlug *cp)
     r.fuel    = g->fuel;
     r.timeout = g->timeout;
     r.tooltimeout = g->tooltimeout;
-    r.memory  = g->memory<PLUG_MEMORYMAX ? g->memory : (i64)PLUG_MEMORYMAX;
+    r.memory  = g->memory ? g->memory : plugmemory(cfgpluglimit(e->cfg, "plugin", cp->name, "memory"));
+    r.memory  = r.memory<PLUG_MEMORYMAX ? r.memory : (i64)PLUG_MEMORYMAX;
     r.hosts   = g->hosts;
     for (iz i = 0; i < cp->settings.len; i++) {
         if (cp->settings[i].type=="secret" && r.secretnames.len<PLUG_SECRETS) {
@@ -23211,16 +23222,12 @@ static PlugConf plugread(Engine *e, Arena *a, Str name)
     r.write   = splitpaths(a, cfgget(c, "plugin", name, "write", 0), home);
 
     Float fuel = parsefloat(trim(cfgget(c, "plugin", name, "fuel", 0)));  // millions
-    Int mem   = parseint(trim(cfgget(c, "plugin", name, "memory", 0)));
-    i64 most  = PLUG_MEMORYMAX >> 20;
-    i64 mib   = mem.ok && mem.val>0 ? mem.val : PLUG_MEMORY>>20;
-    mib       = mib<most ? mib : most;
     f64 mfuel = fuel.ok && fuel.val>0 ? fuel.val : 10;
     mfuel     = mfuel<1e9 ? mfuel : 1e9;  // in range of i64, with init's ten times
     r.fuel    = (i64)(mfuel*1e6) > 0 ? (i64)(mfuel*1e6) : 1;
     r.timeout = cfgms(c, "plugin", name, "timeout", 0) * MS;
     r.tooltimeout = cfgms(c, "plugin", name, "tool_timeout", 0) * MS;
-    r.memory  = mib << 20;
+    r.memory  = plugmemory(cfgget(c, "plugin", name, "memory", 0));
     r.hosts   = p ? p->reach : Slice<Str>{};
     r.enabled = cfgbool(trim(cfgget(c, "plugin", name, "enabled", 0))) != 0;
     r.debug   = debugging(e, name);

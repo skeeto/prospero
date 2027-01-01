@@ -17451,6 +17451,7 @@ static Str cfgrowtip(Arena *a, CfgRow *r)
     print(&b, r->type);
     print(&b, ", default ");
     print(&b, r->dflt.len ? r->dflt : Str("none"));
+    print(&b, r->owndflt && r->kind=="plugin" ? Str(", the plugin's own") : Str{});
     putbyte(&b, ')');
     return finish(&b);
 }

@@ -34929,6 +34929,43 @@ def plugin_tool_timeout(t):
     t.check(1 <= r.elapsed < 15, f"took {r.elapsed:.1f} s")
 
 
+def setmanifest(t, path, **members):
+    """Put testtool at path, its manifest with these members too, by
+    plugins/addmanifest.py."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(PLUGINS, "testtool.json"), encoding="utf-8") as f:
+        manifest = json.load(f)
+    manifest.update(members)
+    with tempfile.TemporaryDirectory() as d:
+        mod, man = os.path.join(d, "m.wasm"), os.path.join(d, "m.json")
+        with open(os.path.join(PLUGINS, "testtool.wasm"), "rb") as f, open(mod, "wb") as g:
+            g.write(f.read())
+        with open(man, "w", encoding="utf-8") as f:
+            json.dump(manifest, f)
+        subprocess.run([sys.executable, os.path.join(here, "..", "plugins", "addmanifest.py"),
+                        mod, man], check=True)
+        with open(mod, "rb") as f:
+            t.host.write(path, f.read())
+
+
+@scenario(bound=60)
+def plugin_limits(t):
+    """A plugin's manifest gives its limits' defaults, here a tool_timeout
+    that its call runs into, and what the user sets goes before it."""
+    path = plugin(t, "x", "testtool")
+    setmanifest(t, path, limits={"tool_timeout": 1, "fuel": 20})
+    r = t.run(plugcalls(("tt_wait", {"ms": 60000}), ("tt_echo", {"text": "next"})))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["timeout", "ok"] and
+            "within its tool_timeout (1 second)" in ends[0]["text"], f"ends {ends}")
+    t.check(r.elapsed < 15, f"took {r.elapsed:.1f} s")
+    addconfig(t, "[plugin x]\ntool_timeout = 30\n")
+    r = t.run(plugcalls(("tt_wait", {"ms": 1500})))
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["ok"], f"set by the user: {ends}")
+
+
 @scenario(bound=30)
 def plugin_tool_plan(t):
     """Plan mode runs a plugin tool whose manifest says it only reads,

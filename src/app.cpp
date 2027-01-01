@@ -1653,6 +1653,7 @@ struct CfgRow {
     i64        line;
     i64        fetched;  // a URL file's copy, Unix epoch ms, else 0
     b32        isdflt;
+    b32        owndflt;  // dflt is the section's own, not the schema's
     b32        valid;
     Slice<Str> choices;  // an enum's, to pick from a list
     char      *buf;      // the field: the value, then FIELD_MAX bytes to spare
@@ -6979,9 +6980,11 @@ static void loadcfg(Gui *g, Arena scratch, Str line)
                 }
             }
         }
-        // A built-in role's own default, over the schema's
-        Str own = jsonstr(jsonget(s, "builtin"));
-        r.dflt  = own.len ? own : r.dflt;
+        // A built-in role's own default, or a limit's of a plugin's
+        // manifest, over the schema's
+        Str own   = jsonstr(jsonget(s, "builtin"));
+        r.owndflt = own.len > 0;
+        r.dflt    = own.len ? own : r.dflt;
         // A plugin's setting as its manifest declares it, over the schema
         Json *dc = jsonget(s, "declared");
         if (dc->type == JSON_OBJECT) {

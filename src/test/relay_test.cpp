@@ -292,7 +292,7 @@ static void testrelayplugs(Test *t)
     expect(t, "relayplugs.fuel", istr(&a, p.plugs[0].fuel), "10000000");
     expect(t, "relayplugs.timeout", istr(&a, p.plugs[0].timeout), "1000");
     expect(t, "relayplugs.tooltimeout", istr(&a, p.plugs[0].tooltimeout), "120000000");
-    expect(t, "relayplugs.memory", istr(&a, p.plugs[0].memory), istr(&a, PLUG_MEMORY));
+    expect(t, "relayplugs.memory", istr(&a, p.plugs[0].memory), "0");
     expect(t, "relayplugs.bad", p.plugs[1].name, "bad");
     expect(t, "relayplugs.problem", p.plugs[1].problem, "its module can't be read");
     expect(t, "relayplugs.nosha", istr(&a, p.plugs[1].sha.len + p.plugs[1].size), "0");
@@ -504,10 +504,26 @@ static void testrelayown(Test *t)
     for (iz i = 0; i<p.plugs.len && x; i++, x = x->next) {
         print(&got, p.plugs[i].name);
         print(&got, jsonget(x, "memory")->type==JSON_MISSING ? Str(" unset") : Str(" set"));
-        print(&got, p.plugs[i].memory==PLUG_MEMORY           ? Str(" default\n") :
-                    p.plugs[i].memory==(i64)128<<20          ? Str(" 128\n") : Str(" ?\n"));
+        print(&got, p.plugs[i].memory==0            ? Str(" default\n") :
+                    p.plugs[i].memory==(i64)128<<20 ? Str(" 128\n") : Str(" ?\n"));
     }
     expect(t, "own.memory.offered", finish(&got), "a unset default\nm set 128\nd unset default\n");
+
+    // There: as set here, else its manifest's, else that engine's default
+    CfgPlug cp    = {};
+    CfgGift g     = p.plugs[0];
+    Slice<CfgPlug> own = c->plugs;
+    cp.name  = "a";
+    cp.gift  = &g;
+    c->plugs = push(&a, Slice<CfgPlug>{}, cp);
+    expect(t, "gift.memory", istr(&a, plugread(e, &a, "a").memory), istr(&a, PLUG_MEMORY));
+    c->plugs[0].limits[1] = "48";
+    expect(t, "gift.memory.limit", istr(&a, plugread(e, &a, "a").memory), istr(&a, (i64)48<<20));
+    c->plugs[0].limits[1] = "999999";
+    expect(t, "gift.memory.most", istr(&a, plugread(e, &a, "a").memory), istr(&a, PLUG_MEMORYMAX));
+    g.memory = (i64)128 << 20;
+    expect(t, "gift.memory.set", istr(&a, plugread(e, &a, "a").memory), istr(&a, (i64)128<<20));
+    c->plugs = own;
     cfgfree(c);
 }
 

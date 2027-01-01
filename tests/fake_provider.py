@@ -9466,7 +9466,7 @@ sc_plugin_debug_search = sc_command_calls
 sc_plugin_debug_skill = sc_command_calls
 sc_plugin_debug_search_off = sc_command_calls
 sc_plugin_debug_tool_off = sc_command_calls
-sc_plugin_tool_timeout = sc_command_calls
+sc_plugin_tool_timeout = sc_plugin_limits = sc_command_calls
 sc_plugin_tool_plan = sc_command_calls
 sc_plugin_tool_failed = sc_command_calls
 sc_plugin_tool_judged = sc_command_calls

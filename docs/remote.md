@@ -313,8 +313,8 @@ values, its `fuel`, `timeout`, `tool_timeout` (microseconds) and
 `hosts` (those its requests may reach: its `url` settings', then its
 manifest's), which of its skills `[skills]` turns off or makes the user's
 alone there (`skills_off`, `skills_hidden`), which holds here too, its
-`memory` if that is set (else it has the default of the engine that runs
-it), and `net`, 0 for a host with no network (a container without one:
+`memory` if that is set (else it has its manifest's, or the default of
+the engine that runs it), and `net`, 0 for a host with no network (a container without one:
 the window's offer says so, and a hostlink's). A module the client's
 engine can't read, or one past 8 MiB, goes with `problem` instead of its
 hash, and fails closed there. A thin engine takes one plugin of each

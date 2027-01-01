@@ -1236,11 +1236,12 @@ static CfgKey cfgschema[] = {
      "fails asks the user. Initializing gets ten times as much. A recent "
      "desktop computer runs about a billion a second (1000 M took 0.4 s "
      "on an Apple M4, 1.3 s under Linux there), so 10 is a few "
-     "milliseconds. The Plugins pane shows what a plugin's calls spend"},
+     "milliseconds. The Plugins pane shows what a plugin's calls spend. "
+     "A plugin may come with a default of its own"},
     {"plugin", "timeout", CFG_SECONDS, "10", {}, {}, "plugin",
      "Seconds a call into it may take, ten times as long to initialize: "
      "then a call it judges is asked about, as when the plugin fails, and "
-     "its call is cancelled"},
+     "its call is cancelled. A plugin may come with a default of its own"},
     {"plugin", "read", CFG_PATHS, "", {}, {}, "plugin",
      "Folders it may read, besides its own, separated by ;"},
     {"plugin", "write", CFG_PATHS, "", {}, {}, "plugin",
@@ -1249,12 +1250,13 @@ static CfgKey cfgschema[] = {
      {}, {}, "plugin",
      "Megabytes of memory it may grow to, at most 4096. A 32-bit engine, "
      "as the Windows XP one, sets them all aside at once, out of 2 GB for "
-     "everything it does, so there the default is 64 and the most 512"},
+     "everything it does, so there the default is 64 and the most 512. "
+     "A plugin may come with a default of its own"},
     {"plugin", "tool_timeout", CFG_SECONDS, "120", {}, {}, "plugin",
      "Seconds a call of a tool it offers may run, or that of a skill's "
      "text take: then the call is cancelled, and the model told so. A "
      "plugin that works by itself does so in calls of as many at most, "
-     "one after another"},
+     "one after another. It may come with a default of its own"},
     {"plugin", "remote", CFG_BOOL, "true", {}, {}, "plugin",
      "Whether the engines this computer serves that have no endpoint of "
      "their own (a container's, or a WSL or SSH host's) run it too, on "
@@ -1392,6 +1394,10 @@ struct CfgPlugSkill {
     b32        off;     // a delivered plugin's, disabled on its computer
 };
 
+// The limits a plugin's manifest may give defaults for, in "limits", by
+// their [plugin NAME] keys.
+static Str const cfgpluglimits[] = {"fuel", "memory", "timeout", "tool_timeout"};
+
 // A plugin a connected computer delivers to this thin engine, as its
 // offer has it (relay.cpp): its section there, but for its secrets'
 // values, and its module's hash, by which the engine fetches and keeps
@@ -1412,7 +1418,7 @@ struct CfgGift {
     i64        fuel;       // as plugread has them there
     i64        timeout;
     i64        tooltimeout;
-    i64        memory;
+    i64        memory;     // but 0 where it isn't set there
     Slice<Str> hosts;
     b32        net;        // its requests may go out there
     b32        named;      // its tools are for roles that name them
@@ -1441,6 +1447,9 @@ struct CfgPlug {
     Str               skillbad;  // what of its skills is ignored, if any
     Slice<Str>        hosts;     // the hosts its manifest names
     Str               hostbad;   // the first of those that is ignored, if any
+    Str               limits[countof(cfgpluglimits)];  // its manifest's, as
+                                 //   the keys take them, null for none
+    Str               limitbad;  // the first of those that is ignored, if any
     Slice<Str>        reach;     // an own one's, all that its requests may
                                  //   reach from elsewhere (cfgplugreach)
     Str               problem;   // why its manifest is unread, if so
@@ -2435,11 +2444,27 @@ static CfgFound cfgfind(Config *c, Str kind, Str name, Str key)
     return r;
 }
 
+static CfgPlug *cfgplug(Config *, Str);
+
+// What a plugin's manifest has for a limit its section leaves out, null
+// where that is only the schema's default, as for any other setting.
+static Str cfgpluglimit(Config *c, Str kind, Str name, Str key)
+{
+    CfgPlug *p = kind=="plugin" ? cfgplug(c, name) : 0;
+    for (iz i = 0; p && i < countof(cfgpluglimits); i++) {
+        if (key == cfgpluglimits[i]) {
+            return p->limits[i];
+        }
+    }
+    return {};
+}
+
 // The value of a setting as the harness uses it: as written, or its
 // default when unset, empty, or bad for its type, or when a kind that
 // takes names has none (as for an endpoint given by URL alone). For a
 // key outside the schema, the raw value or null. With local, a local
-// endpoint's default. A model's settings follow its like.
+// endpoint's default. A model's settings follow its like, and a plugin's
+// limits default to its manifest's.
 static Str cfgget(Config *c, Str kind, Str name, Str key, b32 local)
 {
     CfgKey   *k = cfgkey(kind, key);
@@ -2447,7 +2472,8 @@ static Str cfgget(Config *c, Str kind, Str name, Str key, b32 local)
     if (!k) {
         return e ? e->value : Str{};
     }
-    Str dflt = local && k->local.data ? k->local : k->dflt;
+    Str own  = cfgpluglimit(c, kind, name, key);
+    Str dflt = local && k->local.data ? k->local : own.data ? own : k->dflt;
     if (!e || !trim(e->value).len) {
         return dflt;
     }
@@ -3277,6 +3303,21 @@ static void cfgplugparse(Arena *a, Arena scratch, Str text, CfgPlug *p)
             p->hosts = push(a, p->hosts, clone(a, host));
         } else if (!p->hostbad.len) {
             p->hostbad = host.len ? webline(a, host, 80, 0) : Str("(not a name)");
+        }
+    }
+    for (Json *k = jsonget(root, "limits")->child; k; k = k->next) {
+        // Each as its key takes it in the file, or as a JSON number
+        for (iz i = 0; i < countof(cfgpluglimits); i++) {
+            if (k->key != cfgpluglimits[i]) {
+                continue;
+            }
+            Str v = k->type==JSON_STRING ? trim(k->str) : k->type==JSON_NUMBER ? k->raw : Str{};
+            b32 ok = v.len && cfgjudge(cfgkey("plugin", k->key), v, 0)==CFG_OK &&
+                     parsesecs(v).val>0;  // a plain number too
+            p->limits[i] = ok ? clone(a, v) : Str{};  // the last of one given twice
+            if (!ok && !p->limitbad.len) {
+                p->limitbad = cfgpluglimits[i];
+            }
         }
     }
     static Str const types[] = {"string", "bool", "int", "number", "enum", "paths", "secret",
@@ -5471,8 +5512,9 @@ static Slice<Str> cfgplugreach(Os *os, Arena *perm, Ini *ini, IniFile *user, Cfg
 // user's commands or an earlier plugin has the name of (cfgtoolin); what
 // of its skills is, one an earlier plugin offers (cfgskillin); and its
 // secret settings judged as secrets are, a file:PATH one checked as
-// cfgvalidate checks one; and the hosts it declares (reach). Returns the files those name, to be stamped
-// as other secrets' are (#84).
+// cfgvalidate checks one; the hosts it declares (reach); and a limit of
+// its manifest's that is ignored. Returns the files those secrets name,
+// to be stamped as other secrets' are (#84).
 static Slice<Str> cfgplugcheck(Os *os, Ini *ini, Arena *perm, IniFile *user,
                                Slice<CfgPlug> plugs)
 {
@@ -5529,6 +5571,17 @@ static Slice<Str> cfgplugcheck(Os *os, Ini *ini, Arena *perm, IniFile *user,
             why = concat(perm, concat(perm, "its manifest names the host ", p->hostbad),
                          Str(", which is ignored: expected a host name or IP address, or "
                              "*.DOMAIN, with :PORT after or http:// before it if needed"));
+            cfgreport(ini, perm, user, l, INI_WARNING, 0, cfgmuted(user) ? Str{} : why);
+        }
+
+        if (p->limitbad.len) {
+            why = concat(perm, concat(perm, "its manifest's limit ", p->limitbad),
+                         p->limitbad=="fuel"   ? Str(" is ignored: expected a number above 0, "
+                                                     "in millions") :
+                         p->limitbad=="memory" ? Str(" is ignored: expected a whole number "
+                                                     "above 0, in megabytes")
+                                               : Str(" is ignored: expected seconds above 0, "
+                                                     "or a time such as \"30m\""));
             cfgreport(ini, perm, user, l, INI_WARNING, 0, cfgmuted(user) ? Str{} : why);
         }
 
@@ -6212,12 +6265,14 @@ static void putcfgdiags(JsonOut *w, Config *c)
 
 // One setting's row: as defined by e, or by default when e is null or
 // empty. A model's setting may come from another model, like, along its
-// chain of like. A built-in role's default is its own, not the schema's.
+// chain of like. A built-in role's default is its own, not the schema's,
+// and so is that of a limit which a plugin's manifest gives.
 static void putcfgrow(JsonOut *w, Config *c, CfgKey *k, Str kind, Str name,
                       Str key, IniEntry *e, Str like, b32 local,
                       CfgPlugSet *ps = 0, b32 undeclared = 0)
 {
     Str rdflt  = cfgroledflt(kind, name, key);
+    rdflt      = rdflt.data ? rdflt : cfgpluglimit(c, kind, name, key);
     Str value  = local && k->local.data ? k->local : ps ? ps->dflt :
                  rdflt.data ? rdflt : k->dflt;
     b32 valid  = 1;

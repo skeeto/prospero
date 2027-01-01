@@ -1304,7 +1304,10 @@ call of one of its tools, or of its own work (below), may (120);
 memory it may grow to (256). A 32-bit build, as the Windows XP one,
 sets all of that aside at once, and again for a tool call that runs,
 and for its own work if it does any, out of the 2 GB it has for
-everything, so there it is 64 by default, and 512 at most.
+everything, so there it is 64 by default, and 512 at most. A module's
+manifest may give defaults of its own for these four (`limits`), as one
+whose work takes longer does: Settings shows them in the empty fields,
+and what you set goes before them.
 
 A plugin has a folder of its own, `plugins/data/NAME` in the state
 directory, where it may read and write; its paths are relative to it.

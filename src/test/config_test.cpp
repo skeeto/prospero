@@ -1295,6 +1295,86 @@ static void testcfgplugins(Test *t)
     }
 }
 
+// A plugin's row in config.get for a key: its value, "*" if it is a
+// default, and the default of its own that it has, if any.
+static Str pluglimitrow(Arena *a, Config *c, Str name, Str key)
+{
+    Buf     b(a, 1<<16);
+    JsonOut w = {&b};
+    putobject(&w);
+    putcfg(&w, c);
+    putend(&w);
+    Json *j = jsonparse(a, finish(&b)).root;
+    for (Json *r = jsonget(j, "settings")->child; r; r = r->next) {
+        if (jsonstr(jsonget(r, "kind"))=="plugin" && jsonstr(jsonget(r, "name"))==name &&
+                jsonstr(jsonget(r, "key"))==key) {
+            Str v = concat(a, jsonstr(jsonget(r, "value")),
+                           jsonint(jsonget(r, "default"), 0) ? Str("*") : Str{});
+            return concat(a, v, concat(a, " ", jsonstr(jsonget(r, "builtin"))));
+        }
+    }
+    return "(no row)";
+}
+
+// Plugins' limits, which their manifests give defaults for: under what
+// the user's file sets, over the schema's, one set empty or wrongly
+// being unset; those that can't be are ignored, the first warned of.
+static void testcfgpluglimits(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    Str    m = "{\"limits\": {\"fuel\": 1000.5, \"memory\": 512, \"timeout\": \" 20 \","
+               "\"tool_timeout\": \"30m\", \"other\": 1}}";
+    Str bad  = "{\"limits\": {\"memory\": 1.5, \"fuel\": -1, \"timeout\": \"soon\","
+               "\"tool_timeout\": 0}}";
+    Str odd  = "{\"limits\": {\"fuel\": 0, \"fuel\": 20, \"memory\": null,"
+               "\"timeout\": true, \"tool_timeout\": \"\"}}";
+    os_mkdirs(v.os, a, "/c/plugins");
+    os_write(v.os, v.scratch, "/c/plugins/m.wasm", wasmwith(&a, m, 0));
+    os_write(v.os, v.scratch, "/c/plugins/set.wasm", wasmwith(&a, m, 0));
+    os_write(v.os, v.scratch, "/c/plugins/bad.wasm", wasmwith(&a, bad, 0));
+    os_write(v.os, v.scratch, "/c/plugins/odd.wasm", wasmwith(&a, odd, 0));
+    os_write(v.os, v.scratch, "/c/plugins/list.wasm", wasmwith(&a, "{\"limits\": [5]}", 0));
+    os_write(v.os, a, "/c/prospero.ini",
+             "[plugin m]\n"
+             "[plugin set]\nfuel = 5\nmemory =\ntimeout = never\ntool_timeout = 120\n"
+             "[plugin bad]\n"
+             "[plugin odd]\n"
+             "[plugin list]\n");
+    Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
+
+    Str mem = cfgkey("plugin", "memory")->dflt;  // 64 in a 32-bit build
+    static Str const names[] = {"m", "set", "bad", "odd", "list"};
+    Str want[] = {"1000.5 512 20 30m ", "5 512 20 120 ", concat(&a, concat(&a, "10 ", mem), " 10 120 "),
+                  concat(&a, concat(&a, "20 ", mem), " 10 120 "),
+                  concat(&a, concat(&a, "10 ", mem), " 10 120 ")};
+    for (iz i = 0; i < countof(names); i++) {
+        Buf b(&a, 128);
+        for (iz j = 0; j < countof(cfgpluglimits); j++) {
+            print(&b, trim(cfgget(c, "plugin", names[i], cfgpluglimits[j], 0)));
+            putbyte(&b, ' ');
+        }
+        expect(t, concat(&a, "limits.", names[i]), finish(&b), want[i]);
+    }
+
+    expect(t, "limits.row", pluglimitrow(&a, c, "m", "fuel"), "1000.5* 1000.5");
+    expect(t, "limits.row.set", pluglimitrow(&a, c, "set", "fuel"), "5 1000.5");
+    expect(t, "limits.row.empty", pluglimitrow(&a, c, "set", "memory"), "512* 512");
+    expect(t, "limits.row.none", pluglimitrow(&a, c, "list", "fuel"), "10* ");
+
+    expect(t, "limits.ok", cfgplug(c, "m")->limitbad, "");
+    expect(t, "limits.bad", cfgplug(c, "bad")->limitbad, "memory");
+    expect(t, "limits.odd", cfgplug(c, "odd")->limitbad, "fuel");
+    expect(t, "limits.diags", inidiags(&a, c->ini),
+           "/c/prospero.ini:5:11: error: expected seconds above 0, such as 90, 15m or 1h30m, "
+           "so the default applies\n"
+           "/c/prospero.ini:7:1: warning: its manifest's limit memory is ignored: expected "
+           "a whole number above 0, in megabytes\n"
+           "/c/prospero.ini:8:1: warning: its manifest's limit fuel is ignored: expected "
+           "a number above 0, in millions");
+    cfgfree(c);
+}
+
 // Plugins' tools, read from their manifests: a tool whose name a
 // command couldn't have, twice, or nameless is warned of at its
 // section; a tool one of the user's commands or an earlier plugin has
@@ -4031,6 +4111,7 @@ static void test_config(Test *t)
     testcfgset(t);
     testcfgfirstkey(t);
     testcfgplugins(t);
+    testcfgpluglimits(t);
     testcfgsearches(t);
     testcfgplugtools(t);
     testcfgplugskills(t);

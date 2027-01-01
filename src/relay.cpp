@@ -463,7 +463,7 @@ static void relayparseplugs(RelayPeer *p, Arena *a, Json *list)
         g.fuel    = fuel>0 && fuel<=(i64)1e15 ? fuel : 10*1000000;
         g.timeout = relayplugtime(jsonget(x, "timeout"), 10*(i64)1000000);
         g.tooltimeout = relayplugtime(jsonget(x, "tool_timeout"), 120*(i64)1000000);
-        g.memory  = mem>=(1<<16) && mem<=((i64)4096<<20) ? mem : (i64)PLUG_MEMORY;
+        g.memory  = mem>=(1<<16) && mem<=((i64)4096<<20) ? mem : 0;  // unset
         p->plugs  = push(a, p->plugs, g);
 
         print(&sum, g.name);
@@ -3291,8 +3291,10 @@ static void relayplugsput(Engine *e, JsonOut *w, Arena scratch, b32 net)
         putintkey(w, "fuel", conf.fuel);
         putintkey(w, "timeout", conf.timeout);
         putintkey(w, "tool_timeout", conf.tooltimeout);
-        if (cfgfind(c, "plugin", p->name, "memory").e) {
-            putintkey(w, "memory", conf.memory);  // else that engine's own default
+        IniEntry *mem = cfgfind(c, "plugin", p->name, "memory").e;
+        if (mem && trim(mem->value).len) {
+            putintkey(w, "memory", conf.memory);  // else the manifest's, or that
+                                                  // engine's own default
         }
         putkey(w, "hosts");
         putarray(w);

@@ -269,6 +269,9 @@ A tool may come with one of the plugin's skills
 loads that skill, or you do with `/NAME`, unless its role names the
 tool. The plugin's page lists its skills, and the tools each brings.
 Plan mode runs only those its manifest says only read. `tool_timeout` is how many seconds a call of one may take (120).
+A plugin may come with its own defaults for `tool_timeout`, `timeout`,
+`fuel` and `memory`, which its page shows in their empty fields; what you
+set goes before them.
 A plugin's own requests may go to any host, but those of one that this
 computer delivers to a remote or a container
 ([Hosts](help:hosts#a-remote-with-no-models-of-its-own)) only to the

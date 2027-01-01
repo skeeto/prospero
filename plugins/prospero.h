@@ -132,7 +132,7 @@
 // on a stream for minutes but can't compute for long between waits.
 // Work Prospero does for a call, such as copying and parsing, costs fuel
 // too. The user sets the budget in millions ([plugin] fuel, 10 by
-// default); a recent desktop runs about a billion units a second, and
+// default, or the manifest's "limits"); a recent desktop runs about a billion units a second, and
 // the Plugins pane shows what the plugin's calls spend on average. Every
 // call but prospero_fini also has a deadline, at which it is cancelled
 // (see Waiting): the user's [plugin] timeout (10 s by default, and ten
@@ -204,6 +204,8 @@
 //       "records": ["tool.end"],      (prospero_on_record's records)
 //       "tool_calls": ["shell"],      (prospero_on_tool_call's tools)
 //       "hosts": ["api.example.com"], (its requests', if delivered)
+//       "limits": {"fuel": 1000, "memory": 512,
+//                  "timeout": 10, "tool_timeout": "30m"},
 //       "settings": {"root": {"description": "...", "type": "string",
 //                             "default": "..."}},
 //       "tools": [{"name": "...", "description": "...",
@@ -241,6 +243,16 @@
 // default, and those in "hosts", 64 in all: so declare them, or there
 // each is PROSPERO_EDENIED. Older versions take a url for a string, and need the
 // host in the [plugin] section's hosts, a key no longer used.
+//
+// "limits" gives the defaults of the plugin's limits (see Limits), for
+// what it normally needs, so that its user needn't set them: what the
+// user's [plugin] section sets goes before them, and Prospero's own
+// defaults stand for those left out. Each is as the section has it, a
+// number or a string: "fuel" in millions, for every call, not only its
+// tools'; "memory" in megabytes; "timeout" and "tool_timeout" in seconds,
+// or as "30m" or "1h30m". Less than Prospero's default is as good: a
+// 32-bit build sets a plugin's whole memory aside, so "memory": 16 leaves
+// it room for more plugins. Versions up to 0.27 ignore "limits".
 //
 // "tools" offers the agent tools, 64 at most, each call run by
 // prospero_tool. A name is a word of letters, digits, _ and - (not
