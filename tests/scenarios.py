@@ -28380,7 +28380,8 @@ def fork_folder(t):
         system = json.dumps(body["messages"][0]["content"])
         t.check("Rules of B." in system and "Rules of A." not in system,
                 "the new folder's instructions")
-        t.check(json.dumps(r["cwd"])[1:-1] in system, "the prompt names the new folder")
+        t.check(body["place"].startswith(f"<environment>\nWorking directory: {r['cwd']}\n"),
+                f"the prompt names the new folder: {body['place']}")
         t.check("has moved to another folder" in json.dumps(body["messages"][1:]),
                 "the request tells of the move")
         recs = logged(t, f1)
