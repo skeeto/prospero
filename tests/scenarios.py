@@ -1065,6 +1065,32 @@ def drop_args(t):
     t.check(len(r.all("tool.start")) == 1, "one tool run")
 
 
+@scenario(bound=15)
+def drop_calls(t):
+    """A response cut off in its second call: the first runs, and then the
+    agent is told to continue. Not if the user stopped the turn as it ran,
+    and then not in the next turn either, whose responses are whole."""
+    h = t.headless()
+    try:
+        sid = msgnew(t, h, attended=1)
+        for turn, (text, why, told) in enumerate([
+                ("hang", "cancel", []), ("next", "done", []), ("go", "done", ["continue"])], 1):
+            h.send("prompt", sid=sid, text=text)
+            if text == "hang":
+                h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid, 10)
+                h.send("cancel", sid=sid)
+            end    = turnend(h, sid, turn)
+            nudges = [e["kind"] for e in h.all("nudge", sid)]
+            t.check(end["why"] == why and nudges == told, f"{text}: {end}, nudges {nudges}")
+        cut = [e["finish"] == "interrupted" for e in h.all("assistant", sid)]
+        t.check(cut == [True, False, False, True, False], f"cut off: {cut}")
+        t.check(t.file("go.txt") == "ran\n", f"its first call ran, once: {t.file('go.txt')!r}")
+        t.check(lastsaid(h, sid) == "Report on go.", f"last {lastsaid(h, sid)!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=10)
 def retry_after_2(t):
     r = t.run()

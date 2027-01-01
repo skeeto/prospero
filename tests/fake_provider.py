@@ -692,6 +692,24 @@ def sc_drop_args(model, n, req):
         yield from answer(model, "Counted once.")
 
 
+def sc_drop_calls(model, n, req):
+    # Runs a command at each prompt. At "hang", one to be stopped, and at
+    # "go", the connection drops in a second call, so the first is whole.
+    said, k = prompted(req, ("hang", "next", "go"))
+    if k:
+        yield from answer(model, f"Report on {said}.")
+        return
+    yield S.head()
+    yield from call(model, 0, f"call_{n}", "shell", {
+        "command": "sleep 30" if said == "hang" else f"echo ran >> {said}.txt"})
+    if said == "next":
+        yield from finish(model, "tool_calls")
+    else:
+        yield from call(model, 1, f"call_{n}_b", "shell", '{"comm')
+        yield S.sleep(0.2)
+        yield S.drop()
+
+
 def sc_retry_after_2(model, n, req):
     if n == 0:
         yield S.error(429, {"error": {"message": "slow down", "type": "rate_limit"}},

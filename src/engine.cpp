@@ -26935,6 +26935,7 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     s->purpose     = REQ_CHAT;
     s->cp          = {};
     s->compactnext = 0;
+    s->contnext    = 0;  // a Stop as a cut-off response's calls ran
     s->cpfocus     = {};
     s->planclear   = 0;  // done in toolsdone, which a cancel goes through
     s->planctext   = {};
