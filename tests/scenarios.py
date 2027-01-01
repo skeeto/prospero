@@ -5425,6 +5425,8 @@ def sbsubmodules(t, engine=None):
     backend = sbhost(t, engine)
     if not shutil.which("git") or not isinstance(t.host, LocalHost):
         raise Skip("needs git, here")
+    if os.name == "nt":
+        raise Skip("sandbox_windows_git checks Windows'")
     env = dict(gitenv(t), GIT_ALLOW_PROTOCOL="file")  # for clones of a path
     q = shlex.quote
 
@@ -5562,6 +5564,8 @@ def sbrepos(t, engine=None):
     backend = sbhost(t, engine)
     if not shutil.which("git") or not isinstance(t.host, LocalHost):
         raise Skip("needs git, here")
+    if os.name == "nt":
+        raise Skip("sandbox_windows_git checks Windows'")
     env = dict(gitenv(t), GIT_ALLOW_PROTOCOL="file")  # for clones of a path
     q = shlex.quote
     top = os.path.realpath(t.work)
@@ -37443,7 +37447,7 @@ def plugin_mail_broken(t):
     """The mail example with a session whose log can't be read: the
     others are told of new mail all the same, whether they come before it
     or after, over the same connection, and it is once it can be loaded."""
-    if not isinstance(t.host, LocalHost) or os.geteuid() == 0:
+    if not isinstance(t.host, LocalHost) or getattr(os, "geteuid", int)() == 0:
         raise Skip("this takes files that can't be read, on this computer")
     env = {"MAIL_TEST_PASSWORD": fake_imap.PASSWORD}
     with imapserver(t) as srv:
@@ -37482,7 +37486,7 @@ def plugin_mail_unnoted(t):
     """The mail example where it can't note what it told: it tells nobody,
     and says why, rather than the same again at each try; and once it
     can, each message once."""
-    if not isinstance(t.host, LocalHost) or os.geteuid() == 0:
+    if not isinstance(t.host, LocalHost) or getattr(os, "geteuid", int)() == 0:
         raise Skip("this takes a folder that can't be written, on this computer")
     with imapserver(t) as srv:
         mailplugin(t, srv)
