@@ -1444,8 +1444,8 @@ def files(r):
     r.px.fails["/page.css"] = ["drop", 503, "drop"]
     p.go(r.url)
     r.rests(sid)
-    r.check(not r.px.fails["/page.css"] and p.js("$('stage').clientHeight") > HIGH/2 and
-            p.look()["colors"] > 50, "its style was asked for, till it came")
+    r.until(lambda: not r.px.fails["/page.css"] and p.js("$('stage').clientHeight") > HIGH/2 and
+            p.look()["colors"] > 50, "its style, asked for till it came, and the session drawn")
     for how in ("drop", "hang"):
         p.go("about:blank")
         r.px.fails["/page.js"] = [how]
