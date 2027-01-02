@@ -4,6 +4,42 @@ Each release of Prospero, newest first, with the date it was tagged.
 Numbers such as #147 are issues on GitHub. The version running is in
 Help → About Prospero.
 
+## 0.28.0 (2027-01-01)
+
+- Share a session with a phone or tablet: Prospero serves a page with the
+  window's own transcript, to read along, steer the agent and answer what
+  it asks. Set it up with Tailscale, a proxy or ssh, or for your own
+  network with [mobile] listen; Help → Mobile says how
+  ([discussion](https://github.com/skeeto/prospero/discussions/173)).
+- Security: fixes several ways around the sandbox in 0.27.0, through git
+  and through links swapped as files are opened. Prospero's own git runs
+  in the session's sandbox, too.
+- In the sandbox, git submodule update now fails for a submodule already
+  checked out. Use
+  `git submodule foreach 'git fetch && git checkout $sha1'` instead.
+- On macOS and Linux the state directory is closed to other accounts on
+  the computer.
+- Plugins may work by themselves, with no session open, and wake an agent
+  with a notice ([#174](https://github.com/skeeto/prospero/issues/174)). They may open network connections, with TLS by
+  Prospero, and those built with wasi-libc, Rust or Go use their own
+  language's files and sockets. Two new examples, inbox and mail, wake an
+  agent for a message or for new mail.
+- A plugin's requests go to any host, so [plugin] hosts is no longer used.
+  A plugin's manifest may set defaults for its limits.
+- Mermaid's Sankey diagrams, git graphs and XY charts draw too.
+- New sessions begin with the same prompt whatever their folders, so a
+  local server that caches prompts starts them sooner.
+- The todo reminder lets an agent that waits for you stop, and /nudge off
+  or [tools] nudge = false turns reminders off. Todo items ticked off
+  after the final report no longer bring a second one ([#177](https://github.com/skeeto/prospero/issues/177)).
+- On macOS, Cmd with the wheel or touchpad scrolls and no longer zooms.
+- Fixed: a Stop could break a session on servers strict about the order
+  of roles, HTTPS requests that started at once could fail or crash
+  Prospero, and a rewind while the session's title was asked for crashed.
+- Smaller: a skill sent while a plan waits answers it ([#172](https://github.com/skeeto/prospero/issues/172)), a task's
+  result names its subagent's session ([#175](https://github.com/skeeto/prospero/issues/175)), and endpoints at IPv6
+  addresses work on Windows.
+
 ## 0.27.0 (2026-12-25)
 
 - The sandbox is on by default: the agent's commands run in the
