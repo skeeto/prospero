@@ -58,6 +58,7 @@ After no arguments, this is the second most common way to run Prospero.
 * A built-in source-level plugin debugger with DWARF capabilities
 * Prompts support file attachments, including built-in PDF processing
 * Plan mode, todo lists, and structured user questions
+* Built-in terminal emulator
 * Built-in image and source viewer with syntax highlighting
 * Built-in serverless inference of a demo model (Gemma 4 E2B)
 * Accessibility and voice control on macOS and Windows
