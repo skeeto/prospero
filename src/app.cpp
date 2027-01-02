@@ -3204,6 +3204,8 @@ struct Gui {
     u32                fshowingserial; // its serial then
     i32                fshowingmode; // and its mode
     FileBody          *fshowingbody; // and its body
+    b32                fmoving;      // the Markdown file shown was scrolled in the
+                                     //   last frame: its tab has its place in the next
     u8                 fnotes[256];  // the notes it showed, for the checklist
     i32                fnoteslen;
     u32                fnotesserial; // the tab they were for, 0 if none
@@ -31886,7 +31888,8 @@ static b32 drivefileready(Gui *g)
     // view's top line recorded: not ready until a frame later still
     b32 jumped = ft->jumped && g->total.frames>ft->jumpedat+1;
     return ft->state==FTAB_FAILED || g->fshowing!=ft ||
-           (!g->flines.restore && (!ft->jump || jumped || ft->mode!=FMODE_TEXT));
+           (!g->flines.restore && !g->fmoving &&
+            (!ft->jump || jumped || ft->mode!=FMODE_TEXT));
 }
 
 // Whether s ends with end, a '/' there matching either separator.

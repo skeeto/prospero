@@ -3589,6 +3589,7 @@ static void filefindbar(Gui *g, Arena scratch, FileTab *ft, FileBody *b, ImVec2 
 // as it is first shown, with its notes, its toolbar and its text.
 static void drawfiles(Gui *g)
 {
+    g->fmoving = 0;
     Arena       a    = g->frame;
     GuiSession *root = filesroot(g);
     FileSet    *set  = &root->files;
@@ -3940,6 +3941,11 @@ static void drawfiles(Gui *g)
         filefindbar(g, a, ft, b, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
         if (link.len) {
             followlink(g, a, link, &d->from);
+        }
+        // Scrolled in this frame, its place is known in the next
+        g->fmoving = set;
+        if (set) {
+            scheddirty(&g->sched);
         }
         if (!pending && !set && !dl->restore) {
             filemdtop(g, b, &ft->top, &ft->dy);
