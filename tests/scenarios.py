@@ -19269,6 +19269,73 @@ def nofolder(t):
 
 
 @scenario(bound=30)
+def nofolder_instructions(t):
+    """A No folder session's folder is empty as it begins: an AGENTS.md put
+    there later reaches the agent as a note at the next turn, once, the
+    system prompt staying as it was, and one changed since again. A fork,
+    with its copy, isn't told anew. One the agent writes itself is noted
+    without its text. A project's session isn't told of one added
+    (issue 179)."""
+    h = t.headless()
+
+    def new(**kw):
+        sid = h.call("new", model=t.model, endpoint="fake", **kw)["sid"]
+        return sid, h.wait(lambda e: e.get("ev") == "session" and e.get("sid") == sid)["cwd"]
+
+    def turn(sid, n, text="go"):
+        h.send("prompt", sid=sid, text=text)
+        t.check(ended(h, sid, n)["why"] == "done", f"turn {n}")
+        return t.requests()[-1]["body"]["messages"]
+
+    def whys(sid):
+        return [(i["why"], len(i["files"])) for i in h.all("instructions", sid)]
+
+    def count(msgs, text):
+        return sum(str(m.get("content")).count(text) for m in msgs)
+
+    try:
+        sid, cwd = new(nofolder=1)
+        path = t.host.join(cwd, "AGENTS.md")
+        first = turn(sid, 1)
+        t.host.write(path, "Late rule.\n")
+        second = turn(sid, 2)
+        t.check(first[0] == second[0], "the system prompt stays")
+        t.check(count(second, "Late rule.") == 1 and
+                count(second, "Your working directory has instructions now") == 1,
+                f"told: {second[-1]}")
+        t.check(count(turn(sid, 3), "Late rule.") == 1, "told once")
+        t.check(whys(sid) == [("start", 0), ("nested", 1)], f"records {whys(sid)}")
+
+        fork = h.call("fork", sid=sid)["sid"]
+        h.call("open", sid=fork)
+        t.check(count(turn(fork, 4), "Late rule.") == 1, "the fork isn't told anew")
+
+        h.call("close", sid=sid, forget=1)
+        h.call("open", sid=sid)
+        t.check(count(turn(sid, 4), "Late rule.") == 1, "nor once opened again")
+        t.host.write(path, "Later rule, longer.\n")
+        last = turn(sid, 5)
+        t.check(count(last, "Later rule, longer.") == 1 and
+                count(last, "Instruction files changed") == 1, "told of its change")
+
+        own, _ = new(nofolder=1)
+        last = turn(own, 1, "write")
+        t.check(count(last, "which you have just seen in full") == 1 and
+                count(last, "Own rule.") <= 1, f"its own: {last}")
+        t.check(whys(own) == [("start", 0), ("nested", 1)], f"records {whys(own)}")
+        last = turn(own, 2)
+        t.check(count(last, "instructions now") == 1, "and noted once")
+
+        proj, _ = new(cwd=t.work)
+        turn(proj, 1)
+        t.put("AGENTS.md", "Project rule.\n")
+        t.check(count(turn(proj, 2), "Project rule.") == 0, "a project's stays as it was")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
 def dir_listing(t):
     """dir {path, dirs?}: a directory's entries on the engine's machine,
     for completing a path typed for it: files and directories, a link to

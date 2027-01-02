@@ -439,7 +439,9 @@ At the start of a session the agent is given its instructions:
 `~/.config/prospero/AGENTS.md`), even when `-c` names another, then
 the first of `AGENTS.md` or `CLAUDE.md` (`[instructions] files`) in
 each directory from the root of the repository down to the working
-directory, and more below it as the agent works there. None is read,
+directory, and more below it as the agent works there. A No folder
+session has the one in its own folder, also one put there later, and
+none from above it. None is read,
 nor imported (`@PATH`), from the state directory, even by a link, but
 for your own file where the configuration is kept there.
 

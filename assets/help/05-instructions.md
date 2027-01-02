@@ -19,7 +19,9 @@ files, in order:
     [instructions]
     files = AGENTS.md
 
-A No folder session gets only your own file, none of a project's.
+A No folder session has no project: it gets your own file, then the one
+in its own folder (Session → Open work folder), also when you or the
+agent put it there later.
 
 A running session is told when an instruction file changes, and of
 the files for a directory below as it starts working there. A

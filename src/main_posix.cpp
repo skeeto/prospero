@@ -1207,6 +1207,7 @@ static b32 os_removetree(Os *, Arena scratch, Str path)
     return ok;
 }
 
+// The copy keeps the file's modification time, as CopyFile's does.
 static b32 os_copyfile(Os *, Arena scratch, Str from, Str to)
 {
     if (hasnul(from) || hasnul(to)) {
@@ -1243,6 +1244,14 @@ static b32 os_copyfile(Os *, Arena scratch, Str from, Str to)
         }
     }
     close(in);
+    struct timespec ts[2] = {};
+    ts[0].tv_nsec = UTIME_OMIT;
+#ifdef __APPLE__
+    ts[1] = st.st_mtimespec;
+#else
+    ts[1] = st.st_mtim;
+#endif
+    futimens(out, ts);
     ok &= !close(out);
     if (!ok) {
         unlink(dst);

@@ -176,6 +176,45 @@ static void test_instructions(Test *t)
         expect(t, "nested in the state", instrfiles(a, n.files), "/st/work/sub/AGENTS.md");
     }
 
+    // A session's own folder is its root, though the state directory is in
+    // a repository, and its file loads later too, once (issue 179)
+    {
+        Str dirs[] = {"/d", "/d/.git", "/d/st", "/d/st/work", "/d/st/work/sub"};
+        for (iz i = 0; i < countof(dirs); i++) {
+            os_mkdirs(os, *a, dirs[i]);
+        }
+        Str cwd = "/d/st/work";
+        os_write(os, *a, "/d/AGENTS.md", "home rules\n");
+        os_write(os, *a, "/d/st/key", "secret\n");
+        Instructions in = instructions(os, a, cwd, {}, names, "", 0, "/d/st", 1);
+        expect(t, "lone empty", instrfiles(a, in.files), "");
+        Instructions n = instrnested(os, a, cwd, "/d/st/work/.", names, {}, "", 0, 0, "/d/st", 1);
+        expect(t, "lone none yet", instrfiles(a, n.files), "");
+
+        os_write(os, *a, "/d/st/work/CLAUDE.md", "own rules @../key\n");
+        os_write(os, *a, "/d/st/work/sub/AGENTS.md", "sub rules\n");
+        in = instructions(os, a, cwd, {}, names, "", 0, "/d/st", 1);
+        expect(t, "lone start", concat(a, concat(a, instrfiles(a, in.files), "|"),
+               strlist(a, in.skipped)), "/d/st/work/CLAUDE.md|/d/st/key");
+        n = instrnested(os, a, cwd, "/d/st/work/.", names, {}, "", 0, 0, "/d/st", 1);
+        expect(t, "lone late", instrfiles(a, n.files), "/d/st/work/CLAUDE.md");
+        n = instrnested(os, a, cwd, "/d/st/work/CLAUDE.md", names, {}, "", 0, 1, "/d/st", 1);
+        expect(t, "lone seen", concat(a, instrfiles(a, n.files), n.text), "/d/st/work/CLAUDE.md");
+        n = instrnested(os, a, cwd, "/d/st/work/sub/x.c", names, {}, "", 0, 0, "/d/st", 1);
+        expect(t, "lone both", instrfiles(a, n.files),
+               "/d/st/work/CLAUDE.md /d/st/work/sub/AGENTS.md");
+
+        // Another name's beside the one loaded doesn't count, unless that is gone
+        Slice<Str> loaded = {};
+        loaded = push(a, loaded, Str("/d/st/work/CLAUDE.md"));
+        os_write(os, *a, "/d/st/work/AGENTS.md", "more rules\n");
+        n = instrnested(os, a, cwd, "/d/st/work/.", names, loaded, "", 0, 0, "/d/st", 1);
+        expect(t, "lone once", instrfiles(a, n.files), "");
+        os_remove(os, *a, "/d/st/work/CLAUDE.md");
+        n = instrnested(os, a, cwd, "/d/st/work/.", names, loaded, "", 0, 0, "/d/st", 1);
+        expect(t, "lone after one gone", instrfiles(a, n.files), "/d/st/work/AGENTS.md");
+    }
+
     // Five hops of imports at most
     {
         os_mkdirs(os, *a, "/c");

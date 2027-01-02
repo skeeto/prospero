@@ -26,6 +26,11 @@
 // or wrote whole itself loads all the same, but the note leaves out its
 // text, which the agent has already (issue 119).
 //
+// A session in a folder of its own (new {nofolder}) is in no project: its
+// folder is the root, whatever repository the state directory may be in
+// (lone). That folder is empty as the session begins, so its own file,
+// put there since, loads later too, as those below it do (issue 179).
+//
 // This is free and unencumbered software released into the public domain.
 
 enum : i64 {
@@ -305,9 +310,10 @@ static Str instrcompose(Arena *a, Slice<InstrFile> files, Str global, b32 *cut)
 
 // Gather the instructions for a session in cwd (normalized): global is
 // the user's own file, names the file names to look for, state the state
-// directory.
+// directory. When lone, cwd is the root, in no repository.
 static Instructions instructions(Os *os, Arena *a, Str cwd, Str global,
-                                 Slice<Str> names, Str home, b32 win, Str state = {})
+                                 Slice<Str> names, Str home, b32 win, Str state = {},
+                                 b32 lone = 0)
 {
     Instructions r = {};
     if (global.len) {
@@ -318,7 +324,7 @@ static Instructions instructions(Os *os, Arena *a, Str cwd, Str global,
     }
 
     // The directories from the repository root down to cwd
-    Str        root = instrroot(os, a, cwd, win);
+    Str        root = lone ? cwd : instrroot(os, a, cwd, win);
     Slice<Str> dirs = {};
     for (Str d = cwd;;) {
         dirs = push(a, dirs, d);
@@ -346,13 +352,16 @@ static Instructions instructions(Os *os, Arena *a, Str cwd, Str global,
 // of each directory from just below cwd down to the file's own, as for
 // instructions(), imports included. Loaded lists every file loaded so
 // far, which these extend. When the agent has seen path whole, and it
-// is one of these, the text leaves it out (but not its imports).
+// is one of these, the text leaves it out (but not its imports). When
+// lone, cwd is the root, in no repository, and its own file counts too,
+// unless one there is loaded and not gone since.
 static Instructions instrnested(Os *os, Arena *a, Str cwd, Str path,
                                 Slice<Str> names, Slice<Str> loaded,
-                                Str home, b32 win, b32 seen = 0, Str state = {})
+                                Str home, b32 win, b32 seen = 0, Str state = {},
+                                b32 lone = 0)
 {
     Instructions r = {};
-    Str          root  = instrroot(os, a, cwd, win);
+    Str          root  = lone ? cwd : instrroot(os, a, cwd, win);
     Str          trees = normpath(a, root, ".prospero/worktrees", win);
     if (!within(cwd, path, win) || path.len==cwd.len ||
             (within(trees, path, win) && !within(trees, cwd, win))) {
@@ -371,6 +380,14 @@ static Instructions instrnested(Os *os, Arena *a, Str cwd, Str path,
         Str up = normpath(a, d, "..", win);
         if (up == d) break;
         d = up;
+    }
+    b32 have = 0;
+    for (iz k = 0; lone && k < names.len; k++) {
+        Str file = join(a, cwd, names[k]);
+        have |= instrhas(&r, file) && os_stat(os, *a, file).type==STAT_FILE;
+    }
+    if (lone && !have) {
+        dirs = push(a, dirs, cwd);
     }
     for (iz i = dirs.len-1; i >= 0; i--) {
         for (iz k = 0; k < names.len; k++) {

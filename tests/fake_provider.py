@@ -1329,6 +1329,13 @@ def sc_instructions_own(model, n, req):
         yield from answer(model, f"Answer number {n}.")
 
 
+def sc_nofolder_instructions(model, n, req):
+    if last_user(req) == "write" and req["messages"][-1].get("role") != "tool":
+        yield from tool(model, n, "write", {"path": "AGENTS.md", "content": "Own rule.\n"})
+    else:
+        yield from answer(model, f"Answer number {n}.")
+
+
 def sc_instructions_gone_reopen(model, n, req):
     if n == 0:
         yield from tool(model, n, "shell", {"command": "rm AGENTS.md"})

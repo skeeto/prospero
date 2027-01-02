@@ -5692,13 +5692,9 @@ static void snapafter(Session *s, Arena scratch, Str path, Real at, SnapPre *pre
 
 // Instruction files (instructions.cpp)
 
-// The names of instruction files to look for in a project's directories:
-// none for a session in a folder of its own, which is in no project.
+// The names of instruction files to look for in a session's directories.
 static Slice<Str> instrlist(Session *s, Arena *a)
 {
-    if (s->nofolder) {
-        return {};
-    }
     return instrnames(a, cfgget(s->e->cfg, "instructions", "", "files", 0));
 }
 
@@ -5782,7 +5778,8 @@ static void instrlazy(Session *s, Arena scratch, Str path, b32 seen = 0)
     }
     Slice<Str>   names = instrlist(s, &scratch);
     Instructions in    = instrnested(e->os, &scratch, s->guard.cwd, path, names,
-                                     loaded, e->home, s->te.windows, seen, e->statedir);
+                                     loaded, e->home, s->te.windows, seen, e->statedir,
+                                     s->nofolder);
     if (!in.files.len) {
         return;
     }
@@ -5792,9 +5789,14 @@ static void instrlazy(Session *s, Arena scratch, Str path, b32 seen = 0)
         known |= seen && in.files[i].path==path;
     }
     Buf b(&scratch, 512 + in.text.len);
-    print(&b, "Instructions for the files under ");
-    print(&b, showpath(s->guard.cwd, dir));
-    print(&b, " apply from now on. Follow them when you work there");
+    if (dir == s->guard.cwd) {  // a folder of its own
+        print(&b, "Your working directory has instructions now, which apply "
+                  "from now on. Follow them");
+    } else {
+        print(&b, "Instructions for the files under ");
+        print(&b, showpath(s->guard.cwd, dir));
+        print(&b, " apply from now on. Follow them when you work there");
+    }
     if (known) {
         print(&b, ", including ");
         print(&b, showpath(s->guard.cwd, path));
@@ -5808,6 +5810,17 @@ static void instrlazy(Session *s, Arena scratch, Str path, b32 seen = 0)
     notify(s, "instructions", text, 0);
 }
 
+// The instruction file of a session's own folder (new {nofolder}), if it
+// has one since the session began, when the folder was empty.
+static void instrlate(Session *s, Arena scratch)
+{
+    if (s->nofolder) {
+        Arena a    = scratch;
+        Str   path = join(&a, s->guard.cwd, ".");
+        instrlazy(s, a, path);
+    }
+}
+
 // Whether a loaded instruction file, which now leads to at (instrreal),
 // may be read again: a project's file that leads out of it is gone as
 // one, and any that leads into the state directory.
@@ -5816,7 +5829,8 @@ static b32 instrstays(Session *s, Arena scratch, Str path, Real at)
     Engine *e    = s->e;
     b32     win  = s->te.windows;
     b32     own  = path == e->global;
-    Str     root = instrroot(e->os, &scratch, s->guard.cwd, win);
+    Str     root = s->nofolder ? s->guard.cwd
+                               : instrroot(e->os, &scratch, s->guard.cwd, win);
     b32     out  = !own && within(root, path, win) &&
                    !instrinside(e->os, scratch, root, at, win);
     return !out && !instrstate(e->os, scratch, e->statedir, own ? Str{} : root, at, win);
@@ -26844,6 +26858,7 @@ static void turnready(Session *s, Arena scratch)
         return;  // git makes it: wtmade goes on
     }
     instrcheck(s, scratch);
+    instrlate(s, scratch);
     skillcheck(s, scratch);
     mcplazycheck(s, scratch);
     memcheck(s, scratch);
@@ -28673,7 +28688,7 @@ static void instrstart(Session *s, Arena scratch)
     Slice<Str>   names  = instrlist(s, &scratch);
     Str          global = s->projinstr ? Str{} : e->global;
     Instructions in     = instructions(e->os, &scratch, cwd, global, names,
-                                       e->home, s->te.windows, e->statedir);
+                                       e->home, s->te.windows, e->statedir, s->nofolder);
     s->instr = in.text.data ? clone(&s->perm, in.text) : Str{(u8 *)"", 0};
     instrstamp(s, in.files, {});
     webnote(s, scratch, s->instr, 0);

@@ -16,8 +16,8 @@ here... in a host's menu in the sidebar, opens the New session dialog:
   session runs on; `~user` is not supported. The directory must exist.
 - **No folder**: no project. The session gets a folder of its own in
   the state directory, deleted with it, and shows as "No folder" in
-  the sidebar. It has only your own instructions and skills, none of a
-  project's.
+  the sidebar. It has your own instructions and skills, none of a
+  project's, and those of an `AGENTS.md` put in its folder.
 - **New worktree**: the session works in a new git worktree of the
   folder's repository, on a branch of its own (see Worktree sessions,
   below). Its name is suggested, and may be changed. The line below it

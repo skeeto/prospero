@@ -3671,7 +3671,9 @@ static void drawinfo(Gui *g, Arena scratch, GuiSession *s, View *v)
         ViewInstr *in = &v->instr[i];
         Buf b(&a, 256);
         print(&b, bytesize(&a, in->bytes));
-        print(&b, in->why=="nested"  ? Str(", for a directory the agent worked in") :
+        b32 late = v->nofolder && parentdir(in->path)==v->cwd;
+        print(&b, in->why=="nested" && late ? Str(", added since the session began") :
+                  in->why=="nested"  ? Str(", for a directory the agent worked in") :
                   in->why=="changed" ? Str(", changed since the session began") :
                   Str(", from the start"));
         if (in->importer.len) {
