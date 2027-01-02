@@ -40,6 +40,30 @@ be rooted. For example, to start a session here:
 
 After no arguments, this is the second most common way to run Prospero.
 
+## Features
+
+* Shell calls sandboxed by default; optional network restrictions
+* Agents with vision can control your desktop (after asking)
+* On-the-fly selection of which shell agents will use
+* Every ask has a timeout, so agents will not get stuck overnight
+* Integrated Git worktree support
+* Full support for MCP and Agent Skills
+* Built-in web search support for a variety of providers
+* Paired mobile devices can remotely steer sessions on the go
+* Renders code fences containing Mermaid or Vega-Lite
+* Renders TeX formulas inline (inside `$`, `$$`, etc.)
+* Agents can send messages to each other to coordinate
+* Agents can spawn sub-agents, including on other hosts and in containers
+* WebAssembly-based plugin system allowing extension in any language
+* A built-in source-level plugin debugger with DWARF capabilities
+* Prompts support file attachments, including built-in PDF processing
+* Plan mode, todo lists, and structured user questions
+* Built-in image and source viewer with syntax highlighting
+* Built-in serverless inference of a demo model (Gemma 4 E2B)
+* Accessibility and voice control on macOS and Windows
+* Support for group-managed configurations over the network
+* Streamlined chat mode allowing agents to behave more like assistants
+* Loads of other small quality of life features
 
 ## Documentation
 
